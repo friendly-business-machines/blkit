@@ -1,0 +1,43 @@
+# PowerShell (once per host):
+#   Copy-Item "$env:USERPROFILE\.ssh\blkit-workspace.pub" "$env:USERPROFILE\.ssh\devcontainer-authorized-keys"
+# Append Android's exported public-key line (and other clients) as one OpenSSH entry per line:
+#   Add-Content "$env:USERPROFILE\.ssh\devcontainer-authorized-keys" '<exported public-key line>'
+# Never put or mount private keys in this aggregate file. New entries are picked up on next container start/restart.
+# Start with: podman compose -f .devcontainer/compose.remote-podman-desktop.yaml up -d --build
+# Connect: ssh -p 2222 dev@localhost
+# In the SSH session: cd /workspaces/blkit && git clone <repository-url> .
+# Podman Desktop's default Windows VM socket is below; verify with
+# `podman info --format '{{.Host.RemoteSocket.Path}}'` and edit source if customized.
+name: blkit-dev
+
+services:
+  ssh-devcontainer:
+    image: blkit-dev
+    platform: linux/amd64
+    build:
+      context: ..
+      dockerfile: .devcontainer/Dockerfile
+    container_name: blkit-remote-devcontainer
+    working_dir: /workspaces/blkit
+    environment:
+      BLKIT_TESTCONTAINERS_HOST: host.containers.internal
+    ports:
+      - "2222:22"
+    volumes:
+      - workspace:/workspaces/blkit
+      - ssh-host-keys:/var/lib/blkit/ssh-host-keys
+      - type: bind
+        source: /run/user/1000/podman/podman.sock
+        target: /var/run/docker-host.sock
+      - type: bind
+        source: ${USERPROFILE}/.ssh/devcontainer-authorized-keys
+        target: /run/host-authorized-keys
+        read_only: true
+        bind:
+          create_host_path: false
+
+volumes:
+  workspace:
+    name: blkit-workspace
+  ssh-host-keys:
+    name: blkit-ssh-host-keys

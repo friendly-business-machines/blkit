@@ -9,12 +9,42 @@ set -euo pipefail
 # to that group grants control of host Podman; never make it world-writable.
 socket=/var/run/docker.sock
 host_socket=/var/run/docker-host.sock
+host_authorized_keys=/run/host-authorized-keys
+
+if [[ ! -f "$host_authorized_keys" || ! -r "$host_authorized_keys" ]]; then
+  echo "Host SSH authorized-keys file is missing or unreadable at $host_authorized_keys" >&2
+  exit 1
+fi
+if ! ssh-keygen -lf "$host_authorized_keys" >/dev/null 2>&1; then
+  echo "Host SSH authorized-keys file is invalid at $host_authorized_keys" >&2
+  exit 1
+fi
+sudo install -o dev -g dev -m 600 "$host_authorized_keys" /home/dev/.ssh/authorized_keys
+
+# Remote Compose mounts a dedicated volume here; never replace an existing identity.
+sudo bash -eu <<'SH'
+dir=/var/lib/blkit/ssh-host-keys
+install -d -o root -g root -m 700 "$dir"
+for type in rsa ecdsa ed25519; do
+  key="$dir/ssh_host_${type}_key"
+  if [[ ! -e "$key" && ! -L "$key" ]]; then
+    ssh-keygen -q -t "$type" -N '' -f "$key"
+  fi
+  chown root:root "$key"
+  chmod 600 "$key"
+  # Validate every private key: sshd can otherwise ignore a broken key and start.
+  ssh-keygen -y -P '' -f "$key" >/dev/null
+done
+install -d -m 755 /run/sshd
+sshd -t
+SH
+sudo service ssh start
 
 if [[ -S "$host_socket" ]]; then
   # Docker Desktop presents a root:root socket. Forward it without changing
-  # host permissions or granting vscode membership in the root group.
+  # host permissions or granting dev membership in the root group.
   start_proxy() {
-    sudo socat "UNIX-LISTEN:$socket,unlink-early,fork,mode=600,user=vscode" "UNIX-CONNECT:$host_socket" &
+    sudo socat "UNIX-LISTEN:$socket,unlink-early,fork,mode=600,user=dev" "UNIX-CONNECT:$host_socket" &
     proxy=$!
   }
   start_proxy
@@ -53,11 +83,11 @@ if [[ ! -S "$socket" ]]; then
   exit 1
 fi
 
-# Podman normally maps the host socket owner to vscode with keep-id.
+# Podman normally maps the host socket owner to dev with keep-id.
 if [[ ! -r "$socket" || ! -w "$socket" ]]; then
   gid=$(stat -c %g "$socket")
   if [[ "$gid" == 0 ]]; then
-    echo "Refusing to add vscode to the root group for $socket" >&2
+    echo "Refusing to add dev to the root group for $socket" >&2
     exit 1
   fi
   group=$(getent group "$gid" | cut -d: -f1 || true)
@@ -65,7 +95,7 @@ if [[ ! -r "$socket" || ! -w "$socket" ]]; then
     group="container-engine-socket-$gid"
     sudo groupadd -g "$gid" "$group"
   fi
-  sudo usermod -aG "$group" vscode
+  sudo usermod -aG "$group" dev
   # Existing processes keep their supplementary groups; start the command
   # with freshly initialized groups instead of assuming usermod updates them.
   exec sudo -E setpriv --reuid "$(id -u)" --regid "$(id -g)" --init-groups "$@"

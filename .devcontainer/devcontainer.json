@@ -38,7 +38,7 @@
 
   // User account VS Code uses for terminals, tasks, debug sessions, and extensions.
   // Must match a user that exists in the built image.
-  "remoteUser": "vscode",
+  "remoteUser": "dev",
 
   // Podman publishes Testcontainers ports on the host, not the container's loopback.
   "containerEnv": { "BLKIT_TESTCONTAINERS_HOST": "host.containers.internal" },
@@ -46,10 +46,10 @@
   // Dev Containers commonly changes the remote user's UID/GID to match the
   // host and avoid bind-mount permission problems. That cannot work when the
   // host UID (e.g. 1000) already belongs to another image user (ubuntu here).
-  // Keep vscode at 1001:1001 and let rootless Podman map the host user to it.
+  // Keep dev at 1001:1001 and let rootless Podman map the host user to it.
   "updateRemoteUserUID": false,
 
-  // In rootless Podman, map each contributor's host UID/GID to vscode's 1001:1001.
+  // In rootless Podman, map each contributor's host UID/GID to dev's 1001:1001.
   // Bind-mounted workspace files then remain owned by that contributor on the host.
   "runArgs": ["--userns=keep-id:uid=1001,gid=1001"],
 
@@ -61,7 +61,7 @@
     "source=${localEnv:XDG_RUNTIME_DIR}/podman/podman.sock,target=/var/run/docker.sock,type=bind"
   ],
 
-  // Keep the image ENTRYPOINT: it grants vscode access to the mounted socket
+  // Keep the image ENTRYPOINT: it grants dev access to the mounted socket
   // before VS Code starts its server. The image CMD keeps the container alive.
   "overrideCommand": false,
 

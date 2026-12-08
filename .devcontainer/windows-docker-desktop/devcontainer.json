@@ -18,7 +18,7 @@
       }
     }
   },
-  "remoteUser": "vscode",
+  "remoteUser": "dev",
   "updateRemoteUserUID": false,
   "containerEnv": { "BLKIT_TESTCONTAINERS_HOST": "host.docker.internal" },
   "mounts": [
