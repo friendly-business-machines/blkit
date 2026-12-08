@@ -2,6 +2,39 @@
   "defaultProvider": "openai-codex",
   "defaultModel": "gpt-6.1-sol",
   "defaultThinkingLevel": "high",
+  "skills": [
+    "!**/skills/diagnosing-superpowers/**",
+    "!**/skills/dispatching-parallel-agents/**",
+    "!**/skills/executing-plans/**",
+    "!**/skills/finishing-a-development-branch/**",
+    "!**/skills/receiving-code-review/**",
+    "!**/skills/requesting-code-review/**",
+    "!**/skills/subagent-driven-development/**",
+    "!**/skills/test-driven-development/**",
+    "!**/skills/using-git-worktrees/**",
+    "!**/skills/using-superpowers/**",
+    "!**/skills/verification-before-completion/**",
+    "!**/skills/writing-plans/**",
+    "!**/skills/writing-skills/**",
+    "!**/skills/ponytail/**",
+    "!**/skills/ponytail-audit/**",
+    "!**/skills/ponytail-debt/**",
+    "!**/skills/ponytail-gain/**",
+    "!**/skills/ponytail-help/**",
+    "!**/skills/ponytail-review/**",
+    "!**/skills/review-rust-google/**",
+    "!**/skills/review-rust-microsoft/**",
+    "!**/skills/review-rust-project/**",
+    "!**/skills/rust-skills/**",
+    "!**/skills/application-errors/**",
+    "!**/skills/error-handling-basics/**",
+    "!**/skills/find-crate-source/**",
+    "!**/skills/library-errors/**",
+    "!**/skills/rust-best-practice/**",
+    "!**/skills/postgres-best-practices/**",
+    "!**/skills/supabase-postgres-best-practices/**",
+    "!**/skills/council-mode/**"
+  ],
   "packages": [
     "npm:@dietrichgebert/ponytail@5.1.0",
     "npm:@lll9p/pi-better-compaction@0.7.4",
@@ -16,17 +49,7 @@
     "agentOverrides": {
       "worker": {
         "skills": [
-          "ponytail",
-          "systematic-debugging",
-          "test-driven-development",
-          "application-errors",
-          "error-handling-basics",
-          "find-crate-source",
-          "library-errors",
-          "rust-best-practice",
-          "postgres-best-practices",
-          "supabase-postgres-best-practices",
-          "rust-skills"
+          "systematic-debugging"
         ]
       }
     }
