@@ -9,11 +9,14 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[path = "../../../tools/test-support/cargo.rs"]
+mod test_cargo;
+
 use blkit_transpiler::project::Project;
 use serde_json::{Value, json};
 
 fn cargo(manifest: &Path, args: &[&str], label: &str) -> String {
-    let output = Command::new("cargo")
+    let output = test_cargo::command()
         .args(args)
         .arg("--offline")
         .arg("--manifest-path")

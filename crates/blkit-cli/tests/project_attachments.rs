@@ -1,3 +1,6 @@
+#[path = "../../../tools/test-support/cargo.rs"]
+mod test_cargo;
+
 use blkit_transpiler::project::Project;
 use std::{
     fs,
@@ -138,7 +141,7 @@ fn generated_attachment_features_are_role_specific() {
 
 fn build(root: &Path) -> PathBuf {
     let manifest = root.join(".blkit/Cargo.toml");
-    let output = Command::new("cargo")
+    let output = test_cargo::command()
         .args(["build", "--offline", "--manifest-path"])
         .arg(&manifest)
         .output()
@@ -149,7 +152,7 @@ fn build(root: &Path) -> PathBuf {
         String::from_utf8_lossy(&output.stderr)
     );
     if root.join(".blkit/api/Cargo.toml").exists() {
-        let output = Command::new("cargo")
+        let output = test_cargo::command()
             .args(["build", "--offline", "--manifest-path"])
             .arg(root.join(".blkit/api/Cargo.toml"))
             .output()

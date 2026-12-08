@@ -1,3 +1,6 @@
+#[path = "../../../tools/test-support/cargo.rs"]
+mod test_cargo;
+
 use blkit_transpiler::transpile;
 use std::{
     fs,
@@ -25,7 +28,7 @@ fn compile_and_test(source: &str, assertion: &str) {
     let core = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../blkit-core");
     fs::write(directory.join("Cargo.toml"), format!("[package]\nname = {name:?}\nversion = \"0.0.0\"\nedition = \"2024\"\n[dependencies]\nblkit-core = {{ path = {core:?} }}\nrust_decimal = \"1.39\"\nchrono = {{ version = \"0.4\", features = [\"serde\"] }}\nserde = \"1\"\nserde_json = \"1\"\n")).unwrap();
     fs::write(directory.join("src/lib.rs"), format!("{generated}\n#[cfg(test)] mod generated_checks {{ use blkit_core as blkit; use super::*; #[test] fn behavior() {{ {assertion} }} }}")).unwrap();
-    let result = Command::new("cargo")
+    let result = test_cargo::disposable()
         .args(["test", "--offline", "--manifest-path"])
         .arg(directory.join("Cargo.toml"))
         .env("CARGO_TARGET_DIR", nested_target())
@@ -38,6 +41,33 @@ fn compile_and_test(source: &str, assertion: &str) {
         String::from_utf8_lossy(&result.stderr)
     );
     fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
+fn generated_consumers_release_shared_target_artifacts() {
+    let receipt = std::env::temp_dir().join(format!("blkit-build-receipt-{}", std::process::id()));
+    for _ in 0..2 {
+        compile_and_test(
+            "namespace regression; version \"1\"; decision_task check { input value: Number; output result: Number = out; literal_expression out { output result: Number; expression value + 1; } }",
+            &format!(
+                "std::fs::write({receipt:?}, env!(\"CARGO_PKG_NAME\")).unwrap(); assert_eq!(check(Number::ONE).unwrap(), Number::from(2));"
+            ),
+        );
+        let package = fs::read_to_string(&receipt).unwrap().replace('-', "_");
+        fs::remove_file(&receipt).unwrap();
+        let artifacts: Vec<_> = fs::read_dir(nested_target().join("debug/deps"))
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|name| {
+                name.starts_with(&format!("{package}-"))
+                    || name.starts_with(&format!("lib{package}-"))
+            })
+            .collect();
+        assert!(
+            artifacts.is_empty(),
+            "disposable package artifacts leaked: {artifacts:?}"
+        );
+    }
 }
 
 #[test]
@@ -334,7 +364,7 @@ fn direct_source_compiles_with_core_without_transpiler_dependency() {
     )
     .unwrap();
     fs::write(directory.join("src/lib.rs"), generated).unwrap();
-    let output = Command::new("cargo")
+    let output = test_cargo::disposable()
         .args(["check", "--offline", "--manifest-path"])
         .arg(directory.join("Cargo.toml"))
         .env("CARGO_TARGET_DIR", nested_target())
@@ -2394,7 +2424,7 @@ fn compile_and_test_graph(source: &str, assertion: &str) {
     let name = directory.file_name().unwrap().to_string_lossy();
     fs::write(directory.join("Cargo.toml"), format!("[package]\nname = {name:?}\nversion = \"0.0.0\"\nedition = \"2024\"\n[dependencies]\nblkit-core = {{ path = {core:?}, default-features = false, features = [\"worker\", \"local-persistence\"] }}\nrust_decimal = {{ version = \"1.39\", features = [\"serde-str\"] }}\nserde = {{ version = \"1\", features = [\"derive\"] }}\nserde_json = \"1\"\nchrono = {{ version = \"0.4\", features = [\"serde\"] }}\ntokio = {{ version = \"1\", features = [\"macros\", \"rt-multi-thread\", \"time\"] }}\n")).unwrap();
     fs::write(directory.join("src/lib.rs"), format!("{generated}\n#[cfg(test)] mod checks {{ use blkit_core as blkit; use super::*; #[tokio::test] async fn graph() {{ {assertion} }} }}")).unwrap();
-    let result = Command::new("cargo")
+    let result = test_cargo::disposable()
         .args(["test", "--manifest-path"])
         .arg(directory.join("Cargo.toml"))
         .env("CARGO_TARGET_DIR", nested_target())

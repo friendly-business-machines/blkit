@@ -477,13 +477,19 @@ The first argument is the local in-process Turso database path (default `blkit.d
 
 In VS Code, run **Dev Containers: Reopen in Container** and select the configuration for your host: the existing **blkit (Ubuntu 26.04 LTS)** option is for Fedora Silverblue with rootless Podman; **blkit (Windows + Docker Desktop)** is for Windows VS Code with a Windows checkout and Docker Desktop's WSL 2 backend. Both use the same Dockerfile. The Windows option forwards Docker Desktop's socket without making the host socket world-writable; do not use it from a VS Code Remote–WSL window.
 
-If the checkout is on a Windows-backed mount (such as WSL's `/mnt/c` or a devcontainer's 9p-mounted `/workspaces`), keep Cargo build output on a Linux filesystem. On this setup, the full suite passed with:
+Run tests through the bounded build runner (Python 3 standard library only, included in the devcontainer):
 
 ```sh
-CARGO_TARGET_DIR=/tmp/blkit-generated-test-target CARGO_BUILD_JOBS=8 cargo test --all --workspace -- --test-threads=4
+CARGO_TARGET_DIR=/tmp/blkit-test-target python3 tools/cargo-test.py test --all --workspace -- --test-threads=1
 ```
 
-Project integration tests use distinct generated binary names, so test threads can run in parallel. Moving the target directory is not specific to WSL and is unnecessary when Cargo already builds on a fast Linux filesystem. `/tmp` may be cleared between sessions, so use a persistent Linux filesystem if you need the build cache to survive restarts.
+Reuse **one** test target; do not create a fresh target directory for each run or agent. On Windows-backed checkouts, keep it on a Linux filesystem, not the checkout mount. `/tmp` may be cleared between sessions; a persistent Linux directory also works. Moving builds into Docker/WSL does **not** give them independent Windows host capacity.
+
+The runner disables debug information and incremental caches for nested test builds, defaults to two build jobs, and monitors the entire Cargo process tree. It stops builds above **20 GiB of allocated target files** or below **10 GiB free** on the target filesystem, checkout filesystem, or `/mnt/c` when exposed. In the Windows devcontainer the checkout mount exposes host-drive free space; a checkout stored wholly inside a Linux VHD does not expose its Windows backing drive unless a host mount is available. These are safety stops, not automatic cache deletion. Do not bypass them or start another target after a stop: inspect the existing cache first. Run PostgreSQL tests serially.
+
+Disposable generated compile/test packages are cleaned after execution, including compilation and runtime failures; their sources and diagnostics remain on failure, and reusable dependency artifacts remain cached. Runtime-fixture builds deliberately retain executables for later process/restart tests; those cached outputs are covered by the same disk budget. Cargo's package cleanup is not path-specific, so do not share this dedicated test target with unrelated manual consumer builds.
+
+Workspace dev/test profiles also disable debug information and incremental compilation without disabling assertions or overflow checks. Release builds are unchanged. For manual debugging outside the bounded test runner, opt in with `CARGO_PROFILE_DEV_DEBUG=2 CARGO_INCREMENTAL=1 cargo build`; clean that debugging cache when finished. New nested Cargo test helpers must use `tools/test-support/cargo.rs`, choosing `disposable()` only when execution finishes inside Cargo, never when a caller still needs the binary.
 
 ## PostgreSQL integration tests
 

@@ -2,3 +2,13 @@
 members = ["crates/blkit-cli", "crates/blkit-transpiler", "crates/blkit-core", "tools/dev-harness"]
 resolver = "2"
 default-members = ["crates/blkit-cli"]
+
+# Generated-consumer tests otherwise retain large debug and incremental caches.
+# Assertions and overflow checks remain enabled; release builds are unchanged.
+[profile.dev]
+debug = 0
+incremental = false
+
+[profile.test]
+debug = 0
+incremental = false

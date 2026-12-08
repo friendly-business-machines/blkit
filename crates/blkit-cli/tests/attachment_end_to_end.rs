@@ -1,3 +1,6 @@
+#[path = "../../../tools/test-support/cargo.rs"]
+mod test_cargo;
+
 use blkit_transpiler::project::Project;
 use serde_json::{Value, json};
 use std::{
@@ -119,7 +122,7 @@ fn generate(root: &Path, name: &str, target: &str, reader: &str, local: bool) {
         reader,
     )
     .unwrap();
-    let output = Command::new("cargo")
+    let output = test_cargo::command()
         .args(["build", "--manifest-path"])
         .arg(root.join(".blkit/Cargo.toml"))
         .output()
@@ -130,7 +133,7 @@ fn generate(root: &Path, name: &str, target: &str, reader: &str, local: bool) {
         String::from_utf8_lossy(&output.stderr)
     );
     if target == "api-worker-split" {
-        let output = Command::new("cargo")
+        let output = test_cargo::command()
             .args(["build", "--manifest-path"])
             .arg(root.join(".blkit/api/Cargo.toml"))
             .output()

@@ -17,13 +17,50 @@
   only on completion, an actual blocker requiring a decision, or user direction.
   Do not use OpenSpec for developer tooling, agent instructions, skills, or
   other development-workflow changes.
+- **Execution autonomy after approval:** Approval of an OpenSpec change
+  authorizes the implementation, debugging, review fixes, caller updates,
+  fixture corrections, and verification reasonably necessary to satisfy it.
+  A failed test or build is normally work to resolve, not a permission boundary:
+  diagnose the cause, make the smallest justified in-scope correction, and verify
+  it. Tests may be corrected to reflect the approved contract, but required
+  behavior, coverage, and safety assertions must not be weakened or bypassed.
+  Ask the user only when progress requires changing requirements, choosing a
+  material architectural trade-off, performing a destructive or externally
+  consequential action, exceeding an explicit resource/cost limit, or resolving
+  a genuinely ambiguous decision. The parent owns routine repair decisions.
+  Agent-written briefs must not introduce stricter user-approval gates without
+  a concrete reason; bound delegated workers and resolve routine adjustments in
+  the parent. Continue through ordinary repair/review cycles. Repeated failure
+  requires reassessing the diagnosis, not blind retries or automatically asking
+  the user to manage the next attempt. Automate preservation checks and keep
+  concise change/result handoffs; do not require user-approved exact-edit
+  packets for routine repairs. Keep unrelated-work preservation, security,
+  resource guards, required verification/review, and publication restrictions.
+- **Workflow deadlines:** Use four hours (`options.timeoutMs: 14400000`) for
+  subagent runs and workflows unless the user specifies otherwise. Pass the
+  deadline explicitly: runner defaults do not bound async composite workflows.
+  For async single-agent runs, request a checkpoint ten minutes before the
+  deadline (`options.checkpointBeforeDeadlineMs: 600000`). Deadlines bound
+  individual executions, not permission to finish an approved task. Checkpoint
+  when a run ends; a subsequent user instruction to continue authorizes a fresh
+  run under the default timeout unless an explicit overall deadline or spending
+  cap applies. Time between runs does not consume the next run's budget. Keep
+  individual test-command timeouts and disk/resource safeguards unchanged.
 - **Superpowers** owns the engineering method: clarification, design review,
   TDD, and implementation discipline. Do not create a second competing plan
   when OpenSpec already has one; use its artifacts as the input.
-- **pi-subagents** provides optional delegation. Delegate bounded research,
-  implementation, or review tasks only when useful, and keep OpenSpec artifacts
-  and final decisions in the parent session. Prefer a fresh reviewer after
-  implementation.
+- **pi-subagents** keeps implementation detail out of the parent context.
+  Delegate substantial implementation, debugging, and verification to bounded
+  workers by default, including sequential review-fix passes. Coupled files
+  belong to one worker; delegation does not require parallelism. Keep one source
+  writer per worktree. The parent retains the overall approved plan, OpenSpec
+  artifacts, progress ledger, authority decisions, review adjudication, and final
+  acceptance. Require durable worker handoffs with changed paths, verification
+  evidence, remaining work, and blockers; use a fresh independent reviewer after
+  implementation. Trivial edits and parent-owned coordination artifacts may stay
+  inline; otherwise use inline implementation only at the user's direction.
+  Report delegation failures rather than silently falling back, and do not let a
+  temporary inline takeover become the default for later passes.
 - **Ponytail** owns implementation economy. After understanding the task,
   prefer no change, existing code, standard-library or native features,
   installed dependencies, and finally the smallest correct diff. It may
@@ -33,7 +70,30 @@
 - Do not use or reintroduce `pi-plan`; it has been removed. Avoid overlapping
   planning/task systems unless a tool is explicitly needed by the active
   workflow.
-- For full-suite verification, run `cargo test --all --workspace -- --test-threads=1`
-  with a command/tool timeout of at least 90 minutes (5,400 seconds). Concurrent
-  PostgreSQL container startups can exhaust resources; a command timeout does
-  not establish that the tests passed or failed.
+- **Docker blockers require evidence.** Before declaring Docker unavailable or
+  recommending a restart, inspect `.devcontainer/container-startup/entrypoint.sh`
+  and the selected devcontainer configuration. Check the configured endpoint,
+  permissions, local `/var/run/docker.sock`, mounted `/var/run/docker-host.sock`
+  when present, and proxy process; use permitted read-only pings to distinguish
+  client, proxy, and host-daemon failures. A failed local connection alone does
+  not establish that Docker is down. Docker Desktop's mounted host socket may be
+  root-owned: a ping as `dev` can fail on permissions while the daemon is
+  healthy, so test that endpoint with permitted `sudo curl --unix-socket` as
+  well as testing the local proxy as `dev`, then confirm with `docker info`.
+  If the host responds but the proxy is missing, use the existing recovery
+  helper rather than inventing another proxy or changing host permissions. If
+  the helper finds an existing local proxy socket but cannot bind, confirm
+  `/var/run/docker.sock` is not itself a mount and has no live listener before
+  removing that stale container-local socket and rerunning the helper. Report
+  the failing boundary and evidence.
+- For full-suite verification, run
+  `python3 tools/cargo-test.py test --all --workspace -- --test-threads=1`
+  with a command/tool timeout of at least 90 minutes (5,400 seconds). This runs
+  the same Cargo suite with live disk-budget monitoring. Reuse one Linux-backed
+  `CARGO_TARGET_DIR`; never create per-agent/per-retry targets or bypass a budget
+  stop by selecting another directory. Nested builds must use
+  `tools/test-support/cargo.rs`; disposable consumers must release their own
+  package artifacts, while runtime fixtures retain binaries until tests finish.
+  Never globally clean a shared target or delete Docker data/volumes to make a
+  test pass. Concurrent PostgreSQL container startups can exhaust resources; a
+  command timeout does not establish that the tests passed or failed.

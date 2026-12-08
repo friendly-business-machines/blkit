@@ -2,6 +2,8 @@
 mod managed_runtime;
 #[path = "support/postgres.rs"]
 mod postgres_fixture;
+#[path = "../../../tools/test-support/cargo.rs"]
+mod test_cargo;
 
 use blkit_transpiler as blkit;
 use std::{
@@ -21,7 +23,7 @@ static NEXT: AtomicUsize = AtomicUsize::new(0);
 
 fn cargo_build(root: &std::path::Path) -> Result<(), String> {
     let manifest = root.join(".blkit/Cargo.toml");
-    let mut command = std::process::Command::new("cargo");
+    let mut command = test_cargo::command();
     command.args(["build", "--manifest-path"]).arg(manifest);
     if root.join(".blkit/Cargo.lock").exists() {
         command.arg("--locked");
@@ -142,7 +144,12 @@ process route {
   bind start.position -> calculate.position;
   bind calculate.result -> done.result;
 }"#;
-    let root = project(MANIFEST, &[("a.bl", route), ("z.bl", declarations)]);
+    let package = format!("orders_list_fixture_{}", std::process::id());
+    let project_manifest = MANIFEST.replace("name = \"orders\"", &format!("name = {package:?}"));
+    let root = project(
+        &project_manifest,
+        &[("a.bl", route), ("z.bl", declarations)],
+    );
     blkit::project::Project::load(&root)
         .unwrap()
         .transpile()
@@ -171,7 +178,7 @@ process route {
 }
 "#);
     fs::write(lib, source).unwrap();
-    let result = std::process::Command::new("cargo")
+    let result = test_cargo::disposable()
         .args(["test", "--offline", "--manifest-path"])
         .arg(&manifest)
         .output()
@@ -181,6 +188,21 @@ process route {
         "{}\n{}",
         String::from_utf8_lossy(&result.stdout),
         String::from_utf8_lossy(&result.stderr)
+    );
+    let target = std::env::var_os("CARGO_TARGET_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| root.join(".blkit/target"));
+    assert!(
+        fs::read_dir(target.join("debug/deps"))
+            .unwrap()
+            .all(|entry| {
+                !entry
+                    .unwrap()
+                    .file_name()
+                    .to_string_lossy()
+                    .contains(&package)
+            }),
+        "disposable list fixture retained compiled artifacts"
     );
     fs::remove_dir_all(root).unwrap();
 }
@@ -702,7 +724,7 @@ async fn generated_remote_roles_validate_only_active_pool_limits() {
             .unwrap();
         cargo_build(&root).unwrap();
         if target == "api-worker-split" && binary == "orders-api" {
-            let output = Command::new("cargo")
+            let output = test_cargo::command()
                 .args(["build", "--manifest-path"])
                 .arg(root.join(".blkit/api/Cargo.toml"))
                 .output()
@@ -936,7 +958,7 @@ pub fn named_graph_definitions() -> Vec<blkit_core::compiled_graph::GraphDefinit
         }
         cargo_build(&root).unwrap();
         if target == "api-worker-split" && binary == "orders-api" {
-            let output = Command::new("cargo")
+            let output = test_cargo::command()
                 .args(["build", "--manifest-path"])
                 .arg(root.join(".blkit/api/Cargo.toml"))
                 .output()
@@ -1284,7 +1306,7 @@ fn generated_local_role_ignores_postgres_pool_settings_and_has_no_postgres_depen
         .transpile()
         .unwrap();
     cargo_build(&root).unwrap();
-    let tree = Command::new("cargo")
+    let tree = test_cargo::command()
         .args(["tree", "--edges", "normal", "--manifest-path"])
         .arg(root.join(".blkit/Cargo.toml"))
         .output()
@@ -1372,7 +1394,7 @@ async fn generated_role_executables_smoke() {
         cargo_build(&root).unwrap();
         if target == "api-worker-split" {
             let api = root.join(".blkit/api/Cargo.toml");
-            let output = std::process::Command::new("cargo")
+            let output = test_cargo::command()
                 .args(["build", "--manifest-path"])
                 .arg(api)
                 .output()
@@ -1785,7 +1807,7 @@ fn combined_and_split_targets_build_their_role_binaries() {
                 manifest.contains("api-server") && !manifest.contains("\"worker\""),
                 "{manifest}"
             );
-            let output = std::process::Command::new("cargo")
+            let output = test_cargo::command()
                 .args(["build", "--manifest-path"])
                 .arg(api)
                 .output()
@@ -2118,7 +2140,7 @@ fn project_builds_a_reusable_library_from_multiple_scopes_and_cross_file_tasks()
     fs::create_dir_all(consumer.join("src")).unwrap();
     fs::write(consumer.join("Cargo.toml"), format!("[package]\nname = \"consumer\"\nversion = \"0.0.0\"\nedition = \"2024\"\n[dependencies]\norders = {{ path = {:?} }}\nserde_json = \"1\"\n", root.join(".blkit").to_str().unwrap())).unwrap();
     fs::write(consumer.join("src/lib.rs"), "#[test] fn imported_processes_run() { let defs = orders::named_graph_definitions(); assert_eq!(defs.len(), 2); let graph = defs.into_iter().find(|d| d.version == \"1\").unwrap(); let input = serde_json::json!({\"input\": {\"value\": \"2\"}}); let mut checkpoint = graph.checkpoint(&input).unwrap(); assert_eq!(graph.run(&input, &mut checkpoint).unwrap(), serde_json::json!({\"value\":\"2\"})); }\n").unwrap();
-    let output = std::process::Command::new("cargo")
+    let output = test_cargo::disposable()
         .args(["test", "--offline", "--manifest-path"])
         .arg(consumer.join("Cargo.toml"))
         .env(
@@ -2155,7 +2177,7 @@ fn project_string_helpers_are_available_to_generated_crate_and_consumer() {
     fs::create_dir_all(consumer.join("src")).unwrap();
     fs::write(consumer.join("Cargo.toml"), format!("[package]\nname = \"string_consumer\"\nversion = \"0.0.0\"\nedition = \"2024\"\n[dependencies]\norders = {{ path = {:?} }}\nserde_json = \"1\"\n", root.join(".blkit").to_str().unwrap())).unwrap();
     fs::write(consumer.join("src/lib.rs"), "#[test] fn generated_strings() { assert_eq!(orders::scope_0::first(\"éx\".into()).unwrap(), \"é\"); assert!(orders::scope_0::check(\"[\".into()).is_err()); let graph = orders::named_graph_definitions().remove(0); let input = serde_json::json!({\"input\":\"éx\"}); let mut checkpoint = graph.checkpoint(&input).unwrap(); assert_eq!(graph.run(&input, &mut checkpoint).unwrap(), serde_json::json!(\"é\")); }\n").unwrap();
-    let output = std::process::Command::new("cargo")
+    let output = test_cargo::disposable()
         .args(["test", "--offline", "--manifest-path"])
         .arg(consumer.join("Cargo.toml"))
         .env(

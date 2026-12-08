@@ -1,9 +1,11 @@
 //! Test-owned generated remote packages; nested builds inherit Cargo target/profile controls.
+#[path = "cargo.rs"]
+mod test_cargo;
+
 use blkit_transpiler::project::Project;
 use std::{
     fs,
     path::PathBuf,
-    process::Command,
     sync::atomic::{AtomicUsize, Ordering},
 };
 
@@ -63,7 +65,7 @@ impl Generated {
         } else {
             self.package.clone()
         };
-        let output = Command::new("cargo")
+        let output = test_cargo::command()
             .args(["build", "--offline", "--manifest-path"])
             .arg(package.join("Cargo.toml"))
             .output()
@@ -75,7 +77,7 @@ impl Generated {
             "generated build failed; log: {}",
             log.display()
         );
-        let tree = Command::new("cargo")
+        let tree = test_cargo::command()
             .args([
                 "tree",
                 "--offline",
