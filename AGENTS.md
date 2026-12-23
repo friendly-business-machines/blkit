@@ -1,5 +1,24 @@
 # Agent workflow
 
+- **Code retrieval:** Prefer `fd` for paths, `rg` for text, `ast-grep` for
+  Rust patterns, and Serena (when available) for outlines, definitions, and
+  references. Start with relevant symbols and expand as needed. Check `.bl`
+  fixtures, macros, and generated Rust strings with `rg` because semantic
+  references can miss them. For dependency questions, filter `cargo tree`
+  or `cargo metadata --format-version 1` to the relevant packages and features.
+- **Optional Rust checks:** For public API changes, use
+  `cargo semver-checks -p blkit-core --baseline-rev <base> --default-features`
+  and include affected features with `--features`. Treat `cargo machete --json`
+  as advisory. Check stderr, crate aliases, generated code and shared test
+  helpers before removing dependencies. For unfamiliar public APIs, use the
+  standalone CLI `rust-docs-mcp call get_item --params` with the crate,
+  version from `Cargo.lock` and item path as JSON. No MCP server is needed.
+- **Command output:** Start with `git status --short`, `git log --oneline`,
+  `git diff --stat`, or `rg -l` for an overview. Use `rtk` only for optional
+  previews. It can omit matches, hunks, and diagnostic details. Use native
+  output for review and exact searches. For verbose checks, save the complete
+  log locally, preserve the original exit status, and inspect failures in
+  context. Keep required verification commands unchanged.
 - **Explicit slash-command requests** select the named workflow even when the
   command appears inside a sentence (for example, “Please continue to
   `/opsx-implement add-business-language-tables`”). If its prompt has not been

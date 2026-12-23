@@ -1,0 +1,10 @@
+#!/bin/sh
+# cc-rs passes LLVM target triples. Zig omits the "unknown" vendor.
+for arg do
+    shift
+    case "$arg" in
+        --target=*-unknown-linux-gnu) arg="${arg%-unknown-linux-gnu}-linux-gnu" ;;
+    esac
+    set -- "$@" "$arg"
+done
+exec zig cc "$@"

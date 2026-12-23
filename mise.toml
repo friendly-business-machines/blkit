@@ -1,0 +1,33 @@
+[tools]
+codex = "0.179.0"
+gh = "2.98.0"
+pi = "1.11.0"
+ast-grep = "0.51.4"
+ripgrep = "16.0.0"
+rtk = "1.4.0"
+uv = "0.12.5"
+python = "3.15.3"
+rust = { version = "1.100.1", components = ["rust-analyzer", "rust-src", "rustfmt", "clippy", "rust-docs"] }
+zig = "0.15.2"
+"github:obi1kenobi/cargo-semver-checks" = "0.52.0"
+"github:bnjbvr/cargo-machete" = "0.10.1"
+"github:snowmead/rust-docs-mcp" = "1.3.0"
+fd = "10.5.2"
+jq = "1.8.2"
+node = "24.19.0"
+"npm:@fission-ai/openspec" = "1.13.2"
+"pypi:serena-agent" = { version = "2.1.0", uvx_args = "--python 3.13" }
+
+[env]
+# rustc and native build scripts look for standalone cc and ar executables.
+_.path = ["scripts/zig"]
+ZIG_GLOBAL_CACHE_DIR = "{{config_root}}/target/zig-cache"
+
+[tasks.openspec-codex]
+description = "Refresh this project's OpenSpec skills for Codex only"
+env = { XDG_CONFIG_HOME = "{{config_root}}/.config", OPENSPEC_TELEMETRY = "0" }
+run = "openspec init --tools codex --no-animation"
+
+[tasks.serena]
+description = "Serve read-only Rust navigation to Codex over stdio"
+run = "python3 tools/serena-mcp.py"

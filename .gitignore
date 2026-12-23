@@ -3,6 +3,10 @@
 debug
 target
 
+# Serena's per-worktree cache and local settings
+/.serena/*
+!/.serena/project.yml
+
 # Python standard-library test tooling
 __pycache__/
 

@@ -1,0 +1,34 @@
+# Use the worktree directory name as the project name.
+language_servers: [rust]
+language_backend: LSP
+agent_interface: tools
+read_only: true
+fixed_tools:
+  - get_symbols_overview
+  - find_symbol
+  - find_referencing_symbols
+  - search_for_pattern
+ignore_all_files_in_gitignore: true
+ignored_paths:
+  - openspec/changes/archive/
+  - node_modules/
+  - .venv/
+ls_specific_settings: {}
+
+# Keep the remaining defaults explicit so Serena doesn't rewrite this file on load.
+encoding: utf-8
+activation_command:
+activation_command_timeout: 180
+line_ending:
+ls_workspace_folders: ["."]
+ls_additional_workspace_folders: []
+excluded_tools: []
+included_optional_tools: []
+excluded_apis: []
+included_apis: []
+default_modes: [no-onboarding, no-memories]
+added_modes: []
+initial_prompt: ""
+symbol_info_budget:
+read_only_memory_patterns: []
+ignored_memory_patterns: []

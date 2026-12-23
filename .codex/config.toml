@@ -1,0 +1,11 @@
+[mcp_servers.serena]
+command = "mise"
+args = ["run", "--raw", "--quiet", "serena"]
+env_vars = ["CARGO_TARGET_DIR"]
+enabled_tools = [
+    "get_symbols_overview",
+    "find_symbol",
+    "find_referencing_symbols",
+    "search_for_pattern",
+]
+startup_timeout_sec = 60
