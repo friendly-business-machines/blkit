@@ -1,5 +1,8 @@
-#[path = "../../../tools/test-support/cargo.rs"]
+#[path = "../../test-support/fixture.rs"]
+mod fixture;
+#[path = "../../test-support/cargo.rs"]
 mod test_cargo;
+use fixture::Fixture;
 
 use blkit_transpiler::project::Project;
 use serde_json::{Value, json};
@@ -15,9 +18,9 @@ use testcontainers_modules::{
     testcontainers::{ImageExt, runners::AsyncRunner},
 };
 
-#[path = "../../../tools/test-support/managed_runtime.rs"]
+#[path = "../../test-support/managed_runtime.rs"]
 mod managed_runtime;
-#[path = "../../../tools/test-support/seaweed.rs"]
+#[path = "../../test-support/seaweed.rs"]
 mod seaweed;
 
 const SOURCE: &str = r#"namespace orders; version "1";
@@ -51,7 +54,7 @@ async fn main() {
     println!("{}", serde_json::to_string(&files).unwrap());
 }
 "#;
-#[path = "../../../tools/test-support/remote_attachment_reader.rs"]
+#[path = "../../test-support/remote_attachment_reader.rs"]
 mod remote_attachment_reader;
 use remote_attachment_reader::SOURCE as REMOTE_READER;
 
@@ -64,11 +67,15 @@ impl Drop for Server {
 }
 
 fn binary(root: &Path, name: &str) -> PathBuf {
-    std::env::var_os("CARGO_TARGET_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| root.join(".blkit/target"))
-        .join("debug")
-        .join(name)
+    let shared = test_cargo::target();
+    let target = if root.starts_with(shared.join("blkit-tmp")) {
+        shared
+    } else {
+        std::env::var_os("CARGO_TARGET_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| root.join(".blkit/target"))
+    };
+    target.join("debug").join(name)
 }
 
 #[test]
@@ -97,7 +104,7 @@ fn generated_binary_path_without_target_dir_uses_project_target() {
     );
 }
 
-fn generate(root: &Path, name: &str, target: &str, reader: &str, local: bool) {
+fn generate(root: &Fixture, name: &str, target: &str, reader: &str, local: bool) {
     fs::create_dir_all(root).unwrap();
     fs::write(
         root.join("blkit.toml"),
@@ -124,7 +131,7 @@ fn generate(root: &Path, name: &str, target: &str, reader: &str, local: bool) {
     .unwrap();
     let output = test_cargo::command()
         .args(["build", "--manifest-path"])
-        .arg(root.join(".blkit/Cargo.toml"))
+        .arg(root.build_manifest())
         .output()
         .unwrap();
     assert!(
@@ -654,25 +661,11 @@ async fn scenario(root: &Path, database: &str, name: &str, target: &str, cloud: 
 
 #[tokio::test]
 async fn generated_local_multipart_start_and_reply_survive_restart_with_worker_readable_bytes() {
-    let root =
-        std::env::temp_dir().join(format!("blkit-attachment-e2e-local-{}", std::process::id()));
-    generate(
-        &root,
-        "attachment_local_fixture",
-        "api-worker",
-        LOCAL_READER,
-        true,
-    );
+    let root = Fixture::new("attachment_local_fixture");
+    let name = root.file_name().unwrap().to_str().unwrap();
+    generate(&root, name, "api-worker", LOCAL_READER, true);
     let database = root.join("instances.db");
-    scenario(
-        &root,
-        database.to_str().unwrap(),
-        "attachment_local_fixture",
-        "api-worker",
-        None,
-    )
-    .await;
-    fs::remove_dir_all(root).unwrap();
+    scenario(&root, database.to_str().unwrap(), name, "api-worker", None).await;
 }
 
 #[tokio::test]
@@ -694,12 +687,9 @@ async fn generated_combined_and_split_remote_multipart_survive_worker_handoff_vi
         ("api-worker", "attachment_combined_fixture"),
         ("api-worker-split", "attachment_split_fixture"),
     ] {
-        let root = std::env::temp_dir().join(format!(
-            "blkit-attachment-e2e-{name}-{}",
-            std::process::id()
-        ));
+        let root = Fixture::new(name);
+        let name = root.file_name().unwrap().to_str().unwrap();
         generate(&root, name, target, REMOTE_READER, false);
         scenario(&root, &url, name, target, Some(&endpoint)).await;
-        fs::remove_dir_all(root).unwrap();
     }
 }

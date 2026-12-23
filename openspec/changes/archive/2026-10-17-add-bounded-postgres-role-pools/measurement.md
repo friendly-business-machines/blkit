@@ -1,5 +1,7 @@
 # Single-client baseline — task 1.1
 
+> The historical [worker](worker-persistence-diagnostic.patch) and [pool](pool-persistence-diagnostic.patch) patches are archived alongside this report. To reproduce an instrumented run, copy the corresponding patch to `tools/dev-harness/` in the historical checkout used below.
+
 Measured 2026-10-17 UTC with the task-1.1 harness at `22e635916fd756449a1565a3a249d1df1ab91179` and the unchanged single-client `PostgresStore` from base `219d09596a4ec1bc5ee9752a350bd0732a7bbb5e`, before any permanent pool change. Five successive, uninstrumented test invocations on one privately provisioned disposable PostgreSQL database passed in all three modes. This is a baseline, **not** a pool-size/default decision; task 4.1 owns the size sweep and decision. Raw test logs: `/tmp/blkit-task11-baseline-{1..5}.log` on the measurement host (ephemeral, not committed).
 
 ## Environment and reproduction

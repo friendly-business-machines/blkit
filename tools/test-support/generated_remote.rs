@@ -1,16 +1,16 @@
 //! Test-owned generated remote packages; nested builds inherit Cargo target/profile controls.
+#[path = "fixture.rs"]
+mod fixture;
 #[path = "cargo.rs"]
 mod test_cargo;
+use fixture::Fixture;
 
 use blkit_transpiler::project::Project;
-use std::{
-    fs,
-    path::PathBuf,
-    sync::atomic::{AtomicUsize, Ordering},
-};
+use std::{fs, path::PathBuf};
 
 pub struct Generated {
     pub root: PathBuf,
+    fixture: Fixture,
     package: PathBuf,
     pub name: String,
     pub build_target: &'static str,
@@ -25,15 +25,9 @@ impl Generated {
     }
 
     pub fn with_source(target: &'static str, source: &str) -> Self {
-        static NEXT: AtomicUsize = AtomicUsize::new(0);
-        let name = format!(
-            "remote_{}_{}_{}",
-            target.replace('-', "_"),
-            std::process::id(),
-            NEXT.fetch_add(1, Ordering::Relaxed)
-        );
-        let root = std::env::temp_dir().join(&name);
-        fs::create_dir_all(&root).unwrap();
+        let fixture = Fixture::new(&format!("remote_{}", target.replace('-', "_")));
+        let root = fixture.to_path_buf();
+        let name = root.file_name().unwrap().to_str().unwrap().to_owned();
         fs::write(
             root.join("blkit.toml"),
             format!(
@@ -52,6 +46,7 @@ impl Generated {
         Project::load(&root).unwrap().transpile().unwrap();
         let package = root.join(".blkit");
         Self {
+            fixture,
             root,
             package,
             name,
@@ -60,6 +55,7 @@ impl Generated {
     }
 
     pub fn build(&self, api_member: bool) -> PathBuf {
+        self.fixture.build_manifest();
         let package = if api_member {
             self.package.join("api")
         } else {
@@ -70,7 +66,8 @@ impl Generated {
             .arg(package.join("Cargo.toml"))
             .output()
             .unwrap();
-        let log = std::env::temp_dir().join(format!("{}-build-{}.log", self.name, api_member));
+        fs::create_dir_all(self.root.join("logs")).unwrap();
+        let log = self.root.join(format!("logs/build-{api_member}.log"));
         fs::write(&log, [&output.stdout[..], &output.stderr[..]].concat()).unwrap();
         assert!(
             output.status.success(),
@@ -126,15 +123,7 @@ impl Generated {
                 "API acquired worker logging dependencies"
             );
         }
-        let target = std::env::var_os("CARGO_TARGET_DIR")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| self.package.join("target"));
+        let target = test_cargo::target();
         target.join("debug")
-    }
-}
-
-impl Drop for Generated {
-    fn drop(&mut self) {
-        fs::remove_dir_all(&self.root).unwrap();
     }
 }

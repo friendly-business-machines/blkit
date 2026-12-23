@@ -1,26 +1,26 @@
+#[path = "../../../tools/test-support/child.rs"]
+mod child;
+use child::Child;
+#[path = "../../../tools/test-support/fixture.rs"]
+mod fixture;
 #[path = "../../../tools/test-support/cargo.rs"]
 mod test_cargo;
+use fixture::Fixture;
 
 use blkit_transpiler::project::Project;
 use std::{
     fs,
     path::{Path, PathBuf},
     process::{Command, Stdio},
-    sync::atomic::{AtomicUsize, Ordering},
     time::{Duration, Instant},
 };
 
-static NEXT: AtomicUsize = AtomicUsize::new(0);
 const SOURCE: &str = "namespace orders; version \"1\";\n";
 
-fn generated(target: &str, persistence: &str) -> PathBuf {
-    let suffix = NEXT.fetch_add(1, Ordering::Relaxed);
-    let root = std::env::temp_dir().join(format!(
-        "blkit-attachment-project-{}-{suffix}",
-        std::process::id()
-    ));
-    fs::create_dir_all(&root).unwrap();
-    fs::write(root.join("blkit.toml"), format!("[project]\nname = \"attachments_fixture_{suffix}\"\nblkit = \"0.1.0\"\nbuild_target = {target:?}\n{persistence}")).unwrap();
+fn generated(target: &str, persistence: &str) -> Fixture {
+    let root = Fixture::new("attachments_fixture");
+    let name = root.file_name().unwrap().to_str().unwrap();
+    fs::write(root.join("blkit.toml"), format!("[project]\nname = \"{name}\"\nblkit = \"0.1.0\"\nbuild_target = {target:?}\n{persistence}")).unwrap();
     if target != "api-only" {
         fs::write(root.join("route.bl"), SOURCE).unwrap();
     }
@@ -135,12 +135,11 @@ fn generated_attachment_features_are_role_specific() {
                 vec!["api-server", "remote-persistence", "attachment-cloud"]
             );
         }
-        fs::remove_dir_all(root).unwrap();
     }
 }
 
-fn build(root: &Path) -> PathBuf {
-    let manifest = root.join(".blkit/Cargo.toml");
+fn build(root: &Fixture) -> PathBuf {
+    let manifest = root.build_manifest();
     let output = test_cargo::command()
         .args(["build", "--offline", "--manifest-path"])
         .arg(&manifest)
@@ -163,23 +162,11 @@ fn build(root: &Path) -> PathBuf {
             String::from_utf8_lossy(&output.stderr)
         );
     }
-    std::env::var_os("CARGO_TARGET_DIR")
-        .map(PathBuf::from)
-        .unwrap_or(root.join(".blkit/target"))
-        .join("debug")
+    test_cargo::target().join("debug")
 }
 
 fn binary_name(root: &Path, role: &str) -> String {
-    format!(
-        "attachments_fixture_{}-{role}",
-        root.file_name()
-            .unwrap()
-            .to_str()
-            .unwrap()
-            .rsplit('-')
-            .next()
-            .unwrap()
-    )
+    format!("{}-{role}", root.file_name().unwrap().to_str().unwrap())
 }
 
 fn missing_cloud(binary: &Path, args: &[&str]) {
@@ -266,7 +253,6 @@ fn generated_remote_roles_reject_missing_cloud_before_postgres() {
             let binary = target_dir.join(binary_name(&root, role));
             missing_cloud(&binary, &[]);
         }
-        fs::remove_dir_all(root).unwrap();
     }
 }
 
@@ -279,19 +265,21 @@ fn generated_local_default_attachment_directory_is_writable_before_serving() {
         let root = generated(target, persistence);
         let binary = build(&root).join(binary_name(&root, role));
         let db = root.join("instance.db");
-        let mut child = Command::new(binary)
-            .arg(&db)
-            .args(["2", "127.0.0.1:0"])
-            .env_remove("BLKIT_ATTACHMENT_ROOT")
-            .env_remove("BLKIT_LOG_OUTPUTS")
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap();
+        let mut child = Child(
+            Command::new(&binary)
+                .arg(&db)
+                .args(["2", "127.0.0.1:0"])
+                .env_remove("BLKIT_ATTACHMENT_ROOT")
+                .env_remove("BLKIT_LOG_OUTPUTS")
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap(),
+        );
         let start = Instant::now();
         while !root.join("attachments").exists() && start.elapsed() < Duration::from_secs(10) {
             assert!(
-                child.try_wait().unwrap().is_none(),
+                child.0.try_wait().unwrap().is_none(),
                 "local binary exited before creating attachment directory"
             );
             std::thread::sleep(Duration::from_millis(25));
@@ -301,17 +289,17 @@ fn generated_local_default_attachment_directory_is_writable_before_serving() {
             "no persistent attachment directory"
         );
         assert!(
-            child.try_wait().unwrap().is_none(),
+            child.0.try_wait().unwrap().is_none(),
             "local binary exited during startup"
         );
         let write = root.join("attachments/probe");
         fs::write(&write, b"writable").unwrap();
         assert_eq!(fs::read(&write).unwrap(), b"writable");
-        child.kill().unwrap();
-        child.wait().unwrap();
+        child.0.kill().unwrap();
+        child.0.wait().unwrap();
         let invalid_root = root.join("not-a-directory");
         fs::write(&invalid_root, b"occupied").unwrap();
-        let output = Command::new(build(&root).join(binary_name(&root, role)))
+        let output = Command::new(&binary)
             .arg(&db)
             .env("BLKIT_ATTACHMENT_ROOT", &invalid_root)
             .env_remove("BLKIT_LOG_OUTPUTS")
@@ -323,6 +311,5 @@ fn generated_local_default_attachment_directory_is_writable_before_serving() {
             "unusable local attachment root accepted: {}",
             String::from_utf8_lossy(&output.stderr)
         );
-        fs::remove_dir_all(root).unwrap();
     }
 }

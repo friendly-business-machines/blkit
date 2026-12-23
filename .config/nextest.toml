@@ -1,0 +1,35 @@
+# Keep the full workspace suite on Cargo. Generated consumers batch within
+# one libtest process, so run them separately with mise run test-generated.
+[profile.local]
+test-threads = 2
+default-filter = '''
+    (kind(lib) - test(/^postgres_store::/) - test(=runtime::tests::cancelled_claim_fetched_after_assignment_is_harmless))
+    | kind(bin)
+    | binary(/^(language|graph_syntax|graph_validation|nullable|table_rows|build_resources|remote_entrypoints)$/)
+    | binary(/^(cli|init|local_boundaries|project_attachments)$/)
+    | (binary(cli_db) & test(/^(db_commands_|credential_arguments_|help_completion_|configuration_errors_)/))
+    | (binary(deployment_end_to_end) & test(/^(same_target_|standalone_api_|split_api_|api_and_worker_)/))
+    | (binary(project)
+        - test(/^generated_remote_/)
+        - test(=generated_role_executables_smoke)
+        - test(=generated_binaries_configure_logging_before_runtime_and_report_failures)
+        - test(=project_worker_binary_claims_only_its_compiled_process_version))
+    | binary(/^(attachments|attachment_local_env|attachment_store|concurrency|engine|logging|multipart|remote_executable|request_validation|store|temporal)$/)
+    | (binary(attachment_config) & test(/^(remote_attachment_|environment_only_)/))
+    | (binary(attachment_reader) & test(/^local_/))
+    | (binary(multipart_routes) & test(/^(json_|multipart_start_|local_)/))
+    | binary(/^(http|attachment_startup|remote_configuration)$/)
+    | (binary(attachment_end_to_end) & test(/^generated_(local_|binary_path_)/))
+'''
+
+# Avoid overlapping nested Cargo invocations and timing-sensitive runtime
+# tests. Lightweight tests can still make progress on the other thread.
+[test-groups]
+serial = { max-threads = 1 }
+
+[[profile.local.overrides]]
+filter = '''
+    binary(/^(build_resources|remote_entrypoints|local_boundaries|project|project_attachments|attachment_end_to_end)$/)
+    | binary(/^(http|engine|concurrency|store|logging|multipart_routes|attachment_startup|init)$/)
+'''
+test-group = "serial"

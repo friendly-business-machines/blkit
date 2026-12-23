@@ -10,10 +10,28 @@ struct InitDirectory(PathBuf);
 
 impl InitDirectory {
     fn new(case: &str) -> Self {
-        let path =
-            std::env::temp_dir().join(format!("blkit-cli-init-{case}-{}", std::process::id()));
-        fs::create_dir(&path).unwrap();
-        Self(path)
+        // init inspects every ancestor for .git, including the checkout around target.
+        // Prefer disk. Sandboxes may only permit /tmp outside the checkout.
+        let bases = [
+            PathBuf::from("/var/tmp"),
+            std::env::temp_dir(),
+            PathBuf::from("/tmp"),
+        ];
+        for base in bases {
+            let Ok(base) = base.canonicalize() else {
+                continue;
+            };
+            if base.ancestors().any(|p| p.join(".git").exists()) {
+                continue;
+            }
+            if let Ok(directory) = tempfile::Builder::new()
+                .prefix(&format!("blkit-cli-init-{case}-"))
+                .tempdir_in(base)
+            {
+                return Self(directory.keep());
+            }
+        }
+        panic!("init tests need a writable temporary directory outside a Git worktree")
     }
 }
 

@@ -8,6 +8,7 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest.mock import patch
 
 SPEC = importlib.util.spec_from_file_location('cargo_test', Path(__file__).with_name('cargo-test.py'))
 BUILD = importlib.util.module_from_spec(SPEC)
@@ -15,8 +16,171 @@ SPEC.loader.exec_module(BUILD)
 
 
 class CargoResources(unittest.TestCase):
+    def temporary_directory(self, **kwargs):
+        target = Path(os.environ.get('CARGO_TARGET_DIR', BUILD.ROOT / 'target')).resolve()
+        BUILD.prepare_target(target)
+        scratch = target / 'blkit-tmp'
+        scratch.mkdir(mode=0o700, parents=True, exist_ok=True)
+        return tempfile.TemporaryDirectory(dir=scratch, **kwargs)
+
+    def test_nested_build_does_not_inherit_parent_package_metadata(self):
+        with self.temporary_directory() as tmp, patch.object(BUILD, 'run') as run:
+            with patch.dict(os.environ, CARGO_MANIFEST_DIR='outer', CARGO_PKG_NAME='outer',
+                            CARGO_PKG_VERSION_MINOR='1', CARGO_BUILD_JOBS='1'):
+                BUILD.main(['--nested', 'build', '--target-dir', tmp])
+            env = run.call_args.args[2]
+            self.assertNotIn('CARGO_MANIFEST_DIR', env)
+            self.assertNotIn('CARGO_PKG_NAME', env)
+            self.assertNotIn('CARGO_PKG_VERSION_MINOR', env)
+            self.assertEqual(env['CARGO_BUILD_JOBS'], '1')
+            self.assertEqual(env['CARGO_TARGET_DIR'], tmp)
+
+    def test_private_run_cleans_only_its_own_files_and_keeps_failed_runs(self):
+        with self.temporary_directory() as tmp:
+            scratch = Path(tmp) / 'blkit-tmp'
+            scratch.mkdir()
+            sibling = scratch / 'another-run'
+            sibling.mkdir()
+            with patch.object(BUILD, 'run', return_value=0) as run:
+                BUILD.main(['test', '--target-dir', tmp])
+                current = Path(run.call_args.args[2]['TMPDIR'])
+                self.assertEqual(current.parent, scratch)
+                self.assertFalse(current.exists())
+                self.assertTrue(sibling.is_dir())
+            with patch.object(BUILD, 'run', return_value=1) as run, patch('sys.stderr') as stderr:
+                BUILD.main(['nextest', 'run', '--target-dir', tmp])
+                failed = Path(run.call_args.args[2]['TMPDIR'])
+                self.assertTrue(failed.is_dir())
+                self.assertIn(str(failed), str(stderr.write.call_args_list))
+                with patch.dict(os.environ, TMPDIR=str(failed)):
+                    BUILD.main(['--nested', 'build', '--target-dir', tmp])
+                    self.assertEqual(Path(run.call_args.args[2]['TMPDIR']), failed)
+
+    def test_cleanup_refuses_manifests_outside_the_selected_target(self):
+        with self.temporary_directory() as tmp:
+            target = Path(tmp) / 'target'
+            foreign = Path(tmp) / 'other'
+            self.crate(foreign, 'foreign', '')
+            with patch.object(BUILD, 'run') as run, patch.object(BUILD, 'clean_generated') as clean:
+                with self.assertRaisesRegex(RuntimeError, 'disposable'):
+                    BUILD.main(['--nested', '--clean-generated', 'test', '--target-dir', str(target),
+                                '--manifest-path', str(foreign / 'Cargo.toml')])
+                run.assert_not_called()
+                clean.assert_not_called()
+
+    def test_extension_cleanup_preserves_external_dependency(self):
+        with self.temporary_directory() as tmp:
+            target = Path(tmp) / 'target'
+            BUILD.prepare_target(target)
+            fixture = target / 'blkit-tmp' / 'blkit_project_test'
+            sibling = Path(tmp) / 'retained'
+            self.crate(sibling, 'retained', 'pub fn answer() -> u8 { 42 }')
+            self.crate(fixture / 'extra', 'extra', 'pub fn value() -> u8 { 42 }')
+            project = fixture / '.blkit'
+            self.crate(project, 'fixture_project', 'pub fn check() { assert_eq!(extra::value(), retained::answer()); }',
+                       f'\n[dependencies]\nextra = {{path = "../extra"}}\nretained = {{path = {json.dumps(str(sibling))}}}\n')
+            env = dict(os.environ, CARGO_TARGET_DIR=str(target))
+            args = ['--manifest-path', str(project / 'Cargo.toml')]
+            self.cargo(['build', '--offline', *args], env)
+            self.assertTrue(any(target.rglob('libextra-*.rlib')))
+            result = subprocess.run([sys.executable, str(BUILD.ROOT / 'tools/cargo-test.py'),
+                                     '--nested', '--release-generated', *args], env=env, capture_output=True)
+            self.assertEqual(result.returncode, 0, result.stderr.decode())
+            self.assertFalse(any(target.rglob('libextra-*.rlib')))
+            self.assertTrue(any(target.rglob('libretained-*.rlib')))
+
+    def test_preexisting_target_is_never_retagged(self):
+        with self.temporary_directory() as tmp:
+            target = Path(tmp)
+            BUILD.prepare_target(target)
+            self.assertFalse((target / 'CACHEDIR.TAG').exists())
+
+    def test_lock_seed_only_applies_to_fresh_unlocked_test_projects(self):
+        with self.temporary_directory() as tmp:
+            root = Path(tmp)
+            scratch = root / 'blkit-tmp'
+            for directory in [scratch / 'blkit_generated_1', scratch / 'fixture/consumer',
+                              scratch / 'fixture/.blkit/api', root / 'user/.blkit', scratch / 'ordinary']:
+                directory.mkdir(parents=True)
+                manifest = directory / 'Cargo.toml'
+                manifest.touch()
+                package = directory.parent if directory.name == 'api' else directory
+                lock = package / 'Cargo.lock'
+                for args in [['test', '--locked'], ['build', '--frozen'], ['update']]:
+                    BUILD.seed_lockfile(manifest, scratch, args)
+                    self.assertFalse(lock.exists())
+                BUILD.seed_lockfile(manifest, scratch, ['test', '--offline'])
+                if not directory.is_relative_to(scratch) or directory.name == 'ordinary':
+                    self.assertFalse(lock.exists())
+                    continue
+                self.assertEqual(lock.read_bytes(), (BUILD.ROOT / 'Cargo.lock').read_bytes())
+                lock.write_bytes(b'preserve me')
+                BUILD.seed_lockfile(manifest, scratch, ['build'])
+                self.assertEqual(lock.read_bytes(), b'preserve me')
+                if directory.name == 'api':
+                    self.assertFalse((directory / 'Cargo.lock').exists())
+
+    def test_private_scratch_follows_target_and_rejects_symlink(self):
+        with self.temporary_directory() as tmp, patch.object(BUILD, 'run') as run:
+            target = Path(tmp)
+            scratch = target / 'blkit-tmp'
+            args = ['build', '--target-dir', tmp]
+            BUILD.main(args)
+            env = run.call_args.args[2]
+            self.assertEqual(Path(env['TMPDIR']), scratch.resolve())
+            if os.name == 'posix':
+                self.assertEqual(scratch.stat().st_mode & 0o077, 0)
+                scratch.rmdir()
+                scratch.symlink_to(target)
+                with self.assertRaisesRegex(RuntimeError, 'symlink'):
+                    BUILD.main(args)
+                run.assert_called_once()
+
+    @unittest.skipUnless(sys.platform == 'linux', 'sharing a supervisor requires procfs')
+    def test_outer_monitor_only_covers_its_live_session_and_target(self):
+        with self.temporary_directory() as tmp:
+            target = Path(tmp)
+            probe = ('import os, runpy, sys\nfrom pathlib import Path\n'
+                     f'covered = runpy.run_path({str(BUILD.ROOT / "tools/cargo-test.py")!r})["supervised"]\n'
+                     'target = Path(sys.argv[1])\n'
+                     'assert covered(target)\n'
+                     'assert not covered(target / "another")\n'
+                     'os.environ["BLKIT_TEST_GUARD"] = "0:" + str(target)\n'
+                     'assert not covered(target)\n')
+            self.assertEqual(BUILD.run([sys.executable, '-c', probe, tmp], target, os.environ.copy()), 0)
+
+    def test_sampling_counts_hard_links_once_and_skips_external_contents(self):
+        with self.temporary_directory() as tmp:
+            root = Path(tmp)
+            target = root / "target"
+            target.mkdir()
+            original = target / "library"
+            original.write_bytes(b"test" * 4096)
+            expected = BUILD.allocated_bytes(target)
+            self.assertGreater(expected, 0)
+            (target / "duplicate").hardlink_to(original)
+            self.assertEqual(BUILD.allocated_bytes(target), expected)
+            if os.name == 'posix':
+                outside = root / "outside"
+                outside.mkdir()
+                (target / "link").symlink_to(outside)
+                before = BUILD.allocated_bytes(target)
+                (outside / "large").write_bytes(b"file" * 4096)
+                self.assertEqual(BUILD.allocated_bytes(target), before)
+
+    def test_cleanup_requires_owned_manifest_and_metadata_before_build(self):
+        with self.temporary_directory() as tmp:
+            target = Path(tmp)
+            args = ['--nested', '--clean-generated', 'test', '--target-dir', str(target)]
+            with patch.object(BUILD, 'run') as run:
+                with self.assertRaisesRegex(RuntimeError, 'disposable'):
+                    BUILD.main([*args, '--manifest-path', str(BUILD.ROOT / 'Cargo.toml')])
+                with self.assertRaisesRegex(RuntimeError, 'metadata'):
+                    BUILD.main([*args, '--manifest-path', str(target / 'missing.toml')])
+                run.assert_not_called()
+
     def test_sampling_tolerates_removed_directories_but_not_inaccessible_ones(self):
-        with tempfile.TemporaryDirectory(prefix='blkit-sampling-test-') as tmp:
+        with self.temporary_directory(prefix='blkit-sampling-test-') as tmp:
             root = Path(tmp)
             self.assertEqual(BUILD.allocated_bytes(root / 'already-removed'), 0)
             if os.name == 'posix' and os.geteuid() != 0:
@@ -36,7 +200,7 @@ class CargoResources(unittest.TestCase):
 
     @unittest.skipUnless(os.name == 'posix', 'process-group assertion uses /proc')
     def test_budget_stops_build_and_its_grandchild(self):
-        with tempfile.TemporaryDirectory(prefix='blkit-budget-test-') as tmp:
+        with self.temporary_directory(prefix='blkit-budget-test-') as tmp:
             root = Path(tmp)
             target = root / 'target'
             child = root / 'child.py'
@@ -64,7 +228,7 @@ class CargoResources(unittest.TestCase):
 
     @unittest.skipUnless(os.name == 'posix', 'process-group assertion uses /proc')
     def test_terminating_guard_does_not_orphan_build(self):
-        with tempfile.TemporaryDirectory(prefix='blkit-interrupt-test-') as tmp:
+        with self.temporary_directory(prefix='blkit-interrupt-test-') as tmp:
             root = Path(tmp)
             child = root / 'child.py'
             child.write_text('import pathlib, os, time\n'
@@ -96,7 +260,7 @@ class CargoResources(unittest.TestCase):
                         pass
 
     def test_generated_success_failure_and_dependency_cache_lifetimes(self):
-        with tempfile.TemporaryDirectory(prefix='blkit-clean-test-') as tmp:
+        with self.temporary_directory(prefix='blkit-clean-test-') as tmp:
             root = Path(tmp)
             target = root / 'target'
             dependency = root / 'dependency'
@@ -113,7 +277,7 @@ class CargoResources(unittest.TestCase):
                 '#[test] fn check() { panic!("expected-runtime-failure"); }',
                 '#[test] fn check() { assert_eq!(retained_dependency::value(), 7); }',
             ]):
-                project = root / f'consumer_{index}'
+                project = target / 'blkit-tmp' / f'consumer_{index}'
                 name = f'disposable_consumer_{index}'
                 self.crate(project, name, source, f'\n[dependencies]\nretained_dependency = {{ path = {json.dumps(str(dependency))} }}\n')
                 result = subprocess.run([sys.executable, str(BUILD.ROOT / 'tools/cargo-test.py'),
@@ -122,15 +286,18 @@ class CargoResources(unittest.TestCase):
                                         env=env, capture_output=True)
                 self.assertEqual(result.returncode == 0, index in [0, 3], result.stderr.decode())
                 self.assertTrue((project / 'src/lib.rs').exists(), 'failure/source evidence must survive cleanup')
-                artifacts = list((target / 'debug/deps').iterdir())
+                # Include fingerprints and compilation outputs in both Cargo layouts.
+                artifacts = [p for p in (target / 'debug').rglob('*') if p.is_file()]
                 self.assertFalse(any(name in path.name for path in artifacts))
-                self.assertTrue(any('retained_sibling' in path.name for path in artifacts))
-                self.assertTrue(any('retained_dependency' in path.name for path in artifacts))
-                self.assertFalse(any(name in path.name for path in (target / 'debug/.fingerprint').iterdir()))
+                self.assertFalse(any(name in path.parts or any(part.startswith(name + '-') for part in path.parts)
+                                     for path in artifacts))
+                for retained in ['retained_sibling', 'retained_dependency']:
+                    self.assertTrue(any(path.match(f'lib{retained}-*.rlib') for path in artifacts))
+                    self.assertTrue(any('fingerprint' in str(path) and retained in str(path) for path in artifacts))
                 incremental = target / 'debug/incremental'
                 self.assertFalse(incremental.exists() and any(incremental.iterdir()))
             # A build (unlike a disposable test) must retain its executable for later use.
-            executable = root / 'executable'
+            executable = target / 'blkit-tmp' / 'executable'
             self.crate(executable, 'retained_executable', 'fn main() { println!("still available"); }', binary=True)
             result = subprocess.run([sys.executable, str(BUILD.ROOT / 'tools/cargo-test.py'),
                                      '--nested', 'build', '--offline', '--manifest-path',
@@ -138,6 +305,14 @@ class CargoResources(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stderr.decode())
             binary = target / 'debug' / ('retained_executable.exe' if os.name == 'nt' else 'retained_executable')
             self.assertEqual(subprocess.check_output([binary]).strip(), b'still available')
+            result = subprocess.run([sys.executable, str(BUILD.ROOT / 'tools/cargo-test.py'),
+                                     '--nested', '--release-generated', '--manifest-path',
+                                     str(executable / 'Cargo.toml')], env=env, capture_output=True)
+            self.assertEqual(result.returncode, 0, result.stderr.decode())
+            self.assertFalse(binary.exists())
+            self.assertFalse(any('retained_executable' in str(path) for path in (target / 'debug').rglob('*')
+                                 if path.is_file()))
+            self.assertTrue(any((target / 'debug').rglob('libretained_dependency-*.rlib')))
 
     @staticmethod
     def crate(root, name, source, dependencies='', binary=False):

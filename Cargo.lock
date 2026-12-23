@@ -428,11 +428,11 @@ dependencies = [
  "postgres-protocol",
  "serde_json",
  "sha2",
+ "tempfile",
  "testcontainers-modules",
  "thiserror",
  "tokio",
  "tokio-postgres",
- "turso",
 ]
 
 [[package]]
@@ -480,17 +480,18 @@ dependencies = [
  "blkit-cli",
  "blkit-core",
  "blkit-transpiler",
- "chrono",
  "http-body-util",
  "rust_decimal",
  "serde",
  "serde_json",
+ "tempfile",
  "testcontainers-modules",
  "tokio",
  "tokio-postgres",
  "tower",
  "tracing",
  "tracing-subscriber",
+ "turso",
  "uuid",
 ]
 
@@ -505,6 +506,7 @@ dependencies = [
  "regex",
  "rust_decimal",
  "serde_json",
+ "tempfile",
  "toml_edit",
 ]
 

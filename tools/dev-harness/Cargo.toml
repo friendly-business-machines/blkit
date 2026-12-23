@@ -4,10 +4,22 @@ version = "0.1.0"
 edition = "2024"
 publish = false
 
+# Integration tests launch these binaries. None has its own unit tests.
+[[bin]]
+name = "blkit-api"
+test = false
+
+[[bin]]
+name = "blkit-dev"
+test = false
+
+[[bin]]
+name = "blkit-worker"
+test = false
+
 [dependencies]
 blkit-core = { version = "=0.1.0", path = "../../crates/blkit-core", features = ["api-server", "worker", "local-persistence", "remote-persistence", "logging", "attachment-local", "attachment-cloud"] }
 axum = "0.8"
-chrono = { version = "0.4", features = ["serde"] }
 rust_decimal = { version = "1.39", features = ["serde-str"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -22,7 +34,9 @@ blkit-transpiler = { version = "=0.1.0", path = "../../crates/blkit-transpiler" 
 blkit-cli = { path = "../../crates/blkit-cli" }
 blkit-transpiler = { version = "=0.1.0", path = "../../crates/blkit-transpiler" }
 http-body-util = "0.1"
+tempfile = "3.27.0"
 testcontainers-modules = { version = "=0.15.0", features = ["postgres"] }
 tokio-postgres = "0.7.18"
 tower = { version = "0.5", features = ["util"] }
 tracing = "0.1"
+turso = { version = "=0.7.2", default-features = false }

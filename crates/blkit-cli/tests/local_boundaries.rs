@@ -9,8 +9,11 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[path = "../../../tools/test-support/fixture.rs"]
+mod fixture;
 #[path = "../../../tools/test-support/cargo.rs"]
 mod test_cargo;
+use fixture::Fixture;
 
 use blkit_transpiler::project::Project;
 use serde_json::{Value, json};
@@ -27,9 +30,10 @@ fn cargo(manifest: &Path, args: &[&str], label: &str) -> String {
         "blkit-local-boundaries-{}-{label}.log",
         std::process::id()
     ));
-    fs::write(&log, [&output.stdout[..], &output.stderr[..]].concat()).unwrap();
-    assert!(output.status.success(), "cargo {args:?}: {}", log.display());
-    println!("cargo {args:?}: {}", log.display());
+    if !output.status.success() {
+        fs::write(&log, [&output.stdout[..], &output.stderr[..]].concat()).unwrap();
+        panic!("cargo {args:?}: {}", log.display());
+    }
     String::from_utf8(output.stdout).unwrap()
 }
 
@@ -90,15 +94,14 @@ fn core_backend_features_are_independent_and_additive() {
 }
 
 struct GeneratedLocal {
-    root: PathBuf,
+    root: Fixture,
     name: String,
 }
 
 impl GeneratedLocal {
     fn new(target: &str) -> Self {
-        let name = format!("local_{}_{}", target.replace('-', "_"), std::process::id());
-        let root = std::env::temp_dir().join(&name);
-        fs::create_dir(&root).unwrap();
+        let root = Fixture::new(&format!("local_{}", target.replace('-', "_")));
+        let name = root.file_name().unwrap().to_str().unwrap().to_owned();
         let generated = Self { root, name };
         fs::write(
             generated.root.join("blkit.toml"),
@@ -119,7 +122,7 @@ impl GeneratedLocal {
     }
 
     fn build(&self, local: bool) -> PathBuf {
-        let manifest = self.root.join(".blkit/Cargo.toml");
+        let manifest = self.root.build_manifest();
         cargo(&manifest, &["build"], &format!("{}-build", self.name));
         let tree = cargo(
             &manifest,
@@ -145,16 +148,7 @@ impl GeneratedLocal {
             assert!(!has_package(&tree, "rustls"));
             assert!(!has_package(&tree, "object_store"));
         }
-        std::env::var_os("CARGO_TARGET_DIR")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| self.root.join(".blkit/target"))
-            .join("debug")
-    }
-}
-
-impl Drop for GeneratedLocal {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.root);
+        test_cargo::target().join("debug")
     }
 }
 
@@ -162,7 +156,8 @@ struct Process(Child);
 
 impl Process {
     fn start(project: &GeneratedLocal, binary: &Path, bind: &str, phase: &str) -> Self {
-        let log = std::env::temp_dir().join(format!("{}-{phase}.log", project.name));
+        fs::create_dir_all(project.root.join("logs")).unwrap();
+        let log = project.root.join(format!("logs/{phase}.log"));
         let output = fs::File::create(&log).unwrap();
         let process = Self(
             Command::new(binary)
@@ -248,9 +243,8 @@ fn completed(bind: &str, id: &str, expected: &str) -> Value {
 
 #[test]
 fn initialized_project_builds_and_completes_local_echo_without_postgres() {
-    let name = format!("local-init-echo-{}", std::process::id());
-    let root = std::env::temp_dir().join(&name);
-    fs::create_dir(&root).unwrap();
+    let root = Fixture::new("local_init_echo");
+    let name = root.file_name().unwrap().to_str().unwrap().to_owned();
     let project = GeneratedLocal { root, name };
     let initialized = Command::new(env!("CARGO_BIN_EXE_blkit"))
         .current_dir(&project.root)
@@ -295,7 +289,13 @@ fn initialized_project_builds_and_completes_local_echo_without_postgres() {
 #[test]
 fn generated_reusable_crate_builds_without_backend_or_administration_dependencies() {
     let project = GeneratedLocal::new("crate");
-    project.build(false);
+    let binaries = project.build(false);
+    let package = project.name.clone();
+    let library = binaries.join(format!("lib{package}.rlib"));
+    assert!(library.exists());
+    drop(project);
+    assert!(!library.exists());
+    test_cargo::assert_released(binaries.parent().unwrap(), &package);
 }
 
 #[test]

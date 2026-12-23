@@ -2,50 +2,20 @@
 mod test_cargo;
 
 use blkit_transpiler::transpile;
-use std::{
-    fs,
-    process::Command,
-    sync::atomic::{AtomicUsize, Ordering},
-};
+use std::{fs, process::Command, sync::atomic::AtomicUsize};
 
 static NEXT: AtomicUsize = AtomicUsize::new(0);
+const REFERENCE: &str = include_str!("../../../docs/reference.md");
 
-fn nested_target() -> std::path::PathBuf {
-    std::env::var_os("CARGO_TARGET_DIR")
-        .map(Into::into)
-        .unwrap_or_else(|| std::env::temp_dir().join("blkit-generated-test-target"))
-}
-
-fn compile_and_test(source: &str, assertion: &str) {
-    let generated = transpile(source).unwrap();
-    let directory = std::env::temp_dir().join(format!(
-        "blkit-generated-{}-{}",
-        std::process::id(),
-        NEXT.fetch_add(1, Ordering::Relaxed)
-    ));
-    fs::create_dir_all(directory.join("src")).unwrap();
-    let name = directory.file_name().unwrap().to_string_lossy();
-    let core = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../blkit-core");
-    fs::write(directory.join("Cargo.toml"), format!("[package]\nname = {name:?}\nversion = \"0.0.0\"\nedition = \"2024\"\n[dependencies]\nblkit-core = {{ path = {core:?} }}\nrust_decimal = \"1.39\"\nchrono = {{ version = \"0.4\", features = [\"serde\"] }}\nserde = \"1\"\nserde_json = \"1\"\n")).unwrap();
-    fs::write(directory.join("src/lib.rs"), format!("{generated}\n#[cfg(test)] mod generated_checks {{ use blkit_core as blkit; use super::*; #[test] fn behavior() {{ {assertion} }} }}")).unwrap();
-    let result = test_cargo::disposable()
-        .args(["test", "--offline", "--manifest-path"])
-        .arg(directory.join("Cargo.toml"))
-        .env("CARGO_TARGET_DIR", nested_target())
-        .output()
-        .unwrap();
-    assert!(
-        result.status.success(),
-        "generated crate failed: {}\n{}",
-        String::from_utf8_lossy(&result.stdout),
-        String::from_utf8_lossy(&result.stderr)
-    );
-    fs::remove_dir_all(directory).unwrap();
-}
+#[macro_use]
+#[path = "support/batch.rs"]
+mod batch;
+use batch::{compile_and_test, compile_and_test_graph};
 
 #[test]
 fn generated_consumers_release_shared_target_artifacts() {
-    let receipt = std::env::temp_dir().join(format!("blkit-build-receipt-{}", std::process::id()));
+    let receipts = tempfile::tempdir().unwrap();
+    let receipt = receipts.path().join("package");
     for _ in 0..2 {
         compile_and_test(
             "namespace regression; version \"1\"; decision_task check { input value: Number; output result: Number = out; literal_expression out { output result: Number; expression value + 1; } }",
@@ -53,23 +23,13 @@ fn generated_consumers_release_shared_target_artifacts() {
                 "std::fs::write({receipt:?}, env!(\"CARGO_PKG_NAME\")).unwrap(); assert_eq!(check(Number::ONE).unwrap(), Number::from(2));"
             ),
         );
-        let package = fs::read_to_string(&receipt).unwrap().replace('-', "_");
+        let package = fs::read_to_string(&receipt).unwrap();
         fs::remove_file(&receipt).unwrap();
-        let artifacts: Vec<_> = fs::read_dir(nested_target().join("debug/deps"))
-            .unwrap()
-            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
-            .filter(|name| {
-                name.starts_with(&format!("{package}-"))
-                    || name.starts_with(&format!("lib{package}-"))
-            })
-            .collect();
-        assert!(
-            artifacts.is_empty(),
-            "disposable package artifacts leaked: {artifacts:?}"
-        );
+        test_cargo::assert_released(&test_cargo::target(), &package);
     }
 }
 
+batch! { table_ports_batch;
 #[test]
 fn generated_readme_table_constructors_preserve_inferred_and_empty_schemas() {
     compile_and_test(
@@ -340,6 +300,7 @@ for data in [serde_json::json!([{"rate":1}]), serde_json::json!({"columns":["rat
 }"###,
     );
 }
+}
 
 #[test]
 fn direct_source_compiles_with_core_without_transpiler_dependency() {
@@ -349,12 +310,12 @@ fn direct_source_compiles_with_core_without_transpiler_dependency() {
         generated.contains("blkit_core::compiled_graph"),
         "{generated}"
     );
-    let directory = std::env::temp_dir().join(format!(
-        "blkit-direct-core-{}-{}",
-        std::process::id(),
-        NEXT.fetch_add(1, Ordering::Relaxed)
-    ));
-    fs::create_dir_all(directory.join("src")).unwrap();
+    let temp = tempfile::Builder::new()
+        .prefix("blkit-direct-core-")
+        .tempdir_in(test_cargo::scratch())
+        .unwrap();
+    let directory = temp.path();
+    fs::create_dir(directory.join("src")).unwrap();
     let core = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../blkit-core");
     fs::write(
         directory.join("Cargo.toml"),
@@ -367,18 +328,20 @@ fn direct_source_compiles_with_core_without_transpiler_dependency() {
     let output = test_cargo::disposable()
         .args(["check", "--offline", "--manifest-path"])
         .arg(directory.join("Cargo.toml"))
-        .env("CARGO_TARGET_DIR", nested_target())
         .output()
         .unwrap();
-    assert!(
-        output.status.success(),
-        "{}\n{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
-    fs::remove_dir_all(directory).unwrap();
+    if !output.status.success() {
+        panic!(
+            "direct consumer failed in {}:\n{}\n{}",
+            temp.keep().display(),
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    temp.close().unwrap();
 }
 
+batch! { list_expressions_batch;
 #[test]
 fn numeric_process_route_propagates_arithmetic_errors_and_keeps_number_ports() {
     compile_and_test_graph(
@@ -574,7 +537,6 @@ fn generated_readme_list_expression_examples_compile_and_execute() {
 fn generated_readme_sort_join_sequence_and_boolean_examples_compile_and_execute() {
     let mut source = String::from("namespace lists; version \"1\";\n");
     let mut assertions = String::from("let n = |value: &str| value.parse::<Number>().unwrap();\n");
-    let readme = include_str!("../../../README.md");
     for (name, output, expression, expected) in [
         (
             "natural",
@@ -667,8 +629,8 @@ fn generated_readme_sort_join_sequence_and_boolean_examples_compile_and_execute(
         ("any_empty", "Bool", "any([])", "false"),
     ] {
         assert!(
-            readme.contains(&format!("| `{expression}` |")),
-            "README missing {expression}"
+            REFERENCE.contains(&format!("| `{expression}` |")),
+            "docs/reference.md missing {expression}"
         );
         source.push_str(&format!("decision_task {name} {{ input unused: Number; output result: {output} = calc; literal_expression calc {{ output result: {output}; expression {expression}; }} }}\n"));
         assertions.push_str(&format!(
@@ -688,8 +650,7 @@ fn generated_readme_aggregate_migration_and_examples_compile_and_execute() {
     expression mode(values);
   }
 }"#;
-    let readme = include_str!("../../../README.md");
-    assert!(readme.contains(migration), "README missing mode migration");
+    assert!(REFERENCE.contains(migration), "docs/reference.md missing mode migration");
     let mut source = format!("namespace aggregates; version \"1\";\n{migration}\n");
     let mut assertions = String::from(
         "let n = |v: &str| v.parse::<Number>().unwrap();\n\
@@ -775,8 +736,8 @@ fn generated_readme_aggregate_migration_and_examples_compile_and_execute() {
         ),
     ] {
         assert!(
-            readme.contains(&format!("| `{expression}` | `{output}` | `{displayed}` |")),
-            "README missing {expression}: {output} = {displayed}"
+            REFERENCE.contains(&format!("| `{expression}` | `{output}` | `{displayed}` |")),
+            "docs/reference.md missing {expression}: {output} = {displayed}"
         );
         source.push_str(&format!("decision_task {name} {{ input unused: Number; output result: {output} = calc; literal_expression calc {{ output result: {output}; expression {expression}; }} }}\n"));
         if output == "DTDuration" || output == "YMDuration" || output == "Date" {
@@ -941,7 +902,9 @@ fn generated_readme_list_operation_examples_compile_and_execute() {
     }
     compile_and_test(&source, &assertions);
 }
+}
 
+batch! { iteration_scopes_batch;
 #[test]
 fn generated_context_item_filters_and_numeric_entry_positions_remain_distinct() {
     let source = r#"namespace lists; version "1";
@@ -1182,7 +1145,9 @@ process route {
         r#"let graph = named_graph_definitions().remove(0); for (input, expected) in [("2", "2"), ("-2", "0")] { let value = serde_json::json!({"value": input}); let mut state = graph.checkpoint(&value).unwrap(); assert_eq!(graph.run(&value, &mut state).unwrap(), serde_json::json!(expected)); }"#,
     );
 }
+}
 
+batch! { aggregates_batch;
 #[test]
 fn generated_some_unused_empty_binding_returns_false() {
     compile_and_test(
@@ -1564,7 +1529,9 @@ decision_task table_test {
         r#"assert_eq!(text("a".into()).unwrap(), "xxxa  xxxa  "); assert_eq!(trim_case("  é  ".into()).unwrap(), "É"); assert_eq!(slice("e\u{301}x".into()).unwrap(), "e\u{301}x"); assert!(slice("".into()).is_err()); assert_eq!(pieces("a,b;c".into()).unwrap(), ["a", "b", "c"]); assert!(table_test("abc".into()).unwrap()); assert!(table_test("[".into()).is_err());"#,
     );
 }
+}
 
+batch! { calendar_batch;
 #[test]
 fn generated_financial_differences_and_fiscal_years() {
     compile_and_test(
@@ -2019,7 +1986,9 @@ decision_task intervals { input value: Number; output result: Bool = check; lite
         "assert!(earlier(Number::ONE).unwrap()); assert!(!earlier(Number::from(11)).unwrap()); assert!(daylight(Number::ZERO).unwrap()); assert!(intervals(Number::ZERO).unwrap());",
     );
 }
+}
 
+batch! { dictionaries_batch;
 #[test]
 fn table_outputs_accept_dictionary_literals_with_commas() {
     compile_and_test(
@@ -2227,7 +2196,9 @@ decision_task flags { input scores: Dictionary<Number>; output result: List<Bool
         r#"let scores: std::collections::BTreeMap<String, Number> = [("bob".into(), Number::from(75)), ("alice".into(), Number::from(90))].into(); assert!(passes(scores.clone()).unwrap()); assert_eq!(flags(scores).unwrap(), vec![true,false]); assert!(passes(Default::default()).unwrap()); assert!(flags(Default::default()).unwrap().is_empty());"#,
     );
 }
+}
 
+batch! { dictionary_queries_batch;
 #[test]
 fn dictionary_transformations_preserve_inputs_and_validate_paths() {
     compile_and_test(
@@ -2315,7 +2286,9 @@ decision_task amount { input order: Order; output result: Number = value; litera
         "let order = Order { total: Number::ONE, tags: vec![] }; assert_eq!(amount(order).unwrap(), \"12.50\".parse::<Number>().unwrap());",
     );
 }
+}
 
+batch! { subprocesses_batch;
 #[test]
 fn generated_subprocess_calls_registered_typed_child() {
     compile_and_test_graph(
@@ -2327,7 +2300,7 @@ decision_task four { input input: Bool; output result: Number = value; literal_e
 subprocess called { process child; input input: Bool; output result: Number; }
 process child { flow start -> four; flow four -> done; bind start.input -> four.input; bind four.result -> done.result; }
 process parent { flow start -> called; flow called -> done; bind start.input -> called.input; bind called.result -> done.result; }"#,
-        "let mut definitions = named_graph_definitions(); assert_eq!(definitions.len(), 2); let parent = definitions.remove(1); assert!(blkit::runtime::Registry::new(vec![parent]).is_err()); let registry = blkit::runtime::Registry::new(named_graph_definitions()).unwrap(); let store = blkit::runtime::LocalStore::open(&std::env::temp_dir().join(format!(\"generated-child-{}.db\", std::process::id()))).await.unwrap(); let engine = blkit::runtime::Engine::new(registry, store, 1).unwrap(); let id = engine.start(\"orders\", \"1\", \"parent\", serde_json::json!({\"input\":true})).await.unwrap(); let result = tokio::time::timeout(std::time::Duration::from_secs(5), async { loop { let status = engine.status(&id).await.unwrap().unwrap(); if status.status != \"pending\" && status.status != \"running\" { break status; } tokio::time::sleep(std::time::Duration::from_millis(10)).await; } }).await.unwrap(); assert_eq!(result.result, Some(serde_json::json!(\"4\")));",
+        "let mut definitions = named_graph_definitions(); assert_eq!(definitions.len(), 2); let parent = definitions.remove(1); assert!(blkit::runtime::Registry::new(vec![parent]).is_err()); let registry = blkit::runtime::Registry::new(named_graph_definitions()).unwrap(); let store = blkit::runtime::LocalStore::open(std::path::Path::new(\"generated-child.db\")).await.unwrap(); let engine = blkit::runtime::Engine::new(registry, store, 1).unwrap(); let id = engine.start(\"orders\", \"1\", \"parent\", serde_json::json!({\"input\":true})).await.unwrap(); let result = tokio::time::timeout(std::time::Duration::from_secs(5), async { loop { let status = engine.status(&id).await.unwrap().unwrap(); if status.status != \"pending\" && status.status != \"running\" { break status; } tokio::time::sleep(std::time::Duration::from_millis(10)).await; } }).await.unwrap(); assert_eq!(result.result, Some(serde_json::json!(\"4\")));",
     );
 }
 
@@ -2335,7 +2308,7 @@ process parent { flow start -> called; flow called -> done; bind start.input -> 
 fn documented_subprocess_example_routes_success_and_each_child_outcome() {
     compile_and_test_graph(
         include_str!("../../../examples/subprocess.bl"),
-        "let store = blkit::runtime::LocalStore::open(&std::env::temp_dir().join(format!(\"documented-subprocess-{}.db\", std::process::id()))).await.unwrap(); let engine = blkit::runtime::Engine::new(blkit::runtime::Registry::new(named_graph_definitions()).unwrap(), store, 1).unwrap(); for (input, expected) in [(\"2\", \"2\"), (\"0\", \"100\"), (\"-1\", \"200\"), (\"11\", \"300\")] { let id = engine.start(\"orders\", \"1.0\", \"parent\", serde_json::json!({\"input\":input})).await.unwrap(); let status = tokio::time::timeout(std::time::Duration::from_secs(5), async { loop { let item = engine.status(&id).await.unwrap().unwrap(); if matches!(item.status.as_str(), \"completed\" | \"failed\" | \"business-error\") { break item; } tokio::time::sleep(std::time::Duration::from_millis(10)).await; } }).await.unwrap(); assert_eq!(status.status, \"completed\", \"{input}: {:?}\", status.error); assert_eq!(status.result, Some(serde_json::json!(expected))); }",
+        "let store = blkit::runtime::LocalStore::open(std::path::Path::new(\"documented-subprocess.db\")).await.unwrap(); let engine = blkit::runtime::Engine::new(blkit::runtime::Registry::new(named_graph_definitions()).unwrap(), store, 1).unwrap(); for (input, expected) in [(\"2\", \"2\"), (\"0\", \"100\"), (\"-1\", \"200\"), (\"11\", \"300\")] { let id = engine.start(\"orders\", \"1.0\", \"parent\", serde_json::json!({\"input\":input})).await.unwrap(); let status = tokio::time::timeout(std::time::Duration::from_secs(5), async { loop { let item = engine.status(&id).await.unwrap().unwrap(); if matches!(item.status.as_str(), \"completed\" | \"failed\" | \"business-error\") { break item; } tokio::time::sleep(std::time::Duration::from_millis(10)).await; } }).await.unwrap(); assert_eq!(status.status, \"completed\", \"{input}: {:?}\", status.error); assert_eq!(status.result, Some(serde_json::json!(expected))); }",
     );
 }
 
@@ -2411,34 +2384,9 @@ decision_task decide {
         "let order = |total: &str| Order { total: total.parse().unwrap(), amounts: vec![Number::ONE, \"2.5\".parse().unwrap()] }; assert_eq!(decide(order(\"1001\")).unwrap(), Decision::review); assert_eq!(decide(order(\"999\")).unwrap(), Decision::approved);",
     );
 }
-
-fn compile_and_test_graph(source: &str, assertion: &str) {
-    let generated = transpile(source).unwrap();
-    let directory = std::env::temp_dir().join(format!(
-        "blkit-graph-{}-{}",
-        std::process::id(),
-        NEXT.fetch_add(1, Ordering::Relaxed)
-    ));
-    fs::create_dir_all(directory.join("src")).unwrap();
-    let core = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../blkit-core");
-    let name = directory.file_name().unwrap().to_string_lossy();
-    fs::write(directory.join("Cargo.toml"), format!("[package]\nname = {name:?}\nversion = \"0.0.0\"\nedition = \"2024\"\n[dependencies]\nblkit-core = {{ path = {core:?}, default-features = false, features = [\"worker\", \"local-persistence\"] }}\nrust_decimal = {{ version = \"1.39\", features = [\"serde-str\"] }}\nserde = {{ version = \"1\", features = [\"derive\"] }}\nserde_json = \"1\"\nchrono = {{ version = \"0.4\", features = [\"serde\"] }}\ntokio = {{ version = \"1\", features = [\"macros\", \"rt-multi-thread\", \"time\"] }}\n")).unwrap();
-    fs::write(directory.join("src/lib.rs"), format!("{generated}\n#[cfg(test)] mod checks {{ use blkit_core as blkit; use super::*; #[tokio::test] async fn graph() {{ {assertion} }} }}")).unwrap();
-    let result = test_cargo::disposable()
-        .args(["test", "--manifest-path"])
-        .arg(directory.join("Cargo.toml"))
-        .env("CARGO_TARGET_DIR", nested_target())
-        .output()
-        .unwrap();
-    assert!(
-        result.status.success(),
-        "generated graph failed: {}\n{}",
-        String::from_utf8_lossy(&result.stdout),
-        String::from_utf8_lossy(&result.stderr)
-    );
-    fs::remove_dir_all(directory).unwrap();
 }
 
+batch! { requests_batch;
 #[test]
 fn generated_input_request_decodes_typed_ports_for_downstream_bindings() {
     compile_and_test_graph(
@@ -2593,7 +2541,9 @@ fn generated_decision_task_receives_bound_start_port_and_returns_end_port() {
         r#"let graph = named_graph_definitions().remove(0); let input = serde_json::json!({"amount":"7"}); assert!((graph.decode_input)(input.clone()).is_ok()); assert!((graph.decode_input)(serde_json::json!("7")).is_err()); assert!((graph.decode_input)(serde_json::json!({"amount":"7", "extra":1})).is_err()); let mut state = graph.checkpoint(&input).unwrap(); assert_eq!(graph.run(&input, &mut state).unwrap(), serde_json::json!("7"));"#,
     );
 }
+}
 
+batch! { graphs_batch;
 #[test]
 fn process_rejects_unbound_and_mistyped_decision_inputs() {
     let source = r#"namespace demo;
@@ -3086,7 +3036,7 @@ process child { flow start -> passthrough; flow passthrough -> done; bind start.
 process failing { flow start -> broken; }
 process parent { flow start -> child_call; flow child_call -> done; bind start.amount -> child_call.amount; bind child_call.result -> done.result; }
 process handled { flow start -> failed_call; flow failed_call -> handled_success; flow failed_call -> recover on error; flow recover -> done; bind start.amount -> failed_call.amount; bind failed_call.result -> handled_success.result; bind start.amount -> recover.amount; bind recover.result -> done.result; }"#,
-        r#"let graphs = named_graph_definitions(); let path = std::env::temp_dir().join(format!("braced-subprocess-{}.db", std::process::id())); let _ = std::fs::remove_file(&path); let store = blkit::runtime::LocalStore::open(&path).await.unwrap(); let engine = blkit::runtime::Engine::new(blkit::runtime::Registry::new(graphs).unwrap(), store.clone(), 1).unwrap(); for (name, expected) in [("parent", "7"), ("handled", "0")] { let id = engine.start("routes", "1", name, serde_json::json!({"amount":"7"})).await.unwrap(); let actual = tokio::time::timeout(std::time::Duration::from_secs(3), async { loop { let status = engine.status(&id).await.unwrap().unwrap(); if status.status == "completed" { break status.result.unwrap(); } if status.status == "failed" { panic!("{name} failed: {:?}", status.error); } tokio::time::sleep(std::time::Duration::from_millis(5)).await; } }).await.unwrap(); assert_eq!(actual, serde_json::json!(expected)); } drop(engine); drop(store); std::fs::remove_file(path).unwrap();"#,
+        r#"let graphs = named_graph_definitions(); let path = std::path::PathBuf::from("braced-subprocess.db"); let _ = std::fs::remove_file(&path); let store = blkit::runtime::LocalStore::open(&path).await.unwrap(); let engine = blkit::runtime::Engine::new(blkit::runtime::Registry::new(graphs).unwrap(), store.clone(), 1).unwrap(); for (name, expected) in [("parent", "7"), ("handled", "0")] { let id = engine.start("routes", "1", name, serde_json::json!({"amount":"7"})).await.unwrap(); let actual = tokio::time::timeout(std::time::Duration::from_secs(3), async { loop { let status = engine.status(&id).await.unwrap().unwrap(); if status.status == "completed" { break status.result.unwrap(); } if status.status == "failed" { panic!("{name} failed: {:?}", status.error); } tokio::time::sleep(std::time::Duration::from_millis(5)).await; } }).await.unwrap(); assert_eq!(actual, serde_json::json!(expected)); } drop(engine); drop(store); std::fs::remove_file(path).unwrap();"#,
     );
 }
 
@@ -3354,6 +3304,7 @@ process route { flow start -> graph_definitions; flow graph_definitions -> done;
             .contains("reserved generated name")
     );
 }
+}
 
 // One generated decision per function keeps failures attributable to that overload.
 fn compile_list_operation(input: &str, output: &str, expression: &str, assertion: &str) {
@@ -3363,6 +3314,7 @@ fn compile_list_operation(input: &str, output: &str, expression: &str, assertion
     compile_and_test(&source, assertion);
 }
 
+batch! { lists_batch;
 #[test]
 fn generated_list_count_handles_empty_inputs() {
     compile_list_operation(
@@ -3581,7 +3533,9 @@ fn generated_zip_string_join_zero_columns_require_empty_list_formatters() {
         "assert!(evaluate(vec![], Number::ZERO).is_err());",
     );
 }
+}
 
+batch! { sequences_batch;
 #[test]
 fn generated_seq_includes_reached_endpoints_and_stops_before_unreached_endpoints() {
     compile_and_test(
@@ -3783,7 +3737,9 @@ fn generated_sublist_contextually_types_empty_source_before_reporting_invalid_st
         "assert!(evaluate(vec![Number::ONE], Number::ZERO).is_err());",
     );
 }
+}
 
+batch! { collections_batch;
 #[test]
 fn generated_append_does_not_mutate_input_or_reorder_elements() {
     compile_list_operation(
@@ -3929,7 +3885,9 @@ fn generated_list_transformations_handle_empty_and_structural_values() {
         "let n = |v: i64| Number::from(v); let input = vec![vec![n(1),n(2)]]; assert_eq!(evaluate(input.clone(), n(0)).unwrap(), vec![vec![n(1),n(2)],vec![n(3)]]); assert_eq!(input.len(), 1);",
     );
 }
+}
 
+batch! { edits_batch;
 #[test]
 fn generated_insert_before_spreads_or_wraps_nested_items() {
     compile_list_operation(
@@ -4115,7 +4073,9 @@ context value { output result: List<Number>; entry selected: List<Number> = remo
         "let n = |v: i64| Number::from(v); assert_eq!(check(vec![n(1),n(3),n(2),n(4)]).unwrap(), vec![n(1),n(2)]);",
     );
 }
+}
 
+batch! { sets_batch;
 #[test]
 fn generated_distinct_retains_first_structural_occurrence() {
     compile_list_operation(
@@ -4234,7 +4194,9 @@ fn generated_list_dictionary_fixture_compiles() {
         "let original: Vec<std::collections::BTreeMap<String, Number>> = vec![[(String::from(\"x\"), Number::from(1))].into()]; assert_eq!(evaluate(original.clone(), Number::ZERO).unwrap(), original);",
     );
 }
+}
 
+batch! { tables_batch;
 #[test]
 fn generated_table_row_selection_projection_and_conversion() {
     compile_and_test(
@@ -4565,7 +4527,9 @@ decision_task null_rank { input data: Table<Nullable>; input order: List<Number?
         );
     }
 }
+}
 
+batch! { nullable_batch;
 #[test]
 fn generated_table_rename_and_with_column_chain_preserves_schema_and_nulls() {
     let source = r#"namespace tables; version "1";
@@ -4773,7 +4737,9 @@ let order: Order = serde_json::from_value(input.clone()).unwrap();
 assert_eq!(serde_json::to_value(echo(order).unwrap()).unwrap(), input);"#,
     );
 }
+}
 
+batch! { conversion_batch;
 #[test]
 fn generated_table_nullable_constructor_cells_preserve_validated_sources() {
     compile_and_test(
@@ -4906,8 +4872,8 @@ process dict_route { flow start -> row; flow row -> dict_done; bind start.data -
 
 #[test]
 fn generated_table_row_selector_bounds_cumulative_expansion_before_extension() {
-    // Reuse 1,000 rows: the RED probe expands only about 8 MB of indices, not huge tables.
-    let ranges = vec!["1:1000"; 1000].join(",");
+    // Hit the same million-index boundary with 100 emitted range checks.
+    let ranges = vec!["1:10000"; 100].join(",");
     let source = format!(
         r#"namespace tables; version "1";
 Row = {{id: Number}};
@@ -4920,15 +4886,15 @@ decision_task ordered {{ input data: Table<Row>; output result: Table<Row> = val
     );
     compile_and_test(
         &source,
-        r#"let data = Table::new(vec!["id".into()], (1..=1000).map(|id| vec![blkit_core::Cell::Number(Number::from(id))]).collect()).unwrap();
+        r#"let data = Table::new(vec!["id".into()], (1..=10_000).map(|id| vec![blkit_core::Cell::Number(Number::from(id))]).collect()).unwrap();
 for result in [ranges_over(data.clone()), index_over(data.clone()), mixed_over(data.clone())] {
     assert!(result.expect_err("cumulative selector expansion must be bounded").contains("resource limit"));
 }
 let result = at_limit(data.clone()).unwrap();
-assert_eq!(result.rows().len(), 1000);
+assert_eq!(result.rows().len(), 10_000);
 assert_eq!(result.rows()[0][0], Some(blkit_core::Cell::Number(Number::ONE)));
-assert_eq!(result.rows()[999][0], Some(blkit_core::Cell::Number(Number::from(1000))));
-assert_eq!(serde_json::to_value(ordered(data).unwrap()).unwrap(), serde_json::json!({"columns":["id"],"rows":[{"id":3},{"id":1},{"id":4},{"id":1000},{"id":999}]}));"#,
+assert_eq!(result.rows()[9999][0], Some(blkit_core::Cell::Number(Number::from(10_000))));
+assert_eq!(serde_json::to_value(ordered(data).unwrap()).unwrap(), serde_json::json!({"columns":["id"],"rows":[{"id":3},{"id":1},{"id":4},{"id":10000},{"id":9999}]}));"#,
     );
 }
 
@@ -5020,6 +4986,7 @@ decision_task empty_value { input unused: Number; output result: Number = value;
 assert!(empty_value(Number::ZERO).unwrap_err().contains("toValue"));"#,
     );
 }
+}
 
 #[test]
 fn generated_recursive_record_table_cells_use_runtime_recursion() {
@@ -5050,6 +5017,7 @@ decision_task build { input node: Node; output result: Table<Row> = value; liter
     );
 }
 
+batch! { nested_tables_batch;
 #[test]
 fn generated_table_projection_index_arithmetic_keeps_inferred_number() {
     compile_and_test(
@@ -5130,6 +5098,7 @@ let data = serde_json::from_value(serde_json::json!({"key":"x","value":{"columns
 let result = sorted(data).unwrap(); assert!(matches!(result.rows()[0][0], Some(blkit_core::Cell::DateTime(_)))); assert_eq!(serde_json::to_value(result).unwrap()["rows"][0]["when"], "2026-01-01T10:00:00+02:00");"#,
     );
 }
+}
 
 fn check_composite_numeric_table_extraction(expression: &str, output: &str) {
     let source = format!(
@@ -5162,6 +5131,7 @@ let expected = value.clone(); let result = extract(rebuild(value).unwrap()).unwr
     );
 }
 
+batch! { composite_tables_batch;
 #[test]
 fn generated_composite_numeric_table_projection_extracts_declared_leaves() {
     check_composite_numeric_table_extraction("data.payload", "List<Payload>");
@@ -5324,4 +5294,5 @@ let mut invalid = raw; invalid["rows"][0]["when"] = serde_json::Value::Null;
 let invalid = || serde_json::from_value::<Table>(invalid.clone()).unwrap();
 assert!(direct(Holder { events: invalid() }).is_err()); assert!(entry(DictionaryEntry { key: "x".into(), value: invalid() }).is_err());"#,
     );
+}
 }

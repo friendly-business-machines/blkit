@@ -416,9 +416,13 @@ impl Project {
                     fs::remove_file(entry.path()).map_err(|e| e.to_string())?;
                 }
             }
+            let active = format!("{}-api.rs", self.name);
             for entry in fs::read_dir(&bin).map_err(|e| e.to_string())? {
                 let entry = entry.map_err(|e| e.to_string())?;
                 let name = entry.file_name().to_string_lossy().to_string();
+                if name == active && entry.file_type().map_err(|e| e.to_string())?.is_file() {
+                    continue;
+                }
                 if name.ends_with("-worker.rs")
                     || name.ends_with("-server.rs")
                     || name.ends_with("-api.rs")
@@ -426,8 +430,7 @@ impl Project {
                     fs::remove_file(entry.path()).map_err(|e| e.to_string())?;
                 }
             }
-            fs::write(bin.join(format!("{}-api.rs", self.name)), API_SOURCE)
-                .map_err(|e| e.to_string())?;
+            write_generated(bin.join(active), API_SOURCE).map_err(|e| e.to_string())?;
             return Ok(package);
         }
         let programs = self.programs_diagnostic()?;
@@ -439,7 +442,7 @@ impl Project {
         let source_dir = package.join("src");
         let mut lib = String::new();
         for (index, rust) in generated.into_iter().enumerate() {
-            fs::write(source_dir.join(format!("scope_{index}.rs")), rust)
+            write_generated(source_dir.join(format!("scope_{index}.rs")), rust)
                 .map_err(|e| e.to_string())?;
             lib.push_str(&format!("pub mod scope_{index};\n"));
         }
@@ -456,22 +459,9 @@ impl Project {
             }
         }
         lib.push_str("    definitions\n}\n");
-        fs::write(source_dir.join("lib.rs"), lib).map_err(|e| e.to_string())?;
+        write_generated(source_dir.join("lib.rs"), lib).map_err(|e| e.to_string())?;
         let bin_dir = source_dir.join("bin");
         fs::create_dir_all(&bin_dir).map_err(|e| e.to_string())?;
-        for entry in fs::read_dir(&bin_dir).map_err(|e| e.to_string())? {
-            let entry = entry.map_err(|e| e.to_string())?;
-            let name = entry.file_name();
-            let name = name.to_string_lossy();
-            if entry.file_type().map_err(|e| e.to_string())?.is_file()
-                && (name.ends_with("-worker.rs")
-                    || name.ends_with("-server.rs")
-                    || name.ends_with("-api.rs")
-                    || name.ends_with("-api-worker.rs"))
-            {
-                fs::remove_file(entry.path()).map_err(|e| e.to_string())?;
-            }
-        }
         let (source, name) = match (self.build_target.as_str(), self.persistence.as_deref()) {
             ("worker" | "worker-only" | "api-worker-split", _) => (Some(WORKER_SOURCE), "worker"),
             ("server", _) | ("api-worker", Some("local")) => (
@@ -485,9 +475,24 @@ impl Project {
             ("api-worker", Some("remote")) => (Some(API_WORKER_SOURCE), "api-worker"),
             _ => (None, ""),
         };
-        if let Some(source) = source {
-            fs::write(
-                bin_dir.join(format!("{}-{}.rs", self.name, name)),
+        let active = source.map(|_| format!("{}-{}.rs", self.name, name));
+        for entry in fs::read_dir(&bin_dir).map_err(|e| e.to_string())? {
+            let entry = entry.map_err(|e| e.to_string())?;
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if active.as_deref() != Some(name.as_ref())
+                && entry.file_type().map_err(|e| e.to_string())?.is_file()
+                && (name.ends_with("-worker.rs")
+                    || name.ends_with("-server.rs")
+                    || name.ends_with("-api.rs")
+                    || name.ends_with("-api-worker.rs"))
+            {
+                fs::remove_file(entry.path()).map_err(|e| e.to_string())?;
+            }
+        }
+        if let (Some(source), Some(active)) = (source, active) {
+            write_generated(
+                bin_dir.join(active),
                 source.replace("PROJECT_CRATE", &self.name.replace('-', "_")),
             )
             .map_err(|e| e.to_string())?;
@@ -499,7 +504,7 @@ impl Project {
         let package = self.root.join(".blkit");
         let source_dir = package.join("src");
         fs::create_dir_all(&source_dir).map_err(|e| e.to_string())?;
-        fs::write(package.join(".gitignore"), "*\n!.gitignore\n!Cargo.lock\n")
+        write_generated(package.join(".gitignore"), "*\n!.gitignore\n!Cargo.lock\n")
             .map_err(|e| e.to_string())?;
         let local = Path::new(env!("CARGO_MANIFEST_DIR")).join("../blkit-core");
         let local = local.canonicalize().unwrap_or(local);
@@ -607,18 +612,29 @@ impl Project {
             } else {
                 String::new()
             };
-            fs::write(package.join("api/Cargo.toml"), format!(
+            write_generated(package.join("api/Cargo.toml"), format!(
                 "[package]\nname = {:?}\nversion = \"0.0.0\"\nedition = \"2024\"\n[dependencies]\nblkit-core = {{ version = \"={}\", {core_path}default-features = false, features = [\"api-server\", \"remote-persistence\", \"attachment-cloud\"] }}\ntokio = {{ version = \"1\", features = [\"macros\", \"rt-multi-thread\", \"time\", \"net\"] }}\naxum = \"0.8\"\n",
                 format!("{}-api", self.name), env!("CARGO_PKG_VERSION")
             )).map_err(|e| e.to_string())?;
-            fs::write(api_source.join("main.rs"), API_SOURCE).map_err(|e| e.to_string())?;
+            write_generated(api_source.join("main.rs"), API_SOURCE).map_err(|e| e.to_string())?;
         }
-        fs::write(package.join("Cargo.toml"), manifest).map_err(|e| e.to_string())?;
+        write_generated(package.join("Cargo.toml"), manifest).map_err(|e| e.to_string())?;
         if self.build_target != "api-only" && !source_dir.join("lib.rs").exists() {
-            fs::write(source_dir.join("lib.rs"), "").map_err(|e| e.to_string())?;
+            write_generated(source_dir.join("lib.rs"), "").map_err(|e| e.to_string())?;
         }
         Ok(package)
     }
+}
+
+// Keep Cargo's input timestamps stable on a no-op transpile.
+fn write_generated(path: PathBuf, contents: impl AsRef<[u8]>) -> std::io::Result<()> {
+    if path.symlink_metadata().is_ok_and(|metadata| {
+        metadata.is_file() && metadata.len() == contents.as_ref().len() as u64
+    }) && fs::read(&path).is_ok_and(|previous| previous == contents.as_ref())
+    {
+        return Ok(());
+    }
+    fs::write(path, contents)
 }
 
 const API_SOURCE: &str = r#"use std::{env, sync::Arc, time::Duration};

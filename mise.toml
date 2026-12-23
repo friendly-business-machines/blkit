@@ -9,6 +9,7 @@ uv = "0.12.5"
 python = "3.15.3"
 rust = { version = "1.100.1", components = ["rust-analyzer", "rust-src", "rustfmt", "clippy", "rust-docs"] }
 zig = "0.15.2"
+cargo-nextest = "0.9.154"
 "github:obi1kenobi/cargo-semver-checks" = "0.52.0"
 "github:bnjbvr/cargo-machete" = "0.10.1"
 "github:snowmead/rust-docs-mcp" = "1.3.0"
@@ -22,6 +23,21 @@ node = "24.19.0"
 # rustc and native build scripts look for standalone cc and ar executables.
 _.path = ["scripts/zig"]
 ZIG_GLOBAL_CACHE_DIR = "{{config_root}}/target/zig-cache"
+
+[tasks.test-fast]
+raw = true
+description = "Run quick transpiler tests without generated consumers or the 100k declaration stress test"
+run = "python3 tools/cargo-test.py test --locked -p blkit-transpiler --lib --test language --test graph_syntax --test graph_validation --test nullable --test table_rows -- --skip compiler::diagnostic_tests::many_invalid_declarations_bound_chumsky_errors_before_mapping"
+
+[tasks.test-generated]
+raw = true
+description = "Run generated consumers in batches or select individual tests by name"
+run = "python3 tools/cargo-test.py test --locked -p blkit-transpiler --test generated -- --test-threads=1"
+
+[tasks.test-local]
+raw = true
+description = "Run local workspace tests without containers or the generated consumer suite"
+run = "python3 tools/cargo-test.py nextest run --locked --workspace --profile local"
 
 [tasks.openspec-codex]
 description = "Refresh this project's OpenSpec skills for Codex only"

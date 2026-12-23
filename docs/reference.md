@@ -386,19 +386,19 @@ process pass_through {
 To run [`examples/input_request.bl`](../examples/input_request.bl) on a local server from this checkout (in a separate shell after building):
 
 ```sh
-mkdir -p /tmp/blkit-approval
-cp examples/input_request.bl /tmp/blkit-approval/
-cat > /tmp/blkit-approval/blkit.toml <<'TOML'
+demo="${XDG_CACHE_HOME:-$HOME/.cache}/blkit-approval"
+mkdir -p "$demo"
+cp examples/input_request.bl "$demo/"
+cat > "$demo/blkit.toml" <<'TOML'
 [project]
 name = "approvaldemo"
 blkit = "0.1.0"
 build_target = "api-worker"
 persistence = "local"
 TOML
-cargo run -p blkit-cli -- transpile /tmp/blkit-approval
-cargo build --manifest-path /tmp/blkit-approval/.blkit/Cargo.toml
-# Use $CARGO_TARGET_DIR/debug/approvaldemo-api-worker if CARGO_TARGET_DIR is set.
-/tmp/blkit-approval/.blkit/target/debug/approvaldemo-api-worker /tmp/blkit-approval/orders.db 32 127.0.0.1:3000
+cargo run -p blkit-cli -- transpile "$demo"
+cargo build --manifest-path "$demo/.blkit/Cargo.toml"
+"${CARGO_TARGET_DIR:-$demo/.blkit/target}/debug/approvaldemo-api-worker" "$demo/orders.db" 32 127.0.0.1:3000
 ```
 
 Use the returned instance ID to inspect the outstanding request, then its request ID to reply (replace `INSTANCE_ID` and `REQUEST_ID` with the actual IDs):
@@ -477,26 +477,52 @@ The first argument is the local in-process Turso database path (default `blkit.d
 
 In VS Code, run **Dev Containers: Reopen in Container** and select the configuration for your host: the existing **blkit (Ubuntu 26.04 LTS)** option is for Fedora Silverblue with rootless Podman; **blkit (Windows + Docker Desktop)** is for Windows VS Code with a Windows checkout and Docker Desktop's WSL 2 backend. Both use the same Dockerfile. The Windows option forwards Docker Desktop's socket without making the host socket world-writable; do not use it from a VS Code Remote–WSL window.
 
-Run tests through the bounded build runner (Python 3 standard library only, included in the devcontainer):
+## Rust builds and tests
+
+Run these tasks from the checkout with the tools pinned in `mise.toml`. On a fresh machine, run `mise install` and `cargo fetch --locked --target host-tuple` once to populate the cache for offline generated builds.
+
+| Command | Coverage |
+| --- | --- |
+| `mise run test-fast` | Transpiler unit, language, graph, nullable and table tests, excluding the 100,000-declaration stress test |
+| `mise run test-generated` | Generated consumers compiled and executed in batches with Cargo |
+| `mise run test-generated generated_list_count` | Only generated tests matching the supplied name |
+| `mise run test-local` | Workspace tests selected by the nextest local profile, including the stress test, without containers or the generated consumer suite |
+
+The local profile in [nextest.toml](../.config/nextest.toml) runs up to two tests at once. Nested builds and timing-sensitive tests share one serial group. Update the selection when adding tests that require services. For generated consumers, the native Rust test harness can share compilation across many cases in one process. Filtering runs only the matching cases. Plain `cargo test` at the workspace root selects the CLI.
+
+Full verification includes doctests and requires the container services. Allow at least 90 minutes and run the monitored command serially.
 
 ```sh
-CARGO_TARGET_DIR=/tmp/blkit-test-target python3 tools/cargo-test.py test --all --workspace -- --test-threads=1
+python3 tools/cargo-test.py test --all --workspace -- --test-threads=1
 ```
 
-Reuse **one** test target; do not create a fresh target directory for each run or agent. On Windows-backed checkouts, keep it on a Linux filesystem, not the checkout mount. `/tmp` may be cleared between sessions; a persistent Linux directory also works. Moving builds into Docker/WSL does **not** give them independent Windows host capacity.
+The runner accepts Cargo arguments, so you can also select a package or record build timings.
 
-The runner disables debug information and incremental caches for nested test builds, defaults to two build jobs, and monitors the entire Cargo process tree. It stops builds above **20 GiB of allocated target files** or below **10 GiB free** on the target filesystem, checkout filesystem, or `/mnt/c` when exposed. In the Windows devcontainer the checkout mount exposes host-drive free space; a checkout stored wholly inside a Linux VHD does not expose its Windows backing drive unless a host mount is available. These are safety stops, not automatic cache deletion. Do not bypass them or start another target after a stop: inspect the existing cache first. Run PostgreSQL tests serially.
+```sh
+python3 tools/cargo-test.py test --locked -p blkit-core --test temporal
+python3 tools/cargo-test.py build --locked --timings
+```
 
-Disposable generated compile/test packages are cleaned after execution, including compilation and runtime failures; their sources and diagnostics remain on failure, and reusable dependency artifacts remain cached. Runtime-fixture builds deliberately retain executables for later process/restart tests; those cached outputs are covered by the same disk budget. Cargo's package cleanup is not path-specific, so do not share this dedicated test target with unrelated manual consumer builds.
+Compare elapsed time and allocated target size on repeated runs against the same checkout and target. Cargo writes its HTML report to `target/cargo-timings/` by default. It covers compilation. Generated consumers compile during test execution, so time that task separately.
 
-Workspace dev/test profiles also disable debug information and incremental compilation without disabling assertions or overflow checks. Release builds are unchanged. For manual debugging outside the bounded test runner, opt in with `CARGO_PROFILE_DEV_DEBUG=2 CARGO_INCREMENTAL=1 cargo build`; clean that debugging cache when finished. New nested Cargo test helpers must use `tools/test-support/cargo.rs`, choosing `disposable()` only when execution finishes inside Cargo, never when a caller still needs the binary.
+### Build storage
+
+Reuse one disk-backed target across runs. On a Linux checkout, use the default `target/` or a directory beneath it. On a Windows-mounted checkout, set `CARGO_TARGET_DIR` to a persistent Linux path outside the checkout. Choose an existing Cargo-managed cache or let the runner create the directory so Cargo can identify it for cleanup. Avoid RAM-backed `/tmp` for build artifacts.
+
+Each test run owns a directory under `<target>/blkit-tmp` for temporary projects, compiler scratch files and databases. The runner removes that directory on success and prints its location on failure. Once you finish diagnosing a failure, remove only that run's directory. Small Git discovery fixtures use a directory outside the checkout so they can exercise repository detection.
+
+The Python runner defaults to two build jobs and monitors the Cargo process tree. It stops above **20 GiB of allocated target files** or below **10 GiB free** on the target filesystem, checkout filesystem or `/mnt/c` when exposed. A Linux VM may report more space than its host drive has available. After a stop, inspect usage before retrying. Never switch targets to bypass a stop, clear the shared cache or delete container data.
+
+Workspace development and test builds disable debug information and incremental compilation while keeping assertions and overflow checks. The runner applies the same settings to temporary consumers. For a manual debugging session use `CARGO_PROFILE_DEV_DEBUG=2 CARGO_INCREMENTAL=1 cargo build`. Release settings are unchanged.
+
+Use [the Cargo helper](../tools/test-support/cargo.rs) for nested builds. Fresh temporary consumers can reuse workspace lockfile versions offline. Existing lockfiles stay intact. Use `disposable()` for compile checks and tests that finish inside Cargo. For binaries that must survive restarts, keep a [fixture](../tools/test-support/fixture.rs) alive until all children have exited. It releases its packages while the manifest still exists. Give fixtures unique package names and keep unrelated manual consumers out of the shared target because Cargo cleans by package name. Inspect retained source and logs in the scratch directory when a test fails.
 
 ## PostgreSQL integration tests
 
 Run isolated PostgreSQL tests with the Docker-compatible container-engine socket mounted in the selected devcontainer:
 
 ```sh
-cargo test -p blkit-dev-harness --test postgres -- --test-threads=1
+python3 tools/cargo-test.py test -p blkit-dev-harness --test postgres -- --test-threads=1
 ```
 
 The Podman devcontainer sets `BLKIT_TESTCONTAINERS_HOST=host.containers.internal`; the Docker Desktop option sets it to `host.docker.internal`. If using a container started before selecting the new configuration, rebuild/reopen it to get the right value. Outside a devcontainer, omit it to use Testcontainers' discovered host. The Rust Testcontainers PostgreSQL module launches a fresh `postgres:17.6-alpine` database for each test, waits for readiness, and removes it afterward. Store fixtures explicitly prepare the schema from CLI-owned assets; runtime-child fixtures provision real API/worker logins through the CLI administration API. Plaintext is selected explicitly for these disposable tests, never by runtime auto-detection. No system PostgreSQL or manually managed database is needed. Run serially to avoid exhausting container resources.
@@ -504,7 +530,7 @@ The Podman devcontainer sets `BLKIT_TESTCONTAINERS_HOST=host.containers.internal
 To run the two-process failover example (kills the owner after B commits and proves C resumes without rerunning B):
 
 ```sh
-cargo test -p blkit-dev-harness --test postgres second_worker_process_resumes_c_after_owner_killed_without_replaying_b -- --test-threads=1 --nocapture
+python3 tools/cargo-test.py test -p blkit-dev-harness --test postgres second_worker_process_resumes_c_after_owner_killed_without_replaying_b -- --test-threads=1 --nocapture
 ```
 
 PostgreSQL keeps each instance as a durable queue row: `pending` or eligible `retry-waiting` rows remain present when claimed, with exact process identity, checkpoint, attempt metadata, owner, lease deadline and incrementing claim generation. Claims use `FOR UPDATE SKIP LOCKED`; committed checkpoint/terminal updates and lease renewals require the current unexpired owner and generation. Expired owners are reconciled by the API and worker loops using the policy persisted with each instance; a capable worker is required to claim the retry. A worker takes a positive lease duration in milliseconds (default `5000`) and renews it while executing; configure it longer than expected transient database pauses. Claims are fenced by owner, unexpired lease and generation.

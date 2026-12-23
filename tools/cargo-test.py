@@ -3,6 +3,7 @@
 
 Use: python3 tools/cargo-test.py test --all --workspace -- --test-threads=1
 The Rust test helper also uses --nested [--clean-generated] for disposable crates.
+Use --nested --release-generated --manifest-path PATH after a runtime fixture exits.
 """
 import contextlib
 import json
@@ -10,8 +11,10 @@ import os
 from pathlib import Path
 import shutil
 import signal
+import stat
 import subprocess
 import sys
+import tempfile
 import time
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -20,23 +23,41 @@ MAX_TARGET = 20 * GIB
 MIN_FREE = 10 * GIB
 
 
+def prepare_target(target):
+    # Cargo 1.100 tags only directories it creates and refuses even package
+    # cleanup without this cache signature. Never tag a pre-existing directory.
+    try:
+        target.mkdir(parents=True)
+    except FileExistsError:
+        if not target.is_dir():
+            raise
+    else:
+        with (target / 'CACHEDIR.TAG').open('x') as marker:
+            marker.write('Signature: 8a477f597d28d172789f06886806bc55\n# blkit Cargo target\n')
+
+
 def allocated_bytes(root):
     """Count allocated files once, without following symlinks outside the target."""
     total, seen = 0, set()
-    def fail(error):
-        if not isinstance(error, FileNotFoundError):
-            raise error
-
-    for directory, _, files in os.walk(root, followlinks=False, onerror=fail):
-        for name in files:
-            try:
-                entry = (Path(directory) / name).lstat()
-            except FileNotFoundError:  # Cargo can remove a file during sampling.
-                continue
-            identity = (entry.st_dev, entry.st_ino)
-            if identity not in seen:
-                seen.add(identity)
-                total += getattr(entry, "st_blocks", (entry.st_size + 511) // 512) * 512
+    pending = [root]
+    while pending:
+        try:
+            entries = os.scandir(pending.pop())
+        except FileNotFoundError:
+            continue
+        with entries:
+            for item in entries:
+                try:
+                    entry = item.stat(follow_symlinks=False)
+                except FileNotFoundError:  # Cargo can remove files during sampling.
+                    continue
+                if stat.S_ISDIR(entry.st_mode):
+                    pending.append(item.path)
+                    continue
+                identity = (entry.st_dev, entry.st_ino)
+                if identity not in seen:
+                    seen.add(identity)
+                    total += getattr(entry, "st_blocks", (entry.st_size + 511) // 512) * 512
     return total
 
 
@@ -48,12 +69,29 @@ def check_limits(target_size, free_spaces, max_target=MAX_TARGET, min_free=MIN_F
             raise RuntimeError(f"less than {min_free / GIB:g} GiB free on {path}; refusing further test builds")
 
 
-def check_disk(target, max_target=MAX_TARGET, min_free=MIN_FREE):
+def supervised(target):
+    """Only share the live monitor of the enclosing Cargo session on Linux."""
+    guard = os.environ.get('BLKIT_TEST_GUARD')
+    if not guard or not sys.platform.startswith('linux'):
+        return False
+    try:
+        # run() starts Cargo in a new session. Its parent is the guard even
+        # through multiple generations of libtest and fixture subprocesses.
+        session = Path(f'/proc/{os.getsid(0)}/stat').read_text()
+        parent = session.rsplit(')', 1)[1].split()[1]
+        return guard == f'{parent}:{target}'
+    except OSError:
+        return False
+
+
+def check_disk(target, max_target=MAX_TARGET, min_free=MIN_FREE, *, nested=False):
     paths = [target, ROOT]
     # WSL may have much more guest free space than the Windows drive backing Docker.
     if Path('/mnt/c').is_dir():
         paths.append(Path('/mnt/c'))
-    check_limits(allocated_bytes(target), [(str(p), shutil.disk_usage(p).free) for p in paths], max_target, min_free)
+    # Keep the cheap free-space checks. One active guard scans the shared tree.
+    used = 0 if nested and supervised(target) else allocated_bytes(target)
+    check_limits(used, [(str(p), shutil.disk_usage(p).free) for p in paths], max_target, min_free)
 
 
 def stop(process):
@@ -88,9 +126,11 @@ def stop(process):
     process.wait()
 
 
-def run(command, target, env, max_target=MAX_TARGET, min_free=MIN_FREE, interval=1):
+def run(command, target, env, max_target=MAX_TARGET, min_free=MIN_FREE, interval=1, *, nested=False):
     target.mkdir(parents=True, exist_ok=True)
-    check_disk(target, max_target, min_free)
+    check_disk(target, max_target, min_free, nested=nested)
+    if not nested:
+        env = dict(env, BLKIT_TEST_GUARD=f'{os.getpid()}:{target}')
     def interrupted(_signum, _frame):
         raise KeyboardInterrupt
 
@@ -101,10 +141,10 @@ def run(command, target, env, max_target=MAX_TARGET, min_free=MIN_FREE, interval
         while True:
             try:
                 status = process.wait(timeout=interval)
-                check_disk(target, max_target, min_free)
+                check_disk(target, max_target, min_free, nested=nested)
                 return status
             except subprocess.TimeoutExpired:
-                check_disk(target, max_target, min_free)
+                check_disk(target, max_target, min_free, nested=nested)
     except BaseException:
         if process is not None:
             stop(process)
@@ -125,7 +165,7 @@ def nested_lock(target):
                     fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
                     break
                 except BlockingIOError:
-                    check_disk(target)
+                    check_disk(target, nested=True)
                     time.sleep(1)
         else:
             import msvcrt
@@ -156,36 +196,79 @@ def metadata(manifest, env):
     result = subprocess.run(['cargo', 'metadata', '--offline', '--no-deps',
                              '--format-version', '1', '--manifest-path', str(manifest)],
                             env=env, capture_output=True)
-    return json.loads(result.stdout) if result.returncode == 0 else None
+    if result.returncode:
+        raise RuntimeError(f'cargo metadata failed: {result.stderr.decode(errors="replace")}')
+    return json.loads(result.stdout)
 
 
-def clean_generated(manifest, data, target, env):
-    # Explicit opt-in only: callers own these throwaway compile/test packages.
-    # Cargo clean ignores URL/version qualifiers, so never use this for dependencies
-    # or runtime fixtures whose binaries must remain available after `cargo build`.
-    if manifest.is_relative_to(ROOT) or not data:
-        raise RuntimeError('generated cleanup requires a disposable manifest outside the checkout')
-    packages = [p for p in data['packages']
-                if Path(p['manifest_path']).resolve().is_relative_to(manifest.parent)]
+def disposable_packages(manifest, data, scratch):
+    # Cargo cleans by package name, so verify both the requested manifest and
+    # every selected member. Never follow a path dependency out of the fixture.
+    if not manifest.is_relative_to(scratch) or manifest.parent == scratch:
+        raise RuntimeError('generated cleanup requires a disposable manifest in test scratch space')
+    packages = set()
+    for package in data['packages']:
+        member = Path(package['manifest_path']).resolve()
+        if not member.is_relative_to(manifest.parent):
+            continue
+        packages.add(package['name'])
+        # A generated .blkit crate may build test-owned sibling extensions.
+        fixture = manifest.parent.parent
+        if member == manifest and member.parent.name == '.blkit' and fixture.name.startswith('blkit_project_'):
+            for dep in package['dependencies']:
+                if dep.get('path'):
+                    path = Path(dep['path']).resolve()
+                    if path.parent == fixture and path.name == dep['name']:
+                        packages.add(dep['name'])
     if not packages:
         raise RuntimeError('no test-owned packages identified for cleanup')
-    for package in packages:
-        subprocess.run(['cargo', 'clean', '--offline', '--manifest-path', str(manifest),
-                        '--target-dir', str(target), '--package', package['name']],
-                       env=env, check=True)
+    return packages
+
+
+def clean_generated(manifest, packages, target, env):
+    command = ['cargo', 'clean', '--offline', '--manifest-path', str(manifest), '--target-dir', str(target)]
+    for name in sorted(packages):
+        command.extend(['--package', name])
+    subprocess.run(command, env=env, check=True)
+
+
+def seed_lockfile(manifest, scratch, args):
+    """Keep workspace-pinned versions available to offline temporary consumers."""
+    if args[0] not in ('build', 'test', 'check', 'tree') or '--locked' in args or '--frozen' in args:
+        return
+    if not manifest.is_relative_to(scratch) or not manifest.is_file():
+        return
+    package = manifest.parent
+    if package.name == 'api' and package.parent.name == '.blkit':
+        package = package.parent
+    if package.name not in ('.blkit', 'consumer') and not package.name.startswith(
+            ('blkit_generated_', 'blkit-direct-core-')):
+        return
+    # Exclusive creation preserves existing locks, including version-update tests.
+    try:
+        with (package / 'Cargo.lock').open('xb') as lock:
+            lock.write((ROOT / 'Cargo.lock').read_bytes())
+    except FileExistsError:
+        pass
 
 
 def main(args):
     nested = bool(args and args[0] == '--nested')
     if nested:
         args = args[1:]
-    cleanup = bool(args and args[0] == '--clean-generated')
+    release = nested and args[:1] == ['--release-generated']
+    cleanup = release or args[:1] == ['--clean-generated']
     if cleanup:
         args = args[1:]
     if not args:
         raise RuntimeError('provide Cargo arguments, e.g. test --all --workspace -- --test-threads=1')
     manifest = Path(option(args, '--manifest-path') or 'Cargo.toml').resolve()
     env = os.environ.copy()
+    if nested:
+        # Cargo supplies each package's own metadata. Leaking the enclosing
+        # test's values invalidates build scripts tracking them (e.g. ring).
+        env = {key: value for key, value in env.items()
+               if not key.startswith(('CARGO_PKG_', 'CARGO_MANIFEST_'))}
     # Generated manifests are independent workspaces: parent profile tables alone
     # do not constrain their debug information or incremental caches.
     env.update(CARGO_INCREMENTAL='0', CARGO_PROFILE_DEV_DEBUG='0', CARGO_PROFILE_TEST_DEBUG='0')
@@ -195,19 +278,50 @@ def main(args):
         env['CARGO_TARGET_DIR'] = str(Path(explicit_target).resolve())
     # Probe before metadata too: metadata may update locks/download registry data.
     target = Path(env.get('CARGO_TARGET_DIR', ROOT / 'target'))
-    target.mkdir(parents=True, exist_ok=True)
-    check_disk(target)
-    data = metadata(manifest, env)
-    if data and not explicit_target:
-        target = Path(data['target_directory'])
+    prepare_target(target)
+    check_disk(target, nested=nested)
+    data = metadata(manifest, env) if cleanup or not explicit_target else None
+    if not explicit_target:
+        target = Path(data['target_directory']).resolve()
+        prepare_target(target)
     env['CARGO_TARGET_DIR'] = str(target)
+    if target.is_relative_to(ROOT) and not target.is_relative_to(ROOT / 'target'):
+        raise RuntimeError('in-checkout Cargo targets must be under target/ to isolate fixture workspaces')
+    scratch = target / 'blkit-tmp'
+    scratch.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if scratch.is_symlink():
+        raise RuntimeError('test scratch directory must not be a symlink')
+    # A test run owns only its new directory. Nested invocations share it so
+    # successful runs also remove sidecars such as local database WAL files.
+    inherited = Path(env.get('TMPDIR', scratch)).resolve()
+    if nested and inherited.parent == scratch and inherited.name.startswith('run-'):
+        scratch = inherited
+    packages = disposable_packages(manifest, data, scratch) if cleanup else []
+    private = not nested and args[0] in ('test', 'nextest')
+    if private:
+        scratch = Path(tempfile.mkdtemp(prefix='run-', dir=scratch))
+    env.update(TMPDIR=str(scratch), TEMP=str(scratch), TMP=str(scratch))
     context = nested_lock(target) if nested else contextlib.nullcontext()
-    with context:
-        try:
-            return run(['cargo', *args], target, env)
-        finally:
-            if cleanup and data:
-                clean_generated(manifest, data, target, env)
+    status = None
+    try:
+        with context:
+            if release:
+                clean_generated(manifest, packages, target, env)
+                return 0
+            if nested:
+                seed_lockfile(manifest, scratch, args)
+            try:
+                status = run(['cargo', *args], target, env, nested=nested)
+                return status
+            finally:
+                if cleanup:
+                    clean_generated(manifest, packages, target, env)
+    finally:
+        if private:
+            if status == 0:
+                shutil.rmtree(scratch)
+            else:
+                print(f'test scratch retained at {scratch}', file=sys.stderr)
 
 
 if __name__ == '__main__':

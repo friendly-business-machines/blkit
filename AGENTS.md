@@ -8,7 +8,7 @@
   or `cargo metadata --format-version 1` to the relevant packages and features.
 - **Optional Rust checks:** For public API changes, use
   `cargo semver-checks -p blkit-core --baseline-rev <base> --default-features`
-  and include affected features with `--features`. Treat `cargo machete --json`
+  and include affected features with `--features`. Treat `cargo machete --json --skip-target-dir`
   as advisory. Check stderr, crate aliases, generated code and shared test
   helpers before removing dependencies. For unfamiliar public APIs, use the
   standalone CLI `rust-docs-mcp call get_item --params` with the crate,
@@ -21,7 +21,7 @@
   context. Keep required verification commands unchanged.
 - **Explicit slash-command requests** select the named workflow even when the
   command appears inside a sentence (for example, “Please continue to
-  `/opsx-implement add-business-language-tables`”). If its prompt has not been
+  `/opsx-apply add-business-language-tables`”). If its prompt has not been
   expanded into the message, locate and read the actual prompt template
   (project templates live in `.pi/prompts/<command>.md`) before choosing an
   execution method or acting. Follow that prompt; do not infer its behavior
@@ -105,14 +105,17 @@
   `/var/run/docker.sock` is not itself a mount and has no live listener before
   removing that stale container-local socket and rerunning the helper. Report
   the failing boundary and evidence.
-- For full-suite verification, run
-  `python3 tools/cargo-test.py test --all --workspace -- --test-threads=1`
-  with a command/tool timeout of at least 90 minutes (5,400 seconds). This runs
-  the same Cargo suite with live disk-budget monitoring. Reuse one Linux-backed
-  `CARGO_TARGET_DIR`; never create per-agent/per-retry targets or bypass a budget
-  stop by selecting another directory. Nested builds must use
-  `tools/test-support/cargo.rs`; disposable consumers must release their own
-  package artifacts, while runtime fixtures retain binaries until tests finish.
-  Never globally clean a shared target or delete Docker data/volumes to make a
-  test pass. Concurrent PostgreSQL container startups can exhaust resources; a
-  command timeout does not establish that the tests passed or failed.
+
+## Rust tests
+
+- Start with the affected tests. Use `mise run test-fast` for the transpiler,
+  `mise run test-local` for the container-free workspace selection, and
+  `mise run test-generated [name]` separately for generated Rust. Plain
+  `cargo test` at the root selects only the CLI.
+- Full verification requires containers and at least a 90-minute timeout.
+  Run `python3 tools/cargo-test.py test --all --workspace -- --test-threads=1`.
+  Report any untested scope, including timeouts or missing services.
+- Reuse one disk-backed target. The runner manages scratch space and disk limits.
+  On a budget stop, inspect usage. Never switch targets to retry, clear the shared
+  cache, or prune container data. Use `tools/test-support/cargo.rs` for nested
+  builds and release fixture artifacts after their last use.

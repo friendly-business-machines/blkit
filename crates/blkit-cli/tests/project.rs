@@ -1,14 +1,19 @@
+#[path = "../../../tools/test-support/child.rs"]
+mod child;
+use child::Child;
+#[path = "../../../tools/test-support/fixture.rs"]
+mod fixture;
 #[path = "../../../tools/test-support/managed_runtime.rs"]
 mod managed_runtime;
 #[path = "support/postgres.rs"]
 mod postgres_fixture;
 #[path = "../../../tools/test-support/cargo.rs"]
 mod test_cargo;
+use fixture::Fixture;
 
 use blkit_transpiler as blkit;
 use std::{
     fs,
-    path::PathBuf,
     sync::atomic::{AtomicUsize, Ordering},
 };
 use testcontainers_modules::{
@@ -21,8 +26,8 @@ mod seaweed;
 
 static NEXT: AtomicUsize = AtomicUsize::new(0);
 
-fn cargo_build(root: &std::path::Path) -> Result<(), String> {
-    let manifest = root.join(".blkit/Cargo.toml");
+fn cargo_build(root: &Fixture) -> Result<(), String> {
+    let manifest = root.build_manifest();
     let mut command = test_cargo::command();
     command.args(["build", "--manifest-path"]).arg(manifest);
     if root.join(".blkit/Cargo.lock").exists() {
@@ -40,13 +45,8 @@ fn cargo_build(root: &std::path::Path) -> Result<(), String> {
     }
 }
 
-fn project(manifest: &str, files: &[(&str, &str)]) -> PathBuf {
-    let root = std::env::temp_dir().join(format!(
-        "blkit-project-{}-{}",
-        std::process::id(),
-        NEXT.fetch_add(1, Ordering::Relaxed)
-    ));
-    fs::create_dir_all(&root).unwrap();
+fn project(manifest: &str, files: &[(&str, &str)]) -> Fixture {
+    let root = Fixture::new("blkit_project");
     fs::write(root.join("blkit.toml"), manifest).unwrap();
     for (path, content) in files {
         let path = root.join(path);
@@ -57,8 +57,12 @@ fn project(manifest: &str, files: &[(&str, &str)]) -> PathBuf {
 }
 
 // Distinct package names keep concurrently generated role binaries distinct in CARGO_TARGET_DIR.
-fn isolated_role_project(manifest: &str, files: &[(&str, &str)]) -> (PathBuf, String) {
-    let name = format!("orders_fixture_{}", NEXT.fetch_add(1, Ordering::Relaxed));
+fn isolated_role_project(manifest: &str, files: &[(&str, &str)]) -> (Fixture, String) {
+    let name = format!(
+        "orders_fixture_{}_{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    );
     let manifest = manifest.replace("name = \"orders\"", &format!("name = {name:?}"));
     (project(&manifest, files), name)
 }
@@ -95,7 +99,6 @@ fn generated_project_depends_on_version_matched_core_not_transpiler() {
         generated.contains("blkit_core::compiled_graph"),
         "{generated}"
     );
-    fs::remove_dir_all(root).unwrap();
 }
 
 #[test]
@@ -113,7 +116,6 @@ fn numeric_project_builds_checked_arithmetic() {
         String::from_utf8_lossy(&result.stderr)
     );
     cargo_build(&root).unwrap();
-    fs::remove_dir_all(root).unwrap();
 }
 
 #[test]
@@ -189,22 +191,8 @@ process route {
         String::from_utf8_lossy(&result.stdout),
         String::from_utf8_lossy(&result.stderr)
     );
-    let target = std::env::var_os("CARGO_TARGET_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| root.join(".blkit/target"));
-    assert!(
-        fs::read_dir(target.join("debug/deps"))
-            .unwrap()
-            .all(|entry| {
-                !entry
-                    .unwrap()
-                    .file_name()
-                    .to_string_lossy()
-                    .contains(&package)
-            }),
-        "disposable list fixture retained compiled artifacts"
-    );
-    fs::remove_dir_all(root).unwrap();
+    let target = test_cargo::target();
+    test_cargo::assert_released(&target, &package);
 }
 
 #[test]
@@ -224,7 +212,6 @@ fn second_project_file_unknown_type_uses_its_own_utf8_byte_and_emits_no_rust() {
     );
     assert!(!error.contains("a.bl: unknown"), "{error}");
     assert!(!root.join(".blkit/src/lib.rs").exists());
-    fs::remove_dir_all(root).unwrap();
 }
 
 #[test]
@@ -249,7 +236,6 @@ fn second_project_file_invalid_binding_uses_its_own_byte_and_emits_no_rust() {
     );
     assert!(!error.contains("a.bl: unknown"), "{error}");
     assert!(!root.join(".blkit/src/lib.rs").exists());
-    fs::remove_dir_all(root).unwrap();
 }
 
 #[test]
@@ -271,7 +257,6 @@ fn second_project_file_binding_outside_process_locates_its_node_without_rust() {
     );
     assert!(!error.contains("a.bl: binding"), "{error}");
     assert!(!root.join(".blkit/src/lib.rs").exists());
-    fs::remove_dir_all(root).unwrap();
 }
 
 #[test]
@@ -293,7 +278,6 @@ fn second_project_file_binding_outside_process_locates_its_source_node_without_r
     );
     assert!(!error.contains("a.bl: binding"), "{error}");
     assert!(!root.join(".blkit/src/lib.rs").exists());
-    fs::remove_dir_all(root).unwrap();
 }
 
 #[test]
@@ -308,7 +292,6 @@ fn unlocatable_project_error_keeps_both_paths_without_a_fake_byte() {
     assert!(error.contains("a.bl") && error.contains("z.bl"), "{error}");
     assert!(error.contains("start"), "{error}");
     assert!(!error.contains("at byte"), "{error}");
-    fs::remove_dir_all(root).unwrap();
 }
 
 #[test]
@@ -381,7 +364,6 @@ fn cli_project_transpile_labels_second_file_and_keeps_global_error_unlocated() {
             "{stderr:?}"
         );
         assert!(!root.join(".blkit/src/lib.rs").exists());
-        fs::remove_dir_all(root).unwrap();
     }
 }
 
@@ -410,7 +392,6 @@ fn cli_project_source_read_error_has_no_empty_source_prefix() {
         "{stderr}"
     );
     assert!(!root.join(".blkit/src/lib.rs").exists());
-    fs::remove_dir_all(root).unwrap();
 }
 
 #[test]
@@ -433,7 +414,6 @@ fn named_dictionary_resolves_across_project_files() {
         .programs()
         .unwrap();
     assert_eq!(groups[0].records[0].name, "Order");
-    fs::remove_dir_all(root).unwrap();
 }
 
 #[test]
@@ -460,7 +440,6 @@ fn braced_project_merges_forward_peer_declarations_without_cargo() {
     let lib = fs::read_to_string(root.join(".blkit/src/lib.rs")).unwrap();
     assert!(lib.contains("scope_0::named_graph_definitions()"));
     cargo_build(&root).unwrap();
-    fs::remove_dir_all(root).unwrap();
 }
 
 #[test]
@@ -475,7 +454,6 @@ fn braced_project_rejects_duplicate_and_out_of_scope_peers_without_cargo() {
         error.contains("start") && error.contains("a.bl") && error.contains("z.bl"),
         "{error}"
     );
-    fs::remove_dir_all(root).unwrap();
     let wrong_scope = "namespace other; version \"1\"; end_event done { input result: Number; } process route { flow start -> done; bind start.amount -> done.result; }";
     let root = project(MANIFEST, &[("orders.bl", peers), ("other.bl", wrong_scope)]);
     let error = blkit::project::Project::load(&root)
@@ -486,7 +464,6 @@ fn braced_project_rejects_duplicate_and_out_of_scope_peers_without_cargo() {
         error.contains("start") && error.contains("other.bl"),
         "{error}"
     );
-    fs::remove_dir_all(root).unwrap();
 }
 
 #[test]
@@ -499,7 +476,6 @@ fn braced_project_resolves_forward_subprocess_and_separates_versions() {
         .programs()
         .unwrap();
     assert_eq!(groups[0].processes.len(), 2);
-    fs::remove_dir_all(root).unwrap();
     let version_two =
         "namespace orders; version \"2\"; start_event start { output amount: Number; }";
     let root = project(
@@ -527,7 +503,6 @@ fn braced_project_resolves_forward_subprocess_and_separates_versions() {
         error.contains("start") && error.contains("two.bl"),
         "{error}"
     );
-    fs::remove_dir_all(root).unwrap();
 }
 
 #[test]
@@ -545,7 +520,6 @@ fn braced_project_rejects_legacy_extension_calls_before_cargo_resolution() {
     assert!(!result.status.success());
     assert!(String::from_utf8_lossy(&result.stderr).contains("invalid process statement"));
     assert!(!root.join(".blkit/Cargo.toml").exists());
-    fs::remove_dir_all(root).unwrap();
 }
 
 #[test]
@@ -575,8 +549,72 @@ fn transpilation_generates_each_target_without_compiling() {
             );
         }
         assert!(!root.join(".blkit/target").exists());
-        fs::remove_dir_all(root).unwrap();
     }
+}
+
+#[test]
+fn retranspile_preserves_unchanged_files_and_replaces_stale_roles() {
+    use std::time::{Duration, UNIX_EPOCH};
+    let root = project(
+        &MANIFEST.replace("crate", "api-worker-split"),
+        &[("route.bl", SOURCE)],
+    );
+    let package = root.join(".blkit");
+    let transpile = || {
+        blkit::project::Project::load(&root)
+            .unwrap()
+            .transpile()
+            .unwrap()
+    };
+    let unchanged = |files: &[&str]| {
+        let timestamp = UNIX_EPOCH + Duration::from_secs(1_600_000_000);
+        for file in files {
+            fs::File::options()
+                .write(true)
+                .open(package.join(file))
+                .unwrap()
+                .set_modified(timestamp)
+                .unwrap();
+        }
+        transpile();
+        for file in files {
+            assert_eq!(
+                fs::metadata(package.join(file))
+                    .unwrap()
+                    .modified()
+                    .unwrap(),
+                timestamp,
+                "{file}"
+            );
+        }
+    };
+    transpile();
+    unchanged(&[
+        "Cargo.toml",
+        ".gitignore",
+        "src/lib.rs",
+        "src/scope_0.rs",
+        "src/bin/orders-worker.rs",
+        "api/Cargo.toml",
+        "api/src/main.rs",
+    ]);
+    fs::write(root.join("route.bl"), SOURCE.replace("orders", "invoices")).unwrap();
+    unchanged(&["Cargo.toml", "src/lib.rs", "src/bin/orders-worker.rs"]);
+    assert!(
+        fs::read_to_string(package.join("src/scope_0.rs"))
+            .unwrap()
+            .contains("invoices")
+    );
+    fs::write(
+        root.join("blkit.toml"),
+        MANIFEST.replace("crate", "api-only"),
+    )
+    .unwrap();
+    transpile();
+    assert!(!package.join("src/bin/orders-worker.rs").exists());
+    assert!(!package.join("src/lib.rs").exists());
+    assert!(!package.join("src/scope_0.rs").exists());
+    unchanged(&["Cargo.toml", "src/bin/orders-api.rs"]);
 }
 
 #[test]
@@ -605,7 +643,6 @@ fn retargeting_combined_project_to_api_only_removes_stale_binary() {
     assert!(!root.join(".blkit/src/bin/orders-api-worker.rs").exists());
     assert!(!root.join(".blkit/src/lib.rs").exists());
     cargo_build(&root).unwrap();
-    fs::remove_dir_all(root).unwrap();
 }
 
 #[test]
@@ -625,7 +662,6 @@ fn source_free_api_only_builds_without_generated_definitions() {
         "{manifest}"
     );
     cargo_build(&root).unwrap();
-    fs::remove_dir_all(root).unwrap();
     let with_source = project(
         &MANIFEST.replace("crate", "api-only"),
         &[("route.bl", SOURCE)],
@@ -636,7 +672,6 @@ fn source_free_api_only_builds_without_generated_definitions() {
         .unwrap();
     assert!(!with_source.join(".blkit/src/lib.rs").exists());
     assert!(!with_source.join(".blkit/src/scope_0.rs").exists());
-    fs::remove_dir_all(with_source).unwrap();
 }
 
 #[tokio::test]
@@ -645,14 +680,6 @@ async fn generated_remote_roles_validate_only_active_pool_limits() {
         process::{Command, Stdio},
         time::Duration,
     };
-
-    struct Child(std::process::Child);
-    impl Drop for Child {
-        fn drop(&mut self) {
-            let _ = self.0.kill();
-            let _ = self.0.wait();
-        }
-    }
 
     let postgres = Postgres::default()
         .with_tag("17.6-alpine")
@@ -736,11 +763,11 @@ async fn generated_remote_roles_validate_only_active_pool_limits() {
             );
         }
         let role = binary;
-        let binary = std::env::var_os("CARGO_TARGET_DIR")
-            .map(PathBuf::from)
-            .unwrap_or(root.join(".blkit/target"))
-            .join("debug")
-            .join(role.replacen("orders-", &format!("{name}-"), 1));
+        let binary = test_cargo::target().join("debug").join(role.replacen(
+            "orders-",
+            &format!("{name}-"),
+            1,
+        ));
         let mut args = Vec::new();
         let roles: &[&str] = match role {
             "orders-api" => &["api"],
@@ -808,7 +835,6 @@ async fn generated_remote_roles_validate_only_active_pool_limits() {
                 "{target}: ignored {inactive} prevented startup"
             );
         }
-        fs::remove_dir_all(root).unwrap();
     }
 }
 
@@ -822,13 +848,6 @@ async fn generated_remote_role_pool_budgets_are_bounded_independently() {
     };
     use testcontainers_modules::testcontainers::core::ExecCommand;
 
-    struct Child(std::process::Child);
-    impl Drop for Child {
-        fn drop(&mut self) {
-            let _ = self.0.kill();
-            let _ = self.0.wait();
-        }
-    }
     let postgres = Postgres::default()
         .with_tag("17.6-alpine")
         .start()
@@ -1002,11 +1021,11 @@ pub fn named_graph_definitions() -> Vec<blkit_core::compiled_graph::GraphDefinit
             }
             drop(store);
         }
-        let bin = std::env::var_os("CARGO_TARGET_DIR")
-            .map(PathBuf::from)
-            .unwrap_or(root.join(".blkit/target"))
-            .join("debug")
-            .join(binary.replacen("orders-", &format!("{name}-"), 1));
+        let bin = test_cargo::target().join("debug").join(binary.replacen(
+            "orders-",
+            &format!("{name}-"),
+            1,
+        ));
         let socket = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let bind = socket.local_addr().unwrap().to_string();
         drop(socket);
@@ -1284,7 +1303,6 @@ pub fn named_graph_definitions() -> Vec<blkit_core::compiled_graph::GraphDefinit
             .await
             .unwrap();
         let _ = cleanup.stdout_to_vec().await.unwrap();
-        fs::remove_dir_all(root).unwrap();
     }
 }
 
@@ -1321,42 +1339,33 @@ fn generated_local_role_ignores_postgres_pool_settings_and_has_no_postgres_depen
         !graph.contains("deadpool-postgres") && !graph.contains("tokio-postgres"),
         "{graph}"
     );
-    let bin = std::env::var_os("CARGO_TARGET_DIR")
-        .map(PathBuf::from)
-        .unwrap_or(root.join(".blkit/target"))
-        .join(format!("debug/{name}-api-worker"));
+    let bin = test_cargo::target().join(format!("debug/{name}-api-worker"));
     let socket = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let bind = socket.local_addr().unwrap().to_string();
     drop(socket);
-    let mut child = Command::new(bin)
-        .arg(root.join("local.db"))
-        .args(["2", &bind])
-        .env("BLKIT_API_DB_POOL_MAX", "bad")
-        .env("BLKIT_WORKER_DB_POOL_MAX", "0")
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .unwrap();
+    let mut child = Child(
+        Command::new(bin)
+            .arg(root.join("local.db"))
+            .args(["2", &bind])
+            .env("BLKIT_API_DB_POOL_MAX", "bad")
+            .env("BLKIT_WORKER_DB_POOL_MAX", "0")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
     std::thread::sleep(Duration::from_millis(400));
     assert!(
-        child.try_wait().unwrap().is_none(),
+        child.0.try_wait().unwrap().is_none(),
         "local role rejected remote-only settings"
     );
-    child.kill().unwrap();
-    child.wait().unwrap();
-    fs::remove_dir_all(root).unwrap();
+    child.0.kill().unwrap();
+    child.0.wait().unwrap();
 }
 
 #[tokio::test]
 async fn generated_role_executables_smoke() {
     let (_cloud, cloud_endpoint) = seaweed::start().await;
-    struct Child(std::process::Child);
-    impl Drop for Child {
-        fn drop(&mut self) {
-            let _ = self.0.kill();
-            let _ = self.0.wait();
-        }
-    }
     let source = "namespace orders; version \"1\"; start_event start { output input: Number; } end_event done { input result: Number; } process route { flow start -> done; bind start.input -> done.result; }";
     let postgres = Postgres::default()
         .with_tag("17.6-alpine")
@@ -1405,10 +1414,7 @@ async fn generated_role_executables_smoke() {
                 String::from_utf8_lossy(&output.stderr)
             );
         }
-        let binaries = std::env::var_os("CARGO_TARGET_DIR")
-            .map(PathBuf::from)
-            .unwrap_or(root.join(".blkit/target"))
-            .join("debug");
+        let binaries = test_cargo::target().join("debug");
         let socket = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let bind = socket.local_addr().unwrap().to_string();
         drop(socket);
@@ -1504,7 +1510,6 @@ async fn generated_role_executables_smoke() {
         .await
         .expect("generated worker did not complete request");
         drop(children);
-        fs::remove_dir_all(root).unwrap();
     }
 }
 
@@ -1513,14 +1518,6 @@ async fn generated_remote_workers_drain_active_claims_without_claiming_backlog()
     use blkit_core::{postgres_store::PostgresStore, runtime::Instance};
     use std::{process::Stdio, time::Duration};
     let (_cloud, endpoint) = seaweed::start().await;
-
-    struct Child(std::process::Child);
-    impl Drop for Child {
-        fn drop(&mut self) {
-            let _ = self.0.kill();
-            let _ = self.0.wait();
-        }
-    }
 
     let source = "namespace orders; version \"1\"; start_event start { output input: Number; } end_event done { input result: Number; } decision_task echo { input input: Number; output result: Number = value; literal_expression value { output result: Number; expression input; } } process route { flow start -> echo; flow echo -> done; bind start.input -> echo.input; bind echo.result -> done.result; }";
     for (target, persistence, binary) in [
@@ -1600,11 +1597,11 @@ async fn generated_remote_workers_drain_active_claims_without_claiming_backlog()
             };
             store.create(&item).await.unwrap();
         }
-        let path = std::env::var_os("CARGO_TARGET_DIR")
-            .map(PathBuf::from)
-            .unwrap_or(root.join(".blkit/target"))
-            .join("debug")
-            .join(binary.replacen("orders-", &format!("{name}-"), 1));
+        let path = test_cargo::target().join("debug").join(binary.replacen(
+            "orders-",
+            &format!("{name}-"),
+            1,
+        ));
         let mut command = std::process::Command::new(path);
         command.args(["2", "5000"]);
         let roles: &[&str] = if target == "api-worker" {
@@ -1767,7 +1764,6 @@ async fn generated_remote_workers_drain_active_claims_without_claiming_backlog()
         drop(child);
         drop(store);
         drop(postgres);
-        fs::remove_dir_all(root).unwrap();
     }
 }
 
@@ -1818,7 +1814,6 @@ fn combined_and_split_targets_build_their_role_binaries() {
                 String::from_utf8_lossy(&output.stderr)
             );
         }
-        fs::remove_dir_all(root).unwrap();
     }
 }
 
@@ -1854,7 +1849,6 @@ fn new_targets_accept_valid_backend_and_source_combinations() {
             String::from_utf8_lossy(&output.stderr)
         );
         assert!(root.join(".blkit/Cargo.toml").exists());
-        fs::remove_dir_all(root).unwrap();
     }
 }
 
@@ -1909,7 +1903,6 @@ fn new_targets_reject_invalid_backend_and_missing_worker_sources() {
             !output.status.success() && diagnostic.contains(expected),
             "{target}: {diagnostic}"
         );
-        fs::remove_dir_all(root).unwrap();
     }
 }
 
@@ -1931,7 +1924,6 @@ fn discovers_nested_bl_files_but_not_generated_or_hidden_files() {
         [root.join("a.bl"), root.join("src/deep/b.bl")]
     );
     assert_eq!(loaded.build_target, "crate");
-    fs::remove_dir_all(root).unwrap();
 }
 
 #[test]
@@ -1943,7 +1935,6 @@ fn extension_aliases_must_be_usable_as_rust_identifiers() {
         );
         let error = blkit::project::Project::load(&root).err().unwrap();
         assert!(error.contains("dependency"), "{alias}: {error}");
-        fs::remove_dir_all(root).unwrap();
     }
 }
 
@@ -1979,7 +1970,6 @@ fn project_requires_one_valid_target_and_matching_toolchain() {
         let root = project(&manifest, &[("a.bl", SOURCE)]);
         let error = blkit::project::Project::load(&root).err().unwrap();
         assert!(error.contains(expected), "{label}: {error}");
-        fs::remove_dir_all(root).unwrap();
     }
 }
 
@@ -1999,7 +1989,6 @@ fn project_resolves_cross_file_types_and_decision_tasks_in_any_file_order() {
     assert_eq!(programs[0].processes.len(), 2);
     assert_eq!(programs[0].peer_nodes.len(), 3);
     assert_eq!(programs[0].decisions.len(), 2);
-    fs::remove_dir_all(root).unwrap();
 }
 
 #[test]
@@ -2014,7 +2003,6 @@ fn project_resolves_subprocesses_across_same_scope_files() {
             .unwrap();
         assert_eq!(programs.len(), 1);
         assert_eq!(programs[0].processes.len(), 2);
-        fs::remove_dir_all(root).unwrap();
     }
 }
 
@@ -2042,7 +2030,6 @@ fn server_and_worker_build_link_cross_file_subprocesses() {
                 .unwrap_err()
                 .contains("unknown subprocess: child")
         );
-        fs::remove_dir_all(root).unwrap();
     }
 }
 
@@ -2065,7 +2052,6 @@ fn project_rejects_subprocesses_across_namespaces_or_versions() {
             error.contains("a.bl") && error.contains("unknown subprocess: child"),
             "{error}"
         );
-        fs::remove_dir_all(root).unwrap();
     }
 }
 
@@ -2093,7 +2079,6 @@ fn project_rejects_duplicates_with_both_paths_and_keeps_versions_isolated() {
         error.contains("one.bl") && error.contains("two.bl") && error.contains("Shared"),
         "{error}"
     );
-    fs::remove_dir_all(root).unwrap();
     let root = project(
         MANIFEST,
         &[
@@ -2116,7 +2101,6 @@ fn project_rejects_duplicates_with_both_paths_and_keeps_versions_isolated() {
         error.contains("two.bl") && error.contains("Shared"),
         "{error}"
     );
-    fs::remove_dir_all(root).unwrap();
 }
 
 #[test]
@@ -2136,6 +2120,7 @@ fn project_builds_a_reusable_library_from_multiple_scopes_and_cross_file_tasks()
         .unwrap()
         .transpile()
         .unwrap();
+    root.build_manifest(); // Cargo builds the local path dependency as well.
     let consumer = root.join("consumer");
     fs::create_dir_all(consumer.join("src")).unwrap();
     fs::write(consumer.join("Cargo.toml"), format!("[package]\nname = \"consumer\"\nversion = \"0.0.0\"\nedition = \"2024\"\n[dependencies]\norders = {{ path = {:?} }}\nserde_json = \"1\"\n", root.join(".blkit").to_str().unwrap())).unwrap();
@@ -2143,12 +2128,6 @@ fn project_builds_a_reusable_library_from_multiple_scopes_and_cross_file_tasks()
     let output = test_cargo::disposable()
         .args(["test", "--offline", "--manifest-path"])
         .arg(consumer.join("Cargo.toml"))
-        .env(
-            "CARGO_TARGET_DIR",
-            std::env::var_os("CARGO_TARGET_DIR")
-                .map(PathBuf::from)
-                .unwrap_or_else(|| root.join(".blkit/target")),
-        )
         .output()
         .unwrap();
     assert!(
@@ -2157,7 +2136,6 @@ fn project_builds_a_reusable_library_from_multiple_scopes_and_cross_file_tasks()
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
-    fs::remove_dir_all(root).unwrap();
 }
 
 #[test]
@@ -2173,6 +2151,7 @@ fn project_string_helpers_are_available_to_generated_crate_and_consumer() {
         .unwrap()
         .transpile()
         .unwrap();
+    root.build_manifest(); // Cargo builds the local path dependency as well.
     let consumer = root.join("consumer");
     fs::create_dir_all(consumer.join("src")).unwrap();
     fs::write(consumer.join("Cargo.toml"), format!("[package]\nname = \"string_consumer\"\nversion = \"0.0.0\"\nedition = \"2024\"\n[dependencies]\norders = {{ path = {:?} }}\nserde_json = \"1\"\n", root.join(".blkit").to_str().unwrap())).unwrap();
@@ -2180,12 +2159,6 @@ fn project_string_helpers_are_available_to_generated_crate_and_consumer() {
     let output = test_cargo::disposable()
         .args(["test", "--offline", "--manifest-path"])
         .arg(consumer.join("Cargo.toml"))
-        .env(
-            "CARGO_TARGET_DIR",
-            std::env::var_os("CARGO_TARGET_DIR")
-                .map(PathBuf::from)
-                .unwrap_or_else(|| root.join(".blkit/target")),
-        )
         .output()
         .unwrap();
     assert!(
@@ -2194,7 +2167,6 @@ fn project_string_helpers_are_available_to_generated_crate_and_consumer() {
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
-    fs::remove_dir_all(root).unwrap();
 }
 
 #[test]
@@ -2244,7 +2216,6 @@ fn project_locks_local_dependency_versions_until_explicit_update() {
             .unwrap()
             .contains("name = \"extra\"\nversion = \"0.1.1\"")
     );
-    fs::remove_dir_all(root).unwrap();
 }
 
 #[test]
@@ -2292,7 +2263,6 @@ fn update_refreshes_lockfile_when_an_unused_dependency_version_changes() {
             .unwrap()
             .contains("name = \"payments\"\nversion = \"0.1.1\"")
     );
-    fs::remove_dir_all(root).unwrap();
 }
 
 #[test]
@@ -2312,14 +2282,25 @@ fn legacy_extension_call_fails_before_resolving_missing_dependency() {
         .unwrap_err();
     assert!(error.contains("invalid process statement"), "{error}");
     assert!(!root.join(".blkit/Cargo.toml").exists());
-    fs::remove_dir_all(root).unwrap();
 }
 
 #[test]
 fn project_only_tracks_generated_lockfile_and_ignore_rules() {
     let root = project(MANIFEST, &[("source.bl", SOURCE)]);
+    let git = || {
+        let mut command = std::process::Command::new("git");
+        for key in [
+            "GIT_DIR",
+            "GIT_WORK_TREE",
+            "GIT_INDEX_FILE",
+            "GIT_COMMON_DIR",
+        ] {
+            command.env_remove(key);
+        }
+        command
+    };
     assert!(
-        std::process::Command::new("git")
+        git()
             .args(["init", "-q"])
             .arg(&root)
             .status()
@@ -2331,7 +2312,7 @@ fn project_only_tracks_generated_lockfile_and_ignore_rules() {
         .transpile()
         .unwrap();
     cargo_build(&root).unwrap();
-    let output = std::process::Command::new("git")
+    let output = git()
         .args(["status", "--short", "--untracked-files=all"])
         .current_dir(&root)
         .output()
@@ -2344,7 +2325,6 @@ fn project_only_tracks_generated_lockfile_and_ignore_rules() {
         !files.contains(".blkit/src/") && !files.contains(".blkit/Cargo.toml"),
         "{files}"
     );
-    fs::remove_dir_all(root).unwrap();
 }
 
 #[test]
@@ -2383,7 +2363,6 @@ fn resolved_extension_crate_exposes_typed_task_descriptors() {
             .unwrap()
             .contains("blkit-tasks.toml")
     );
-    fs::remove_dir_all(root).unwrap();
 }
 
 #[test]
@@ -2424,7 +2403,6 @@ fn extension_descriptor_rejects_malformed_function_and_types() {
             error.contains("charge") || error.contains("List<"),
             "{label}: {error}"
         );
-        fs::remove_dir_all(root).unwrap();
     }
 }
 
@@ -2455,7 +2433,6 @@ fn cross_file_legacy_extension_calls_fail_before_cargo_metadata() {
             "{error}"
         );
         assert!(!root.join(".blkit/Cargo.toml").exists());
-        fs::remove_dir_all(root).unwrap();
     }
 }
 
@@ -2483,7 +2460,6 @@ fn unused_dependency_compilation_errors_are_reported_by_cargo_build() {
         error.contains("payments") && error.contains("cargo build failed"),
         "{error}"
     );
-    fs::remove_dir_all(root).unwrap();
 }
 
 #[test]
@@ -2526,7 +2502,6 @@ fn switching_project_target_keeps_lockfile_and_only_selected_binary() {
         .unwrap();
     assert!(!root.join(".blkit/src/bin/orders-worker.rs").exists());
     assert!(!root.join(".blkit/src/bin/orders-server.rs").exists());
-    fs::remove_dir_all(root).unwrap();
 }
 
 fn http_request(port: u16, method: &str, path: &str, body: &str) -> serde_json::Value {
@@ -2565,11 +2540,9 @@ fn renaming_project_removes_stale_generated_binary() {
     )
     .unwrap();
     let renamed = blkit::project::Project::load(&root).unwrap();
-    renamed.update().unwrap();
     renamed.transpile().unwrap();
     assert!(root.join(".blkit/src/bin/purchases-worker.rs").exists());
     assert!(!root.join(".blkit/src/bin/orders-worker.rs").exists());
-    fs::remove_dir_all(root).unwrap();
 }
 
 #[tokio::test]
@@ -2578,10 +2551,8 @@ async fn generated_binaries_configure_logging_before_runtime_and_report_failures
     let (_cloud, endpoint) = seaweed::start().await;
     let source = "namespace orders; version \"1\"; start_event start { output input: Number; } end_event done { input result: Number; } process route { flow start -> done; bind start.input -> done.result; }";
     for role in ["server", "worker"] {
-        let root = project(
-            &MANIFEST
-                .replace("name = \"orders\"", "name = \"logging_fixture\"")
-                .replace("\"crate\"", &format!("\"{role}\"")),
+        let (root, name) = isolated_role_project(
+            &MANIFEST.replace("\"crate\"", &format!("\"{role}\"")),
             &[("route.bl", source)],
         );
         blkit::project::Project::load(&root)
@@ -2589,10 +2560,7 @@ async fn generated_binaries_configure_logging_before_runtime_and_report_failures
             .transpile()
             .unwrap();
         cargo_build(&root).unwrap();
-        let binary = std::env::var_os("CARGO_TARGET_DIR").map_or_else(
-            || root.join(format!(".blkit/target/debug/logging_fixture-{role}")),
-            |target| PathBuf::from(target).join(format!("debug/logging_fixture-{role}")),
-        );
+        let binary = test_cargo::target().join(format!("debug/{name}-{role}"));
         let args: Vec<_> = if role == "server" {
             vec![root.join("local.db").to_string_lossy().into_owned()]
         } else {
@@ -2657,7 +2625,6 @@ async fn generated_binaries_configure_logging_before_runtime_and_report_failures
             assert!(stderr.contains("database operation failed"), "{stderr}");
             assert!(!stdout.contains("ready") && !stderr.contains("ready"));
         }
-        fs::remove_dir_all(root).unwrap();
     }
 }
 
@@ -2669,10 +2636,8 @@ fn project_server_executes_compiled_process_over_loopback_rest() {
         time::{Duration, Instant},
     };
     let source = "namespace orders; version \"1\"; start_event start { output input: Number; } end_event done { input result: Number; } decision_task echo { input input: Number; output result: Number = value; literal_expression value { output result: Number; expression input; } } process route { flow start -> echo; flow echo -> done; bind start.input -> echo.input; bind echo.result -> done.result; }";
-    let root = project(
-        &MANIFEST
-            .replace("name = \"orders\"", "name = \"rest_fixture\"")
-            .replace("\"crate\"", "\"server\""),
+    let (root, name) = isolated_role_project(
+        &MANIFEST.replace("\"crate\"", "\"server\""),
         &[("route.bl", source)],
     );
     blkit::project::Project::load(&root)
@@ -2680,10 +2645,7 @@ fn project_server_executes_compiled_process_over_loopback_rest() {
         .transpile()
         .unwrap();
     cargo_build(&root).unwrap();
-    let binary = std::env::var_os("CARGO_TARGET_DIR").map_or_else(
-        || root.join(".blkit/target/debug/rest_fixture-server"),
-        |target| PathBuf::from(target).join("debug/rest_fixture-server"),
-    );
+    let binary = test_cargo::target().join(format!("debug/{name}-server"));
     assert!(
         binary.exists(),
         "missing server binary: {}",
@@ -2694,14 +2656,16 @@ fn project_server_executes_compiled_process_over_loopback_rest() {
         .local_addr()
         .unwrap()
         .port();
-    let mut child = Command::new(binary)
-        .arg(root.join("local.db"))
-        .arg("2")
-        .arg(format!("127.0.0.1:{port}"))
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .unwrap();
+    let mut child = Child(
+        Command::new(binary)
+            .arg(root.join("local.db"))
+            .arg("2")
+            .arg(format!("127.0.0.1:{port}"))
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
     let started = Instant::now();
     while TcpStream::connect(("127.0.0.1", port)).is_err() {
         assert!(
@@ -2728,15 +2692,14 @@ fn project_server_executes_compiled_process_over_loopback_rest() {
         std::thread::sleep(Duration::from_millis(20));
     };
     assert_eq!(result["result"], serde_json::json!("7"));
-    child.kill().unwrap();
-    let output = child.wait_with_output().unwrap();
-    let stdout = String::from_utf8_lossy(&output.stdout);
+    child.0.kill().unwrap();
+    let stdout = std::io::read_to_string(child.0.stdout.take().unwrap()).unwrap();
+    child.0.wait().unwrap();
     assert!(
         stdout.contains("INFO") && stdout.contains("listening"),
         "{stdout}"
     );
     assert!(!stdout.contains("\"7\""), "{stdout}");
-    fs::remove_dir_all(root).unwrap();
 }
 
 #[tokio::test]
@@ -2757,20 +2720,15 @@ async fn project_worker_binary_claims_only_its_compiled_process_version() {
         postgres::Postgres,
         testcontainers::{ImageExt, runners::AsyncRunner},
     };
-    let manifest = MANIFEST
-        .replace("name = \"orders\"", "name = \"worker_fixture\"")
-        .replace("\"crate\"", "\"worker\"");
+    let manifest = MANIFEST.replace("\"crate\"", "\"worker\"");
     let source = "namespace orders; version \"1\"; start_event start { output input: Number; } end_event done { input result: Number; } decision_task echo { input input: Number; output result: Number = value; literal_expression value { output result: Number; expression input; } } process route { flow start -> echo; flow echo -> done; bind start.input -> echo.input; bind echo.result -> done.result; }";
-    let root = project(&manifest, &[("route.bl", source)]);
+    let (root, name) = isolated_role_project(&manifest, &[("route.bl", source)]);
     blkit::project::Project::load(&root)
         .unwrap()
         .transpile()
         .unwrap();
     cargo_build(&root).unwrap();
-    let binary = std::env::var_os("CARGO_TARGET_DIR").map_or_else(
-        || root.join(".blkit/target/debug/worker_fixture-worker"),
-        |target| PathBuf::from(target).join("debug/worker_fixture-worker"),
-    );
+    let binary = test_cargo::target().join(format!("debug/{name}-worker"));
     assert!(
         binary.exists(),
         "missing worker binary: {}",
@@ -2840,12 +2798,14 @@ async fn project_worker_binary_claims_only_its_compiled_process_version() {
     let mut command = Command::new(binary);
     seaweed::configure(&mut command, &endpoint);
     managed_runtime::configure(&mut command, &url, &["worker"]);
-    let mut child = command
-        .args(["32", "5000"])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .unwrap();
+    let mut child = Child(
+        command
+            .args(["32", "5000"])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
     tokio::time::timeout(Duration::from_secs(10), async {
         loop {
             let item = store.get("matched").await.unwrap().unwrap();
@@ -2872,16 +2832,15 @@ async fn project_worker_binary_claims_only_its_compiled_process_version() {
             .status,
         "pending"
     );
-    child.kill().unwrap();
-    let output = child.wait_with_output().unwrap();
-    let stdout = String::from_utf8_lossy(&output.stdout);
+    child.0.kill().unwrap();
+    let stdout = std::io::read_to_string(child.0.stdout.take().unwrap()).unwrap();
+    child.0.wait().unwrap();
     assert!(
         stdout.contains("INFO") && stdout.contains("ready"),
         "{stdout}"
     );
     assert!(!stdout.contains("\"7\""), "{stdout}");
     drop(store);
-    fs::remove_dir_all(root).unwrap();
 }
 
 #[test]
@@ -2889,5 +2848,4 @@ fn project_requires_at_least_one_discovered_source() {
     let root = project(MANIFEST, &[(".hidden/ignored.bl", SOURCE)]);
     let error = blkit::project::Project::load(&root).err().unwrap();
     assert!(error.contains("no .bl files"), "{error}");
-    fs::remove_dir_all(root).unwrap();
 }
