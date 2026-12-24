@@ -35,6 +35,16 @@ use crate::postgres_connection::PostgresConnectionOptions;
 use fixture::{TlsPostgres, trusted_options};
 use std::time::{Duration, Instant};
 
+impl TlsPostgres {
+    async fn start() -> Self {
+        let mut database = Self::start_unprepared().await;
+        crate::postgres_preparation::prepare_fresh_database(&mut database.admin)
+            .await
+            .unwrap();
+        database
+    }
+}
+
 #[tokio::test]
 async fn tls_pool_validates_real_server_certificates_and_keeps_lazy_bounded_capacity() {
     let database = TlsPostgres::start().await;

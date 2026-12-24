@@ -16,6 +16,14 @@ use crate::{
     },
 };
 
+type WorkerPolicy<'a> = (
+    &'a str,
+    &'a str,
+    &'a str,
+    Option<&'a RetryPolicy>,
+    Option<&'a DeadlinePolicy>,
+);
+
 #[derive(Clone)]
 pub struct PostgresStore(Pool, PostgresConnection);
 
@@ -1131,13 +1139,7 @@ impl PostgresStore {
     pub(crate) async fn register_worker_with_policies(
         &self,
         id: &str,
-        policies: &[(
-            &str,
-            &str,
-            &str,
-            Option<&RetryPolicy>,
-            Option<&DeadlinePolicy>,
-        )],
+        policies: &[WorkerPolicy<'_>],
     ) -> Result<(), String> {
         let mut client = self.0.get().await.map_err(checkout_error)?;
         let tx = client.transaction().await.map_err(|e| e.to_string())?;

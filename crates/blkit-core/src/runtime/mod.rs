@@ -195,6 +195,7 @@ impl Context {
         std::future::pending::<()>().await;
     }
 
+    #[cfg(feature = "remote-persistence")]
     async fn signal_cancel(&self) {
         let mut state = self.state.lock().await;
         if state.status != "running" {

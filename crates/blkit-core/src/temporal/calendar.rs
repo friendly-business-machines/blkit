@@ -134,7 +134,7 @@ pub struct Calendar {
 
 impl PartialEq for Calendar {
     fn eq(&self, other: &Self) -> bool {
-        // ponytail: O(n²) entry-set comparison; index entries if calendars become large.
+        // Comparing entry sets takes O(n²). Index entries if calendars become large.
         self.valid_from == other.valid_from
             && self.valid_to == other.valid_to
             && self

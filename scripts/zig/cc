@@ -1,8 +1,16 @@
 #!/bin/sh
-# cc-rs passes LLVM target triples. Zig omits the "unknown" vendor.
+link_symbol=false
 for arg do
     shift
+    # rustc passes "-u __llvm_profile_runtime" for coverage. Zig otherwise
+    # treats the symbol as an input file. Forward it directly to the linker.
+    if [ "$link_symbol" = true ]; then
+        arg="-Wl,-u,$arg"
+        link_symbol=false
+    fi
     case "$arg" in
+        -u) link_symbol=true; continue ;;
+        # cc-rs passes LLVM target triples. Zig omits the "unknown" vendor.
         --target=*-unknown-linux-gnu) arg="${arg%-unknown-linux-gnu}-linux-gnu" ;;
     esac
     set -- "$@" "$arg"

@@ -6,8 +6,8 @@ use blkit_core::{
     server::router_with_attachments,
 };
 
-// Generated Rust is checked by compilation and integration tests, not style lints.
-#[allow(clippy::all)]
+// The generated fixture preserves BL names, helper types and expression grouping.
+#[allow(clippy::all, non_snake_case, dead_code, unused_parens)]
 mod compiled {
     include!(concat!(env!("OUT_DIR"), "/graph.rs"));
 }

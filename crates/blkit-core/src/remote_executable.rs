@@ -39,7 +39,7 @@ impl fmt::Debug for RemoteArgs {
 }
 
 impl RemoteArgs {
-    /// Parses operands only (exclude argv[0]), without environment, files, DNS or DB access.
+    /// Parses operands only (exclude `argv[0]`), without environment, files, DNS or DB access.
     /// `Ok(None)` means standalone `--help`; extra arguments still fail validation.
     /// Validate required role/pool/attachment settings before opening any database.
     ///

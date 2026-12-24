@@ -62,7 +62,7 @@ pub enum PreparationOutcome {
 
 /// CLI-owned preparation using only the supplied configuration snapshot.
 ///
-/// Resolves BLKIT_ADMIN_DATABASE_URL[_FILE] and shared TLS options; runtime secrets
+/// Resolves `BLKIT_ADMIN_DATABASE_URL[_FILE]` and shared TLS options; runtime secrets
 /// are resolved only for missing logins. Prints the shared insecure-dev warning once
 /// to stderr after admin/transport validation; callers retain pre-sink driver-log
 /// suppression. No raw driver errors,

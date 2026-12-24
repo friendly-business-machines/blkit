@@ -421,8 +421,7 @@ mod tests {
             let error = store
                 .probe_write()
                 .await
-                .err()
-                .expect("invalid body must fail readiness");
+                .expect_err("invalid body must fail readiness");
             assert!(error.contains("attachment read probe"), "{error}");
             assert!(
                 store.object_store().list(None).next().await.is_none(),

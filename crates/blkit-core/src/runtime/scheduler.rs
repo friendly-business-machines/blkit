@@ -224,6 +224,7 @@ fn collect_ready(
     Ok(())
 }
 
+#[cfg(any(test, feature = "local-persistence"))]
 pub(super) fn input_pending(
     graph: &GraphDefinition,
     input: &Value,

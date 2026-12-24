@@ -1391,7 +1391,7 @@ mod diagnostic_tests {
     #[test]
     fn mixed_lexical_body_and_declaration_errors_keep_earliest_original_bytes() {
         let source = "namespace demo; version \"1\"; start_event start { output bad: ; } pause_for wait { duration ☃; duration \"bogus\"; } start_event end { output other: ; }";
-        let error = parse_source(&source, "mixed.bl").err().unwrap();
+        let error = parse_source(source, "mixed.bl").err().unwrap();
         let diagnostics: Vec<_> = std::iter::once(&error).chain(&error.related).collect();
         let bad = source.find("bad: ;").unwrap() + "bad: ".len();
         let invalid = source.find('☃').unwrap();
@@ -1409,7 +1409,7 @@ mod diagnostic_tests {
                 .iter()
                 .all(|item| item.source_name == "mixed.bl")
         );
-        assert!(super::transpile(&source).is_err());
+        assert!(super::transpile(source).is_err());
     }
 
     #[test]
@@ -1612,7 +1612,7 @@ mod diagnostic_tests {
             lines[0].contains(&format!("invalid character at byte {invalid}")),
             "{error}"
         );
-        assert!(lines[1].contains(&format!("expression")), "{error}");
+        assert!(lines[1].contains("expression"), "{error}");
         assert!(lines[1].ends_with(&format!("at byte {later}")), "{error}");
         assert!(super::transpile(source).is_err());
     }

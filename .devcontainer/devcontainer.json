@@ -23,8 +23,6 @@
       "extensions": [
         // Claude Code integration.
         "anthropic.claude-code",
-        // Pendant sidebar integration for the pi coding agent.
-        "cdervis.vscode-pi",
         // Inline hadolint warnings/errors in Dockerfiles as you edit.
         "exiasr.hadolint",
         // Docker/container explorer and management UI (build, run, inspect images/containers).

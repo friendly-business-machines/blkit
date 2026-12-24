@@ -5,6 +5,15 @@ exclude = ["target"]
 resolver = "2"
 default-members = ["crates/blkit-cli"]
 
+[workspace.lints.clippy]
+dbg_macro = "warn"
+fallible_impl_from = "warn"
+large_futures = "warn"
+undocumented_unsafe_blocks = "warn"
+
+[workspace.lints.rustdoc]
+broken_intra_doc_links = "deny"
+
 # Generated-consumer tests otherwise retain large debug and incremental caches.
 # Assertions and overflow checks remain enabled; release builds are unchanged.
 [profile.dev]

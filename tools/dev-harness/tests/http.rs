@@ -802,8 +802,8 @@ async fn local_sse_reports_terminal_failure_commits() {
     std::fs::remove_file(path).unwrap();
 }
 
-// Generated Rust is checked by compilation and integration tests, not style lints.
-#[allow(clippy::all)]
+// The generated fixture preserves BL names, helper types and expression grouping.
+#[allow(clippy::all, non_snake_case, dead_code, unused_parens)]
 mod compiled {
     include!(concat!(env!("OUT_DIR"), "/graph.rs"));
 }

@@ -200,7 +200,7 @@ checked_arithmetic!(DTDuration);
 checked_arithmetic!(YMDuration);
 
 fn aggregate_duration(name: &str, values: &[Decimal]) -> Result<Decimal, String> {
-    if name == "mean" || name == "median" && values.len() % 2 == 0 && !values.is_empty() {
+    if name == "mean" || name == "median" && values.len().is_multiple_of(2) && !values.is_empty() {
         let mut sorted = values.to_vec();
         let values = if name == "median" {
             sorted.sort();
@@ -252,69 +252,6 @@ pub fn aggregate_ym(name: &str, values: &[YMDuration]) -> Result<YMDuration, Str
         &values.iter().map(|value| value.0).collect::<Vec<_>>(),
     )
     .map(YMDuration)
-}
-
-#[cfg(test)]
-mod aggregate_tests {
-    use super::*;
-
-    #[test]
-    fn duration_mean_and_median_allow_representable_boundary_results() {
-        for name in ["mean", "median"] {
-            assert_eq!(
-                aggregate_dt(name, &[DTDuration(Decimal::MAX), DTDuration(Decimal::MAX)]),
-                Ok(DTDuration(Decimal::MAX))
-            );
-            assert_eq!(
-                aggregate_ym(name, &[YMDuration(-Decimal::MAX), YMDuration(Decimal::MAX)]),
-                Ok(YMDuration(Decimal::ZERO))
-            );
-            assert_eq!(
-                aggregate_dt(
-                    name,
-                    &[DTDuration(-Decimal::MAX), DTDuration(-Decimal::MAX)]
-                ),
-                Ok(DTDuration(-Decimal::MAX))
-            );
-            assert_eq!(
-                aggregate_ym(
-                    name,
-                    &[
-                        YMDuration(-Decimal::MAX + Decimal::ONE),
-                        YMDuration(Decimal::MAX),
-                    ]
-                ),
-                Ok(YMDuration(Decimal::new(5, 1)))
-            );
-        }
-    }
-
-    #[test]
-    fn duration_aggregates_preserve_kind_and_check_overflow() {
-        assert_eq!(aggregate_dt("sum", &[]).unwrap(), DTDuration(Decimal::ZERO));
-        assert_eq!(aggregate_ym("sum", &[]).unwrap(), YMDuration(Decimal::ZERO));
-        assert_eq!(
-            aggregate_dt(
-                "median",
-                &[DTDuration(Decimal::ONE), DTDuration(Decimal::TWO)]
-            )
-            .unwrap(),
-            DTDuration(Decimal::new(15, 1))
-        );
-        assert_eq!(
-            aggregate_ym(
-                "mean",
-                &[YMDuration(Decimal::from(12)), YMDuration(Decimal::from(24))]
-            )
-            .unwrap(),
-            YMDuration(Decimal::from(18))
-        );
-        assert!(
-            aggregate_dt("sum", &[DTDuration(Decimal::MAX), DTDuration(Decimal::ONE)]).is_err()
-        );
-        assert!(aggregate_ym("mean", &[]).is_err());
-        assert!(aggregate_dt("product", &[DTDuration(Decimal::ONE)]).is_err());
-    }
 }
 
 impl DTDuration {
@@ -392,5 +329,68 @@ impl fmt::Display for DTDuration {
 impl fmt::Display for YMDuration {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{}", parts(self.0, &[(12, 'Y'), (1, 'M')], "P"))
+    }
+}
+
+#[cfg(test)]
+mod aggregate_tests {
+    use super::*;
+
+    #[test]
+    fn duration_mean_and_median_allow_representable_boundary_results() {
+        for name in ["mean", "median"] {
+            assert_eq!(
+                aggregate_dt(name, &[DTDuration(Decimal::MAX), DTDuration(Decimal::MAX)]),
+                Ok(DTDuration(Decimal::MAX))
+            );
+            assert_eq!(
+                aggregate_ym(name, &[YMDuration(-Decimal::MAX), YMDuration(Decimal::MAX)]),
+                Ok(YMDuration(Decimal::ZERO))
+            );
+            assert_eq!(
+                aggregate_dt(
+                    name,
+                    &[DTDuration(-Decimal::MAX), DTDuration(-Decimal::MAX)]
+                ),
+                Ok(DTDuration(-Decimal::MAX))
+            );
+            assert_eq!(
+                aggregate_ym(
+                    name,
+                    &[
+                        YMDuration(-Decimal::MAX + Decimal::ONE),
+                        YMDuration(Decimal::MAX),
+                    ]
+                ),
+                Ok(YMDuration(Decimal::new(5, 1)))
+            );
+        }
+    }
+
+    #[test]
+    fn duration_aggregates_preserve_kind_and_check_overflow() {
+        assert_eq!(aggregate_dt("sum", &[]).unwrap(), DTDuration(Decimal::ZERO));
+        assert_eq!(aggregate_ym("sum", &[]).unwrap(), YMDuration(Decimal::ZERO));
+        assert_eq!(
+            aggregate_dt(
+                "median",
+                &[DTDuration(Decimal::ONE), DTDuration(Decimal::TWO)]
+            )
+            .unwrap(),
+            DTDuration(Decimal::new(15, 1))
+        );
+        assert_eq!(
+            aggregate_ym(
+                "mean",
+                &[YMDuration(Decimal::from(12)), YMDuration(Decimal::from(24))]
+            )
+            .unwrap(),
+            YMDuration(Decimal::from(18))
+        );
+        assert!(
+            aggregate_dt("sum", &[DTDuration(Decimal::MAX), DTDuration(Decimal::ONE)]).is_err()
+        );
+        assert!(aggregate_ym("mean", &[]).is_err());
+        assert!(aggregate_dt("product", &[DTDuration(Decimal::ONE)]).is_err());
     }
 }

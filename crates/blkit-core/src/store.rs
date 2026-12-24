@@ -8,12 +8,27 @@ use std::{
 #[cfg(feature = "local-persistence")]
 use tokio::sync::broadcast;
 
+#[cfg(any(
+    feature = "worker",
+    feature = "local-persistence",
+    feature = "remote-persistence"
+))]
 use serde_json::Value;
 
+#[cfg(any(
+    feature = "worker",
+    feature = "local-persistence",
+    feature = "remote-persistence"
+))]
 use crate::compiled_graph::GraphCheckpoint;
 #[cfg(feature = "local-persistence")]
 use crate::compiled_graph::InputRequest;
 
+#[cfg(any(
+    feature = "worker",
+    feature = "local-persistence",
+    feature = "remote-persistence"
+))]
 fn now() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -22,7 +37,9 @@ fn now() -> i64 {
 }
 
 // A failed COMMIT can still have persisted its transaction; never compensate on this error.
+#[cfg(any(feature = "local-persistence", feature = "remote-persistence"))]
 pub(crate) const UNCERTAIN_START_COMMIT: &str = "uncertain start commit: ";
+#[cfg(any(feature = "local-persistence", feature = "remote-persistence"))]
 pub(crate) const UNCERTAIN_REPLY_COMMIT: &str = "uncertain reply commit: ";
 
 pub(crate) fn now_ms() -> i64 {
@@ -32,6 +49,11 @@ pub(crate) fn now_ms() -> i64 {
         .as_millis() as i64
 }
 
+#[cfg(any(
+    feature = "worker",
+    feature = "local-persistence",
+    feature = "remote-persistence"
+))]
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct Instance {
     pub id: String,
@@ -58,6 +80,11 @@ pub struct Instance {
     pub deadline_at_ms: Option<i64>,
 }
 
+#[cfg(any(
+    feature = "worker",
+    feature = "local-persistence",
+    feature = "remote-persistence"
+))]
 impl Instance {
     pub fn with_deadline(&mut self, policy: &crate::DeadlinePolicy) -> Result<(), String> {
         let duration = i64::try_from(policy.duration.as_millis())

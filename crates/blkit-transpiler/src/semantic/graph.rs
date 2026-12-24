@@ -101,7 +101,7 @@ pub(super) fn check_source_graph(
     if let Some(node) = nodes.iter().find(|node| !reachable.contains(**node)) {
         return Err(format!("unreachable node: {node}"));
     }
-    // ponytail: This scans edges per node; use DFS if process maps grow large.
+    // This scans edges per node. Consider DFS if process maps grow large.
     if !has_deadline
         && graph
             .flows

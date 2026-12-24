@@ -9,7 +9,6 @@
     "vscode": {
       "extensions": [
         "anthropic.claude-code",
-        "cdervis.vscode-pi",
         "exiasr.hadolint",
         "ms-azuretools.vscode-containers"
       ],

@@ -3763,7 +3763,7 @@ mod tests {
             .branch(&[(Term::Var(0), generic("Dictionary", Term::Var(2)))])
             .unwrap();
         assert_eq!(
-            Constraints::unique_type(&[list.clone()], &Term::Var(0)),
+            Constraints::unique_type(std::slice::from_ref(&list), &Term::Var(0)),
             None
         );
         assert_eq!(Constraints::unique_type(&[dictionary], &Term::Var(0)), None);

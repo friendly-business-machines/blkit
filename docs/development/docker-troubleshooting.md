@@ -1,0 +1,36 @@
+# Docker troubleshooting
+
+Before reporting a Docker blocker or recommending a restart, identify
+which connection failed. A failed local connection alone tells you little
+about the host daemon.
+
+1. Inspect the selected devcontainer configuration and
+   [startup entrypoint](../../.devcontainer/container-startup/entrypoint.sh).
+   Check the Docker context, `DOCKER_HOST`, socket permissions and any
+   running `socat` proxy. Some configurations mount the host socket directly
+   at `/var/run/docker.sock`. Others proxy `/var/run/docker-host.sock`.
+2. As `dev`, test the local endpoint with a permitted read-only ping.
+
+   ```sh
+   curl -fsS --noproxy '*' --max-time 5 \
+     --unix-socket /var/run/docker.sock http://localhost/_ping
+   ```
+
+3. If the mounted host socket exists, test it separately. Docker Desktop
+   may restrict it to root. A permission failure as `dev` is inconclusive.
+   When permitted, also run the elevated check.
+
+   ```sh
+   sudo curl -fsS --noproxy '*' --max-time 5 \
+     --unix-socket /var/run/docker-host.sock http://localhost/_ping
+   ```
+
+4. If the host responds and the proxy is missing, use the existing proxy
+   recovery mechanism for that environment. The devcontainer entrypoint
+   supervises and restarts its proxy. Avoid a second proxy and preserve
+   host permissions. If recovery cannot bind, confirm the local socket
+   is neither a mount nor served by a live listener before removing a
+   stale container-local socket and retrying recovery. Never remove a
+   mounted socket.
+5. Confirm with `docker info`. Report the failing boundary, evidence and
+   any checks that could not run.

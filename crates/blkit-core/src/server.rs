@@ -152,12 +152,12 @@ async fn start_multipart(
     match &engine.backend {
         #[cfg(all(feature = "worker", feature = "local-persistence"))]
         Backend::Local(local) => {
-            if !local.has_process(&namespace, &version, &name) {
+            if !local.has_process(namespace, version, name) {
                 return self::error(StatusCode::NOT_FOUND, "unknown process");
             }
         }
         #[cfg(feature = "remote-persistence")]
-        Backend::Distributed(remote) => match remote.can_start(&namespace, &version, &name).await {
+        Backend::Distributed(remote) => match remote.can_start(namespace, version, name).await {
             Ok(true) => {}
             Ok(false) => return self::error(StatusCode::SERVICE_UNAVAILABLE, "worker unavailable"),
             Err(message) => return internal("start", None, message),
@@ -207,9 +207,9 @@ async fn start_multipart(
             local
                 .start_with_attachments(
                     id.clone(),
-                    &namespace,
-                    &version,
-                    &name,
+                    namespace,
+                    version,
+                    name,
                     staged.value.clone(),
                     &attachments,
                 )
@@ -220,9 +220,9 @@ async fn start_multipart(
             remote
                 .start_with_attachments(
                     id.clone(),
-                    &namespace,
-                    &version,
-                    &name,
+                    namespace,
+                    version,
+                    name,
                     staged.value.clone(),
                     &attachments,
                 )
@@ -603,8 +603,8 @@ mod start_cleanup_tests {
         };
         assert!(!start_failure_can_cleanup(
             "injected metadata failure",
-            &[file.clone()],
-            &[file]
+            std::slice::from_ref(&file),
+            std::slice::from_ref(&file)
         ));
     }
 
@@ -636,7 +636,7 @@ mod start_cleanup_tests {
         metadata
             .create_with_attachments(
                 &Instance::new("committed", "demo", "1", "p", Value::Null),
-                &[file.clone()],
+                std::slice::from_ref(&file),
             )
             .await
             .unwrap();

@@ -351,23 +351,22 @@ pub fn parse_source(
                 return Err("repeat_pre requires initial; repeat_post forbids initial".into());
             }
             let parts: Vec<_> = bounds.split_whitespace().collect();
-            if parts.len() % 2 != 0 || parts.is_empty() || parts.len() > 4 {
+            let (pairs, remainder) = parts.as_chunks::<2>();
+            if !remainder.is_empty() || !(1..=2).contains(&pairs.len()) {
                 return Err("invalid repeat bounds".into());
             }
             let (mut max_iterations, mut max_duration) = (None, None);
-            for pair in parts.chunks_exact(2) {
-                match pair[0] {
+            for &[name, value] in pairs {
+                match name {
                     "max_iterations" if max_iterations.is_none() => {
-                        let count = pair[1]
-                            .parse::<u32>()
-                            .map_err(|_| "invalid max_iterations")?;
+                        let count = value.parse::<u32>().map_err(|_| "invalid max_iterations")?;
                         if count == 0 {
                             return Err("max_iterations must be positive".into());
                         }
                         max_iterations = Some(count);
                     }
                     "max_duration" if max_duration.is_none() => {
-                        let span = duration(pair[1])?;
+                        let span = duration(value)?;
                         if span.is_zero() || i64::try_from(span.as_millis()).is_err() {
                             return Err("max_duration must be positive and fit milliseconds".into());
                         }

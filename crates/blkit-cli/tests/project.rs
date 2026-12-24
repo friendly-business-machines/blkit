@@ -1979,7 +1979,7 @@ fn project_resolves_cross_file_types_and_decision_tasks_in_any_file_order() {
     let processes = "namespace orders; version \"1\"; process route { flow start -> echo; flow echo -> done; bind start.input -> echo.input; bind echo.result -> done.result; } process checked { flow start -> flag; flow flag -> checked_done; bind start.input -> flag.input; bind flag.result -> checked_done.result; }";
     let root = project(
         MANIFEST,
-        &[("a-process.bl", &processes), ("z-declarations.bl", &source)],
+        &[("a-process.bl", processes), ("z-declarations.bl", source)],
     );
     let programs = blkit::project::Project::load(&root)
         .unwrap()

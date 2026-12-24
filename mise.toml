@@ -1,15 +1,18 @@
 [tools]
 codex = "0.179.0"
 gh = "2.98.0"
-pi = "1.11.0"
 ast-grep = "0.51.4"
 ripgrep = "16.0.0"
 rtk = "1.4.0"
 uv = "0.12.5"
 python = "3.15.3"
-rust = { version = "1.100.1", components = ["rust-analyzer", "rust-src", "rustfmt", "clippy", "rust-docs"] }
+rust = { version = "1.100.1", components = ["rust-analyzer", "rust-src", "rustfmt", "clippy", "rust-docs", "llvm-tools"] }
 zig = "0.15.2"
 cargo-nextest = "0.9.154"
+cargo-deny = "0.22.3"
+"github:taiki-e/cargo-hack" = "0.6.48"
+"github:taiki-e/cargo-llvm-cov" = "0.9.4"
+"github:sourcefrog/cargo-mutants" = "27.1.0"
 "github:obi1kenobi/cargo-semver-checks" = "0.52.0"
 "github:bnjbvr/cargo-machete" = "0.10.1"
 "github:snowmead/rust-docs-mcp" = "1.3.0"
@@ -19,10 +22,86 @@ node = "24.19.0"
 "npm:@fission-ai/openspec" = "1.13.2"
 "pypi:serena-agent" = { version = "2.1.0", uvx_args = "--python 3.13" }
 
+[vars]
+miri_toolchain = "nightly-2026-12-20"
+
 [env]
 # rustc and native build scripts look for standalone cc and ar executables.
 _.path = ["scripts/zig"]
 ZIG_GLOBAL_CACHE_DIR = "{{config_root}}/target/zig-cache"
+
+[tasks.lint]
+raw = true
+description = "Check workspace formatting and strict Clippy across all targets and features"
+run = "sh scripts/check-rust.sh"
+
+[tasks.lint-features]
+raw = true
+description = "Check minimal core and the local runtime in isolation"
+run = [
+  "python3 tools/cargo-test.py clippy -p blkit-core --no-default-features --lib --locked -- -D warnings",
+  "python3 tools/cargo-test.py clippy -p blkit-core --no-default-features --features worker,api-server,local-persistence,attachment-local --lib --locked -- -D warnings",
+]
+
+[tasks.lint-docs]
+raw = true
+description = "Check workspace documentation and intra-doc links"
+run = "python3 tools/cargo-test.py doc --workspace --all-features --no-deps --locked"
+
+[tasks.audit]
+raw = true
+description = "Check locked workspace dependencies against RustSec, bans and sources"
+run = "cargo deny --workspace --all-features --locked check advisories bans sources --hide-inclusion-graph"
+
+[tasks.licenses]
+raw = true
+description = "List workspace dependencies by license"
+run = "cargo deny --workspace --all-features --locked list"
+
+[tasks.check-features]
+raw = true
+description = "Compile the core library with each feature, no features and all features"
+run = "python3 tools/cargo-test.py hack check --locked -p blkit-core --lib --each-feature --message-format=short"
+
+[tasks.coverage]
+raw = true
+description = "Report library unit test coverage for one package"
+usage = 'arg "<package>"'
+run = 'python3 tools/cargo-test.py llvm-cov --locked --lib -p "$usage_package"'
+
+[tasks.miri-setup]
+raw = true
+description = "Install the separate Miri toolchain and prepare its sysroot"
+run = [
+  "rustup toolchain install {{vars.miri_toolchain}} --profile minimal --component miri,rust-src --no-self-update",
+  "cargo +{{vars.miri_toolchain}} miri setup",
+]
+
+[tasks.miri]
+raw = true
+description = "Interpret selected library tests under Miri"
+usage = '''
+arg "<package>"
+arg "<filter>"
+'''
+env = { RUSTUP_TOOLCHAIN = "{{vars.miri_toolchain}}" }
+run = 'python3 tools/cargo-test.py miri test --locked --lib -p "$usage_package" -- "$usage_filter"'
+
+[tasks.mutants]
+raw = true
+description = "Test mutations with library tests or a named integration test target"
+usage = '''
+arg "<file>"
+arg "[pattern]" default="."
+flag "--test <test>" help="Use this integration test target instead of library tests"
+'''
+# One worker, with build parallelism controlled by the Cargo runner.
+run = '''
+target=--lib
+if [ -n "$usage_test" ]; then target="--test=$usage_test"; fi
+python3 tools/cargo-test.py mutants --workspace --jobs 1 --jobserver=false \
+  --file "$usage_file" --re "$usage_pattern" --cargo-arg=--locked --cargo-arg="$target"
+'''
 
 [tasks.test-fast]
 raw = true
@@ -40,9 +119,21 @@ description = "Run local workspace tests without containers or the generated con
 run = "python3 tools/cargo-test.py nextest run --locked --workspace --profile local"
 
 [tasks.openspec-codex]
-description = "Refresh this project's OpenSpec skills for Codex only"
+description = "Refresh Codex OpenSpec skills in .agents/skills"
 env = { XDG_CONFIG_HOME = "{{config_root}}/.config", OPENSPEC_TELEMETRY = "0" }
 run = "openspec init --tools codex --no-animation"
+
+[tasks.openspec-pi]
+description = "Refresh native OpenSpec commands in .pi/prompts using the shared workflow list"
+env = { OPENSPEC_TELEMETRY = "0" }
+run = '''
+set -eu
+config=$(mktemp -d)
+trap 'rm -rf -- "$config"' EXIT
+mkdir "$config/openspec"
+jq '.delivery = "commands"' .config/openspec/config.json > "$config/openspec/config.json"
+XDG_CONFIG_HOME="$config" openspec init --tools pi --no-animation
+'''
 
 [tasks.serena]
 description = "Serve read-only Rust navigation to Codex over stdio"

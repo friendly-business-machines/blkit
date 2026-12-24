@@ -487,7 +487,7 @@ pub struct GraphCheckpoint {
     pub selected: HashMap<String, Vec<usize>>,
     #[serde(default)]
     route_progress: HashMap<String, Vec<(usize, Value, Values)>>,
-    // ponytail: committed activation history grows with visits; compact per generation if long-lived cycles become common.
+    // Committed history grows with visits. Consider per-generation compaction for long-lived cycles.
     #[serde(default)]
     committed: HashMap<u64, Value>,
     #[serde(default)]
@@ -740,6 +740,7 @@ impl GraphDefinition {
             .collect()
     }
 
+    #[cfg(feature = "worker")]
     pub(crate) fn activation_started_at(
         &self,
         state: &GraphCheckpoint,
@@ -840,6 +841,7 @@ impl GraphDefinition {
         self.complete_activation(input, state, id, value)
     }
 
+    #[cfg(feature = "worker")]
     pub(crate) fn complete_subprocess_terminal(
         &self,
         input: &Value,
@@ -965,7 +967,7 @@ impl GraphDefinition {
         id: u64,
         value: Value,
     ) -> Result<(), String> {
-        // ponytail: copy the checkpoint per transition; replace with store-backed atomic updates if size becomes costly.
+        // Each transition copies the checkpoint. Consider atomic store updates if copies become costly.
         state.ensure_supported()?;
         let mut next = state.clone();
         if next.outcome.is_some() || next.terminal.is_some() {

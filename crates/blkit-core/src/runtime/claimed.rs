@@ -101,7 +101,9 @@ pub(crate) async fn execute_claimed(
     match outcome {
         Ok(NamedOutcome::Completed(value)) => context.complete(value).await,
         Ok(NamedOutcome::Terminal(terminal)) => context.named_terminal(&terminal).await,
-        Ok(NamedOutcome::Waiting(_) | NamedOutcome::InputPending) => Ok(()),
+        // The remote store schedules the wake, unlike the local scheduler.
+        Ok(NamedOutcome::Waiting(_wake)) => Ok(()),
+        Ok(NamedOutcome::InputPending) => Ok(()),
         Err(error) => {
             if store
                 .get(&context.id)

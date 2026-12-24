@@ -44,7 +44,7 @@ Always include a body, even for a small change.
 - Prefix every subject with a lowercase type, scope when identifiable, and
   required colon plus space: `type(scope): Description` or `type: Description`.
 - Use a concise scope naming the affected section when the staged diff has one
-  clear section. For a single `.pi/skills/<name>/SKILL.md` change, use `<name>`
+  clear section. For a single `.agents/skills/<name>/SKILL.md` change, use `<name>`
   (for example, `commit-message`). Omit scope only when the changes span
   unrelated sections with no useful shared scope. If the subject exceeds 50
   characters, shorten the description rather than dropping a clear scope.
@@ -81,7 +81,7 @@ Use exactly one of these types:
 - `dev`: Developer-only tooling, agent instructions (including `AGENTS.md`,
   `CLAUDE.md`, `.cursorrules`, and files they include), reusable `SKILL.md`
   workflows, and local development scaffolding with no effect on the product
-  or CI, such as Pi extensions, dev containers, or a development-only Makefile.
+  or CI, such as editor extensions, dev containers, or a development-only Makefile.
 
 Choose the type for the change's primary intent, not merely the kind of file
 edited. Use `feat` for a new user-facing capability and `fix` for corrected

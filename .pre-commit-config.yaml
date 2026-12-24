@@ -8,24 +8,32 @@ repos:
 
   - repo: local
     hooks:
-      - id: rust-fmt
-        name: Check Rust formatting
-        entry: cargo fmt --check
+      - id: rust-lint
+        name: Check workspace Rust formatting and lints
+        entry: sh scripts/check-rust.sh
         language: system
-        files: '(^Cargo\.(toml|lock)$|\.rs$)'
-        pass_filenames: false
-      - id: rust-clippy
-        name: Check Rust lints
-        entry: env CARGO_BUILD_JOBS=1 cargo clippy --all-targets --locked -- -D warnings
-        language: system
-        files: '(^Cargo\.(toml|lock)$|\.rs$)'
+        files: |
+          (?x)(
+            \.rs$|
+            (^|/)(Cargo\.(toml|lock)|\.?(rustfmt|clippy)\.toml|\.cargo/config\.toml)$|
+            ^scripts/check-rust\.sh$|
+            ^tools/cargo-test\.py$|
+            ^tools/dev-harness/examples/graph\.bl$
+          )
         pass_filenames: false
       - id: markdownlint
         name: Markdownlint
         entry: markdownlint-cli2
         language: system
         types: [markdown]
-        exclude: ^(openspec/|\.pi/skills/symposium/)
+        # Keep generated OpenSpec files and upstream review guides verbatim.
+        exclude: |
+          (?x)^(
+            openspec/|
+            \.pi/prompts/opsx-[\w-]+\.md$|
+            \.agents/skills/openspec-[\w-]+/SKILL\.md$|
+            \.agents/reviews/rust-skills/
+          )
       - id: hadolint
         name: Hadolint
         entry: hadolint

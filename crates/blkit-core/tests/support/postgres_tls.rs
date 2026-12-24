@@ -7,9 +7,6 @@ use testcontainers_modules::{
 };
 use tokio_postgres::Client;
 
-#[path = "../../../blkit-cli/tests/support/postgres.rs"]
-mod preparation;
-
 pub fn certificate(name: &str) -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("../blkit-core/tests/fixtures/postgres-tls")
@@ -27,14 +24,6 @@ pub struct TlsPostgres {
 }
 
 impl TlsPostgres {
-    pub async fn start() -> Self {
-        let mut database = Self::start_unprepared().await;
-        preparation::prepare_fresh_database(&mut database.admin)
-            .await
-            .unwrap();
-        database
-    }
-
     /// Empty application schema for tests exercising actual CLI-managed provisioning.
     pub async fn start_unprepared() -> Self {
         // Copy the disposable key without displaying it; PostgreSQL owns its private copy.
