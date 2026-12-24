@@ -1,5 +1,5 @@
 #!/bin/sh
-# Shared by pre-commit and mise. The devcontainer can run this without mise.
+# Entry point for mise run lint. The devcontainer can run this without mise.
 set -eu
 cargo fmt --all -- --check
 export CARGO_BUILD_JOBS=1

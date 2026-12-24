@@ -10,7 +10,7 @@ diagnostic details. Keep required verification commands unchanged.
 
 ## Rust checks
 
-- `mise run lint` runs the same checks as the `rust-lint` pre-commit hook.
+- `mise run lint` runs the same Rust lint checks as pull request CI.
   It checks formatting, then runs Clippy with warnings denied for the CLI
   in isolation and for the workspace with all targets and features enabled.
   Without mise, run
@@ -29,7 +29,7 @@ parentheses inside its generated modules. Keep those exceptions local.
 ## Targeted analysis
 
 Run `mise install` to install the pinned tools. These checks are on demand.
-They run separately from pre-commit and the standard lint pass.
+They run separately from the standard lint pass.
 
 - **Dependencies** — After manifest or lockfile changes, run `mise run audit`
   for RustSec advisories, bans and sources across the locked workspace.

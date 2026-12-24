@@ -1,6 +1,8 @@
 [tools]
 codex = "0.179.0"
 gh = "2.98.0"
+hadolint = "2.14.0"
+trufflehog = "3.90.8"
 ast-grep = "0.51.4"
 ripgrep = "16.0.0"
 rtk = "1.4.0"

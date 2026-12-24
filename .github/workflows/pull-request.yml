@@ -1,0 +1,112 @@
+name: Pull request checks
+
+on:
+  pull_request:
+    branches: [experiment-01]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  file-checks:
+    name: Repository file checks
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      MISE_ENABLE_TOOLS: hadolint,trufflehog,node,python,uv
+    steps:
+      - name: Check out the proposed merge and its history
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Install project tools
+        uses: jdx/mise-action@v5
+        with:
+          cache_key_prefix: mise-file-checks
+
+      - name: Install file check tools
+        run: |
+          mise exec -- npm install --global markdownlint-cli2@0.23.3
+          tools="$RUNNER_TEMP/pr-tools"
+          mise exec -- uv venv --python python3 "$tools"
+          mise exec -- uv pip install --python "$tools/bin/python" \
+            check-jsonschema==0.33.3 pre-commit-hooks==6.0.0 identify
+          echo "$tools/bin" >> "$GITHUB_PATH"
+
+      - name: Scan pull request commits for secrets
+        run: |
+          # Findings can contain credentials, so keep them out of the job log.
+          mise exec -- trufflehog git file://. --since-commit "$(git rev-parse HEAD^1)" \
+            --branch HEAD --only-verified --fail --no-update > /dev/null
+
+      - name: Lint changed Markdown
+        run: mise exec -- "$RUNNER_TEMP/pr-tools/bin/python" scripts/check-pr-files.py markdown markdownlint-cli2
+
+      - name: Lint changed Dockerfiles
+        run: mise exec -- "$RUNNER_TEMP/pr-tools/bin/python" scripts/check-pr-files.py dockerfile hadolint
+
+      - name: Validate changed JSON and YAML
+        run: |
+          python="$RUNNER_TEMP/pr-tools/bin/python"
+          "$python" scripts/check-pr-files.py json check-json
+          "$python" scripts/check-pr-files.py yaml check-yaml
+
+      - name: Validate schemas and project configuration
+        run: |
+          python="$RUNNER_TEMP/pr-tools/bin/python"
+          "$python" scripts/check-pr-files.py metaschema check-jsonschema --check-metaschema
+          "$python" scripts/check-pr-files.py openspec check-jsonschema --schemafile schemas/openspec-config.schema.json
+          "$python" scripts/check-pr-files.py devcontainer "$python" scripts/check-jsonc-schema.py
+
+      - name: Check for conflict markers and oversized additions
+        run: |
+          python="$RUNNER_TEMP/pr-tools/bin/python"
+          "$python" scripts/check-pr-files.py text check-merge-conflict --assume-in-merge
+          "$python" scripts/check-pr-files.py added check-added-large-files --enforce-all --maxkb=2048
+
+      - name: Build changed Dockerfiles
+        run: |
+          "$RUNNER_TEMP/pr-tools/bin/python" scripts/check-pr-files.py dockerfile scripts/check-docker-build.sh
+
+      - name: Check whitespace and line endings
+        run: |
+          python="$RUNNER_TEMP/pr-tools/bin/python"
+          status=0
+          "$python" scripts/check-pr-files.py text trailing-whitespace-fixer || status=1
+          "$python" scripts/check-pr-files.py text end-of-file-fixer || status=1
+          "$python" scripts/check-pr-files.py text mixed-line-ending --fix=lf || status=1
+          git diff --stat
+          exit "$status"
+
+  checks:
+    name: Lint and workspace tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      MISE_ENABLE_TOOLS: rust,python,zig,cargo-nextest
+    steps:
+      - name: Check out the proposed merge
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Install project tools
+        uses: jdx/mise-action@v5
+
+      - name: Check formatting and Clippy
+        run: mise run lint
+
+      - name: Check feature combinations
+        run: mise run lint-features
+
+      - name: Check Rust documentation
+        run: mise run lint-docs
+
+      - name: Run workspace tests without containers
+        run: mise run test-local
