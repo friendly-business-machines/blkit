@@ -1736,10 +1736,20 @@ async fn first_claim_deadline_begins_after_wait_and_rejects_late_task_result() {
         duration: Duration::from_millis(50),
     });
     graph.nodes[1].kind = GraphNodeKind::PauseFor(Duration::from_millis(80));
+    // Keep the task in flight until the store records the first-claim timeout.
+    let (release, receiver) = std::sync::mpsc::channel();
+    let receiver = std::sync::Mutex::new(receiver);
+    let (progress, mut events) = tokio::sync::mpsc::channel(1);
     graph.nodes.push(GraphNode {
         name: "slow",
-        kind: GraphNodeKind::Task(Arc::new(|input, _| {
-            std::thread::sleep(Duration::from_millis(160));
+        kind: GraphNodeKind::Task(Arc::new(move |input, _| {
+            progress.blocking_send("started").unwrap();
+            receiver
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(5))
+                .map_err(|_| "slow task was not released".to_string())?;
+            progress.blocking_send("returning").unwrap();
             Ok(input.clone())
         })),
     });
@@ -1763,11 +1773,23 @@ async fn first_claim_deadline_begins_after_wait_and_rejects_late_task_result() {
             .deadline_at_ms
             .is_none()
     );
-    tokio::time::sleep(Duration::from_millis(155)).await;
-    let timed_out = store.get(&id).await.unwrap().unwrap();
-    assert!(timed_out.first_claim_at_ms.is_some());
-    assert_eq!(timed_out.status, "business-error");
-    assert_eq!(timed_out.terminal_name.as_deref(), Some("timeout"));
+    tokio::time::timeout(Duration::from_secs(3), async {
+        assert_eq!(events.recv().await, Some("started"));
+        loop {
+            let instance = store.get(&id).await.unwrap().unwrap();
+            if instance.status == "business-error" {
+                let claimed = instance.first_claim_at_ms.unwrap();
+                assert_eq!(instance.deadline_at_ms, Some(claimed + 50));
+                assert_eq!(instance.terminal_name.as_deref(), Some("timeout"));
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        release.send(()).unwrap();
+        assert_eq!(events.recv().await, Some("returning"));
+    })
+    .await
+    .expect("first-claim timeout must interrupt the slow task");
     tokio::time::sleep(Duration::from_millis(170)).await;
     assert_eq!(
         store.get(&id).await.unwrap().unwrap().status,

@@ -3993,19 +3993,18 @@ async fn draining_worker_finishes_owned_work_but_does_not_claim_old_version_back
             .await
             .unwrap();
     let entered = Arc::new(AtomicBool::new(false));
-    let release = Arc::new(AtomicBool::new(false));
+    let (release, receiver) = std::sync::mpsc::channel();
+    let receiver = std::sync::Mutex::new(receiver);
     let old_task: blkit::runtime::Evaluate = Arc::new({
         let entered = entered.clone();
-        let release = release.clone();
         move |_, _| {
             entered.store(true, Ordering::SeqCst);
-            for _ in 0..200 {
-                if release.load(Ordering::SeqCst) {
-                    return Ok(json!("old"));
-                }
-                std::thread::sleep(Duration::from_millis(5));
-            }
-            Err("old not released".into())
+            receiver
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(5))
+                .map_err(|_| "old not released".to_string())?;
+            Ok(json!("old"))
         }
     });
     let new_task: blkit::runtime::Evaluate = Arc::new(|_, _| Ok(json!("new")));
@@ -4021,8 +4020,8 @@ async fn draining_worker_finishes_owned_work_but_does_not_claim_old_version_back
         item.checkpoint = Some(graph.checkpoint(&item.input).unwrap());
         store.create(&item).await.unwrap();
     }
-    let old_worker = DistributedWorker::new(store.clone(), "old", vec![old], 1, 180).unwrap();
-    let new_worker = DistributedWorker::new(store.clone(), "new", vec![new], 1, 180).unwrap();
+    let old_worker = DistributedWorker::new(store.clone(), "old", vec![old], 1, 900).unwrap();
+    let new_worker = DistributedWorker::new(store.clone(), "new", vec![new], 1, 900).unwrap();
     old_worker.advertise().await.unwrap();
     new_worker.advertise().await.unwrap();
     let run_old = tokio::spawn(async move { old_worker.run_once().await.unwrap() });
@@ -4033,8 +4032,14 @@ async fn draining_worker_finishes_owned_work_but_does_not_claim_old_version_back
     })
     .await
     .unwrap();
+    let initial = store.get("old-running").await.unwrap().unwrap();
     assert!(store.drain("old").await.unwrap());
-    tokio::time::sleep(Duration::from_millis(240)).await;
+    // Cross a full lease interval while the old worker is draining.
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    let renewed = store.get("old-running").await.unwrap().unwrap();
+    assert_eq!(renewed.owner_id.as_deref(), Some("old"));
+    assert_eq!(renewed.generation, initial.generation);
+    assert!(renewed.lease_until.unwrap() > initial.lease_until.unwrap());
     new_worker.run_once().await.unwrap();
     assert_eq!(
         store.get("new-job").await.unwrap().unwrap().instance.result,
@@ -4050,7 +4055,7 @@ async fn draining_worker_finishes_owned_work_but_does_not_claim_old_version_back
             .status,
         "pending"
     );
-    release.store(true, Ordering::SeqCst);
+    release.send(()).unwrap();
     run_old.await.unwrap();
     assert_eq!(
         store
