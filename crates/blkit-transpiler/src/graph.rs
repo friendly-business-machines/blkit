@@ -475,6 +475,7 @@ pub(crate) type RouteReference = (String, String, Type);
 
 pub(crate) fn route_expression(
     expression: &Expr,
+    graph: &SourceGraph,
     program: &crate::compiler::Program,
 ) -> Result<(Expr, Vec<RouteReference>), String> {
     fn rewrite(
@@ -599,6 +600,15 @@ pub(crate) fn route_expression(
     let mut expression = expression.clone();
     let mut refs = Vec::new();
     rewrite(&mut expression, program, &mut refs, &[])?;
+    for (source, _, ty) in &mut refs {
+        if graph
+            .multi_instances
+            .iter()
+            .any(|multi| multi.node == *source)
+        {
+            *ty = Type::Generic("List".into(), Box::new(ty.clone()));
+        }
+    }
     Ok((expression, refs))
 }
 

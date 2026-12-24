@@ -9,6 +9,8 @@
 #[path = "../../blkit-cli/tests/support/postgres.rs"]
 mod postgres_fixture;
 
+#[path = "../../../tools/test-support/graph.rs"]
+mod fixture;
 use axum::{
     body::Body,
     http::{Request, StatusCode},
@@ -31,8 +33,8 @@ use testcontainers_modules::{
 };
 use tower::ServiceExt;
 
-fn review_graph() -> GraphDefinition {
-    GraphDefinition {
+fn review_graph() -> GraphDefinition<fixture::Fixture> {
+    GraphDefinition::<fixture::Fixture> {
         namespace: "demo",
         version: "1",
         name: "review",

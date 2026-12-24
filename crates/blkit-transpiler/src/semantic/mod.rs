@@ -72,6 +72,27 @@ pub fn validate(program: &Program) -> Result<(), String> {
         .processes
         .iter()
         .any(|process| process.named_graph.is_some() || process.source_graph.is_some());
+    let mut generated = HashSet::new();
+    for decision in &program.decisions {
+        if decision.outputs.len() > 1 {
+            generated.insert(format!("__BlOutputs_{}", decision.name));
+        }
+    }
+    if has_graph {
+        generated.extend(["__BlData", "__BlValue", "__BlFields"].map(String::from));
+        for peer in &program.peer_nodes {
+            match &peer.kind {
+                PeerKind::Start { .. } => generated.insert(format!("__BlStart_{}", peer.name)),
+                PeerKind::InputRequest { .. } => {
+                    generated.insert(format!("__BlReply_{}", peer.name))
+                }
+                _ => continue,
+            };
+        }
+        for process in &program.processes {
+            generated.insert(format!("__BlEnd_{}", process.name));
+        }
+    }
     for name in program
         .records
         .iter()
@@ -83,7 +104,11 @@ pub fn validate(program: &Program) -> Result<(), String> {
         .chain(program.peer_nodes.iter().map(|node| node.name.as_str()))
     {
         check_name(name)?;
-        if matches!(name, "Vec" | "NAMESPACE" | "VERSION" | "rust_decimal")
+        if generated.contains(name)
+            || matches!(
+                name,
+                "__bl_required_nullable" | "Vec" | "NAMESPACE" | "VERSION" | "rust_decimal"
+            )
             || (has_graph && matches!(name, "graph_definitions" | "named_graph_definitions"))
         {
             return Err(format!("reserved generated name: {name}"));

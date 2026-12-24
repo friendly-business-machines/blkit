@@ -15,7 +15,8 @@ use tokio::{
 };
 
 use crate::compiled_graph::{
-    ChildActivation, GraphCheckpoint, GraphDefinition, GraphNodeKind, GraphTerminal,
+    ChildActivation, Executable, GraphCheckpoint, GraphData, GraphDefinition, GraphNodeKind,
+    GraphTerminal, IntoExecutables, LiveState,
 };
 #[cfg(feature = "remote-persistence")]
 use crate::postgres_store::{ClaimActivity, DistributedInstance, PostgresStore};
@@ -24,13 +25,15 @@ pub use crate::store::Instance;
 #[cfg(feature = "local-persistence")]
 pub use crate::store::Store as LocalStore;
 
-pub use crate::evaluation::{AsyncEvaluate, Cancel, Evaluate, Values, next_retry_at};
+pub use crate::evaluation::{AsyncEvaluate, Cancel, Evaluate, next_retry_at};
 
-pub(crate) type NamedRegistry = HashMap<(String, String, String), Arc<GraphDefinition>>;
+use crate::compiled_scope::{Definitions, Process};
+
+pub(crate) type NamedRegistry = HashMap<(String, String, String), Arc<Executable>>;
 
 pub(crate) fn validate_named_registry(entries: &NamedRegistry) -> Result<(), String> {
     fn visit<'a>(
-        graph: &'a GraphDefinition,
+        graph: &'a Executable,
         entries: &'a NamedRegistry,
         active: &mut HashSet<(&'a str, &'a str, &'a str)>,
         done: &mut HashSet<(&'a str, &'a str, &'a str)>,
@@ -42,10 +45,16 @@ pub(crate) fn validate_named_registry(entries: &NamedRegistry) -> Result<(), Str
         if !active.insert(key) {
             return Err(format!("recursive subprocess call: {}", graph.name));
         }
-        for child in graph.child_processes() {
+        for child in graph.scope.children() {
             let definition = entries
                 .get(&(graph.namespace.into(), graph.version.into(), child.into()))
                 .ok_or_else(|| format!("missing compiled subprocess: {child}"))?;
+            if !Arc::ptr_eq(&graph.group, &definition.group) {
+                return Err(format!(
+                    "subprocess {child} is outside the compiled scope of {}",
+                    graph.name
+                ));
+            }
             visit(definition, entries, active, done)?;
         }
         active.remove(&key);
@@ -61,13 +70,13 @@ pub(crate) fn validate_named_registry(entries: &NamedRegistry) -> Result<(), Str
 
 #[derive(Clone)]
 pub struct Registry {
-    named: Arc<NamedRegistry>,
+    pub(crate) named: Arc<NamedRegistry>,
 }
 
 impl Registry {
-    pub fn new(definitions: Vec<GraphDefinition>) -> Result<Self, String> {
+    pub fn new(definitions: impl IntoExecutables) -> Result<Self, String> {
         let mut named = HashMap::new();
-        for definition in definitions {
+        for definition in definitions.executables() {
             let key = (
                 definition.namespace.into(),
                 definition.version.into(),
@@ -83,7 +92,7 @@ impl Registry {
         })
     }
 
-    pub fn get(&self, namespace: &str, version: &str, name: &str) -> Option<Arc<GraphDefinition>> {
+    pub fn get(&self, namespace: &str, version: &str, name: &str) -> Option<Arc<Executable>> {
         self.named
             .get(&(namespace.into(), version.into(), name.into()))
             .cloned()
@@ -100,64 +109,61 @@ impl Registry {
         request_id: &str,
         response: Value,
     ) -> Result<(), String> {
-        self.complete_request_with_ended(
-            namespace, version, name, input, state, request_id, response,
-        )
-        .map(|_| ())
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn complete_request_with_ended(
-        &self,
-        namespace: &str,
-        version: &str,
-        name: &str,
-        input: &Value,
-        state: &mut GraphCheckpoint,
-        request_id: &str,
-        response: Value,
-    ) -> Result<Vec<Vec<u64>>, String> {
-        let graph = self
-            .get(namespace, version, name)
-            .ok_or("unknown process")?;
-        state.ensure_supported()?;
-        if !state
-            .requests()
-            .iter()
-            .any(|request| request.id == request_id)
-        {
-            return Err("request not outstanding".into());
-        }
-        if state.outcome.is_some() || state.terminal.is_some() {
-            return Err("graph already terminal".into());
-        }
-        let mut next = state.clone();
-        let mut current_graph = &graph;
-        let mut current_input = input;
-        let parts: Vec<_> = request_id.split('/').collect();
-        let mut current_state = &mut next;
-        for part in &parts[..parts.len() - 1] {
-            let id = part.parse::<u64>().map_err(|_| "invalid request ID")?;
-            let child = current_state
-                .children
-                .get_mut(&id)
-                .ok_or("unknown request scope")?;
-            current_graph = compiled_child(current_graph, &child.process, &self.named)?;
-            current_input = &child.input;
-            current_state = &mut child.checkpoint;
-        }
-        current_graph.complete_request(
-            current_input,
-            current_state,
-            parts[parts.len() - 1],
-            response,
-        )?;
-        let mut ended = Vec::new();
-        resolve_children(&graph, input, &mut next, &self.named, &[], &mut ended)?;
-        *state = next;
-        Ok(ended)
+        self.get(namespace, version, name)
+            .ok_or("unknown process")?
+            .scope
+            .respond(input, state, request_id, response)
     }
 }
+
+fn complete_request_with_ended<D: GraphData>(
+    graph: &GraphDefinition<D>,
+    definitions: &Definitions<D>,
+    input: &D::Value,
+    state: &mut LiveState<D>,
+    request_id: &str,
+    response: Value,
+) -> Result<Vec<Vec<u64>>, String> {
+    state.ensure_supported()?;
+    if !state
+        .requests()
+        .iter()
+        .any(|request| request.id == request_id)
+    {
+        return Err("request not outstanding".into());
+    }
+    if state.outcome.is_some() || state.terminal.is_some() {
+        return Err("graph already terminal".into());
+    }
+    let mut next = state.clone();
+    let mut current_graph = graph;
+    let mut current_input = input;
+    let parts: Vec<_> = request_id.split('/').collect();
+    let mut current_state = &mut next;
+    for part in &parts[..parts.len() - 1] {
+        let id = part.parse::<u64>().map_err(|_| "invalid request ID")?;
+        let child = current_state
+            .children
+            .get_mut(&id)
+            .ok_or("unknown request scope")?;
+        current_graph = compiled_child(current_graph, &child.process, definitions)?;
+        current_input = &child.input;
+        current_state = &mut child.checkpoint;
+    }
+    current_graph.complete_request(
+        current_input,
+        current_state,
+        parts[parts.len() - 1],
+        response,
+    )?;
+    let mut ended = Vec::new();
+    resolve_children(graph, input, &mut next, definitions, &[], &mut ended)?;
+    *state = next;
+    Ok(ended)
+}
+
+mod executable;
+pub(crate) use executable::WorkerProcess;
 
 struct Running {
     status: &'static str,
@@ -174,7 +180,7 @@ struct Claim {
 }
 
 #[derive(Clone)]
-struct Context {
+pub(crate) struct Context {
     state: Arc<Mutex<Running>>,
     #[cfg(feature = "local-persistence")]
     response_wake: Arc<Notify>,
@@ -457,6 +463,12 @@ impl Engine {
         for instance in self.store.incomplete().await? {
             if let Some(checkpoint) = &instance.checkpoint {
                 checkpoint.ensure_supported()?;
+                if let Some(graph) =
+                    self.registry
+                        .get(&instance.namespace, &instance.version, &instance.process)
+                {
+                    graph.scope.validate(checkpoint)?;
+                }
             }
         }
         expire_local_deadlines(&self.store, &self.active).await?;
@@ -480,11 +492,9 @@ impl Engine {
                 continue;
             };
             if instance.status == "running"
-                && !scheduler::input_pending(
-                    &graph,
+                && !graph.scope.input_pending(
                     &instance.input,
                     instance.checkpoint.as_ref().ok_or("missing checkpoint")?,
-                    &self.registry.named,
                 )?
             {
                 let context = Context {
@@ -559,10 +569,7 @@ impl Engine {
                                 &instance.version,
                                 &instance.process,
                             ) {
-                                Self::spawn_named(
-                                    &store, &active, &permits, &registry, graph, instance,
-                                )
-                                .await;
+                                Self::spawn_named(&store, &active, &permits, graph, instance).await;
                             } else {
                                 let _ = store
                                     .finish(
@@ -589,8 +596,7 @@ impl Engine {
         store: &LocalStore,
         active: &Arc<Mutex<HashMap<String, Context>>>,
         permits: &Arc<Semaphore>,
-        registry: &Registry,
-        graph: Arc<GraphDefinition>,
+        graph: Arc<Executable>,
         instance: Instance,
     ) {
         let status = match instance.status.as_str() {
@@ -644,10 +650,10 @@ impl Engine {
         }
         let permits = permits.clone();
         let active = active.clone();
-        let definitions = registry.named.clone();
+
         tokio::spawn(async move {
             let id = instance.id.clone();
-            run_named(graph, instance, permits, context, definitions).await;
+            run_named(graph, instance, permits, context).await;
             active.lock().await.remove(&id);
         });
     }
@@ -667,7 +673,10 @@ impl Engine {
             .registry
             .get(namespace, version, name)
             .ok_or("unknown process")?;
-        (graph.decode_input)(input.clone()).map_err(|error| format!("invalid input: {error}"))?;
+        graph
+            .scope
+            .validate_input(input)
+            .map_err(|error| format!("invalid input: {error}"))?;
         Ok(())
     }
 
@@ -702,18 +711,12 @@ impl Engine {
             .registry
             .get(namespace, version, name)
             .ok_or("unknown process")?;
-        let input =
-            (graph.decode_input)(input).map_err(|error| format!("invalid input: {error}"))?;
+        let checkpoint = graph.scope.start(&input, true)?;
         let mut instance = Instance::new(&id, namespace, version, name, input.clone());
         if let Some(policy) = &graph.deadline {
             instance.with_deadline(policy)?;
         }
-        let mut checkpoint = graph.checkpoint(&input)?;
-        graph.resume_due(&input, &mut checkpoint, crate::store::now_ms())?;
-        if graph.ready(&checkpoint).is_empty()
-            && !graph.has_pending(&checkpoint)
-            && let Some(at_ms) = graph.waiting_until(&checkpoint)
-        {
+        if let Some(at_ms) = checkpoint.initial_wait() {
             instance.status = "waiting".into();
             instance.wake_at_ms = Some(at_ms);
         }
@@ -874,13 +877,12 @@ mod subprocess;
 
 #[cfg(feature = "remote-persistence")]
 pub(crate) use claimed::execute_claimed;
-#[cfg(feature = "remote-persistence")]
 use scheduler::execute_named;
 #[cfg(feature = "local-persistence")]
 use scheduler::run_named;
 use subprocess::*;
 
-enum NamedOutcome {
+pub(crate) enum NamedOutcome {
     Completed(Value),
     Terminal(GraphTerminal),
     Waiting(i64),
@@ -894,7 +896,7 @@ mod tests {
     #[test]
     fn idle_request_does_not_need_a_new_local_execution_attempt() {
         use crate::compiled_graph::{GraphLink, GraphNode, RequestSchema};
-        let graph = GraphDefinition {
+        let graph = GraphDefinition::<crate::fixture::Fixture> {
             namespace: "test",
             version: "1",
             name: "request",
@@ -932,7 +934,10 @@ mod tests {
         let graph = registry.get("test", "1", "request").unwrap();
         let checkpoint = graph.checkpoint(&Value::Null).unwrap();
         assert!(
-            scheduler::input_pending(&graph, &Value::Null, &checkpoint, &registry.named).unwrap()
+            graph
+                .scope
+                .input_pending(&Value::Null, &checkpoint)
+                .unwrap()
         );
     }
 
@@ -943,7 +948,12 @@ mod tests {
             std::env::temp_dir().join(format!("blkit-terminal-cancel-{}.db", std::process::id()));
         let _ = std::fs::remove_file(&path);
         let store = LocalStore::open(&path).await.unwrap();
-        let engine = Engine::new(Registry::new(vec![]).unwrap(), store.clone(), 1).unwrap();
+        let engine = Engine::new(
+            Registry::new(Vec::<Executable>::new()).unwrap(),
+            store.clone(),
+            1,
+        )
+        .unwrap();
         for status in ["business-error", "terminated"] {
             store
                 .create(&Instance::new(status, "test", "1", "test", Value::Null))
@@ -1019,7 +1029,7 @@ mod tests {
             .await
             .unwrap();
         let invoked = Arc::new(AtomicBool::new(false));
-        let graph = Arc::new(GraphDefinition {
+        let graph = GraphDefinition::<crate::fixture::Fixture> {
             namespace: "test",
             version: "1",
             name: "work",
@@ -1064,7 +1074,11 @@ mod tests {
                     label: None,
                 },
             ],
-        });
+        };
+        let graph = Registry::new(vec![graph])
+            .unwrap()
+            .get("test", "1", "work")
+            .unwrap();
         store
             .register_worker("worker", &[("test", "1", "work")])
             .await
@@ -1082,7 +1096,6 @@ mod tests {
                 store.clone(),
                 "worker".into(),
                 Arc::new(Semaphore::new(1)),
-                Arc::new(HashMap::new()),
             )
             .await
             .is_ok()

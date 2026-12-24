@@ -1,6 +1,14 @@
+#[path = "../../../tools/test-support/graph.rs"]
+mod fixture;
+use fixture::Fixture;
+type GraphDefinition = blkit_core::compiled_graph::GraphDefinition<Fixture>;
+type GraphNodeKind = blkit_core::compiled_graph::GraphNodeKind<Fixture>;
+type GraphLink = blkit_core::compiled_graph::GraphLink<Fixture>;
+type Evaluate = blkit_core::evaluation::Evaluate<Fixture>;
+
 use blkit::{
-    compiled_graph::{GraphDefinition, GraphLink, GraphNode, GraphNodeKind},
-    runtime::{Engine, Evaluate, LocalStore, Registry},
+    compiled_graph::GraphNode,
+    runtime::{Engine, LocalStore, Registry},
 };
 use blkit_core as blkit;
 use serde_json::{Value, json};
@@ -46,7 +54,12 @@ async fn parallel_multi_instances_share_capacity_and_cancel_inflight_work() {
                 name: "items",
                 kind: GraphNodeKind::MultiInstance {
                     task,
-                    items: Arc::new(|input, _| Ok(input.clone())),
+                    items: Arc::new(|input, _| {
+                        input
+                            .as_array()
+                            .cloned()
+                            .ok_or("multi-instance requires List input".into())
+                    }),
                     parallel: true,
                 },
             },
@@ -124,7 +137,7 @@ async fn async_io_and_synchronous_tasks_share_the_inflight_limit() {
     let _ = std::fs::remove_file(&path);
     let active = Arc::new(AtomicUsize::new(0));
     let peak = Arc::new(AtomicUsize::new(0));
-    let graphs = ["io", "sync"]
+    let graphs: Vec<_> = ["io", "sync"]
         .into_iter()
         .map(|name| {
             let (active, peak) = (active.clone(), peak.clone());

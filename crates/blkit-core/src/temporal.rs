@@ -58,6 +58,13 @@ pub struct DateTime {
 }
 
 impl DateTime {
+    pub fn timestamp_millis(self) -> Result<i64, String> {
+        self.zone
+            .instant(self.datetime)
+            .map(|at| at.timestamp_millis())
+            .ok_or_else(|| "pause_until requires an unambiguous zoned DateTime".into())
+    }
+
     pub fn datetime(self) -> NaiveDateTime {
         self.datetime
     }

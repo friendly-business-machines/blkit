@@ -1,8 +1,11 @@
 use std::time::Duration;
 
 // Compile the CLI's canonical preparation helper in core's unit tests too.
-#[cfg(all(test, feature = "remote-persistence"))]
+#[cfg(test)]
 extern crate self as blkit_core;
+#[cfg(all(test, feature = "worker"))]
+#[path = "../../../tools/test-support/graph.rs"]
+mod fixture;
 #[cfg(all(test, feature = "remote-persistence"))]
 #[path = "../../blkit-cli/tests/support/postgres.rs"]
 mod postgres_preparation;
@@ -15,6 +18,7 @@ pub mod attachment_reader;
 #[cfg(any(feature = "attachment-local", feature = "attachment-cloud"))]
 pub mod attachment_store;
 pub mod compiled_graph;
+mod compiled_scope;
 pub mod dictionary;
 #[cfg(feature = "remote-persistence")]
 pub mod distributed;
@@ -63,7 +67,7 @@ pub struct RetryPolicy {
     pub backoff: &'static str,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct DeadlinePolicy {
     pub origin: &'static str,
     pub duration: Duration,

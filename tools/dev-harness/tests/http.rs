@@ -1,3 +1,5 @@
+#[path = "../../test-support/graph.rs"]
+mod fixture;
 use axum::{
     body::{Body, to_bytes},
     http::{Request, StatusCode},
@@ -75,7 +77,7 @@ async fn http_reports_intermediate_wait_and_accepts_cancellation() {
     let path = std::env::temp_dir().join(format!("blkit-http-pause-{}.db", std::process::id()));
     let _ = std::fs::remove_file(&path);
     let store = LocalStore::open(&path).await.unwrap();
-    let graph = GraphDefinition {
+    let graph = GraphDefinition::<fixture::Fixture> {
         namespace: "test",
         version: "1",
         name: "pause",
@@ -146,7 +148,7 @@ async fn http_exposes_deadline_timeout_and_rejects_late_cancellation() {
     let path = std::env::temp_dir().join(format!("blkit-http-timeout-{}.db", std::process::id()));
     let _ = std::fs::remove_file(&path);
     let store = LocalStore::open(&path).await.unwrap();
-    let graph = GraphDefinition {
+    let graph = GraphDefinition::<fixture::Fixture> {
         namespace: "test",
         version: "1",
         name: "timeout",
@@ -239,11 +241,11 @@ async fn http_reports_retry_waiting_business_failure_termination_and_cancel_whil
             }),
         ),
     ];
-    let definitions = graphs
+    let definitions: Vec<_> = graphs
         .into_iter()
         .map(|(name, kind, retry)| {
             let task = matches!(kind, GraphNodeKind::Task(_));
-            GraphDefinition {
+            GraphDefinition::<fixture::Fixture> {
                 namespace: "test",
                 version: "1",
                 name,
@@ -342,8 +344,8 @@ async fn http_response(app: &axum::Router, id: &str, request_id: &str, body: &st
         .status()
 }
 
-fn request_graph(delayed: bool) -> GraphDefinition {
-    GraphDefinition {
+fn request_graph(delayed: bool) -> GraphDefinition<fixture::Fixture> {
+    GraphDefinition::<fixture::Fixture> {
         namespace: "test",
         version: "1",
         name: "review",
@@ -379,7 +381,7 @@ fn request_graph(delayed: bool) -> GraphDefinition {
         }))
         .collect(),
         links: vec![
-            GraphLink {
+            GraphLink::<fixture::Fixture> {
                 source: "start",
                 target: if delayed { "delay" } else { "review" },
                 value: None,
@@ -387,7 +389,7 @@ fn request_graph(delayed: bool) -> GraphDefinition {
                 fallback: false,
                 label: None,
             },
-            GraphLink {
+            GraphLink::<fixture::Fixture> {
                 source: "delay",
                 target: "review",
                 value: Some(Arc::new(|input, _| Ok(input.clone()))),
@@ -395,7 +397,7 @@ fn request_graph(delayed: bool) -> GraphDefinition {
                 fallback: false,
                 label: None,
             },
-            GraphLink {
+            GraphLink::<fixture::Fixture> {
                 source: "review",
                 target: "done",
                 value: Some(Arc::new(|_, values| {
@@ -786,7 +788,12 @@ async fn local_sse_reports_terminal_failure_commits() {
         .await
         .unwrap();
     let app = router(Arc::new(
-        Engine::new(Registry::new(vec![]).unwrap(), store.clone(), 1).unwrap(),
+        Engine::new(
+            Registry::new(Vec::<blkit_core::compiled_graph::Executable>::new()).unwrap(),
+            store.clone(),
+            1,
+        )
+        .unwrap(),
     ));
     let mut body = sse_body(&app, &id).await;
     assert_eq!(sse_event(&mut body).await.1["status"], "pending");
@@ -914,7 +921,7 @@ async fn active_cancellation_is_acknowledged_over_http() {
     let store = LocalStore::open(&path).await.unwrap();
     let started = Arc::new(AtomicBool::new(false));
     let release = Arc::new(AtomicBool::new(false));
-    let graph = GraphDefinition {
+    let graph = GraphDefinition::<fixture::Fixture> {
         namespace: "test",
         version: "1",
         name: "wait",

@@ -17,6 +17,7 @@ fn reaches(graph: &SourceGraph, first: &str, target: &str) -> bool {
 }
 
 fn check_route_type(
+    graph: &SourceGraph,
     expression: &Expr,
     at: &str,
     expected: &Type,
@@ -24,7 +25,7 @@ fn check_route_type(
     nodes: &HashSet<&str>,
     dominators: &HashMap<&str, HashSet<&str>>,
 ) -> Result<(), String> {
-    let (expression, refs) = crate::graph::route_expression(expression, program)?;
+    let (expression, refs) = crate::graph::route_expression(expression, graph, program)?;
     let mut env = HashMap::new();
     for (index, (source, _, ty)) in refs.iter().enumerate() {
         if !nodes.contains(source.as_str()) || !dominators[at].contains(source.as_str()) {
@@ -215,6 +216,7 @@ pub(super) fn check_source_graph(
             ));
         }
         check_route_type(
+            graph,
             &repeat.condition,
             &repeat.node,
             &Type::Named("Bool".into()),
@@ -223,7 +225,14 @@ pub(super) fn check_source_graph(
             &dominators,
         )?;
         if let Some(initial) = &repeat.initial {
+            if task.outputs.len() != 1 {
+                return Err(format!(
+                    "initial value requires one task output at {}",
+                    repeat.node
+                ));
+            }
             check_route_type(
+                graph,
                 initial,
                 &repeat.node,
                 &task.output,
@@ -253,6 +262,7 @@ pub(super) fn check_source_graph(
             ));
         }
         check_route_type(
+            graph,
             &multi.items,
             &multi.node,
             &Type::Generic("List".into(), Box::new(input.clone())),
@@ -508,7 +518,7 @@ pub(super) fn check_source_graph(
             return Err("flow annotation requires split gateway".into());
         }
         if let Some(condition) = &route.condition {
-            let (expression, refs) = crate::graph::route_expression(condition, program)?;
+            let (expression, refs) = crate::graph::route_expression(condition, graph, program)?;
             let mut env = HashMap::new();
             for (index, (node, _, ty)) in refs.iter().enumerate() {
                 if !nodes.contains(node.as_str())
@@ -637,12 +647,14 @@ pub(super) fn check_source_graph(
             .multi_instances
             .iter()
             .any(|multi| multi.node == binding.target);
-        let compatible = output.1 == input.1
-            || (source_is_multi
-                && Type::Generic("List".into(), Box::new(output.1.clone())) == input.1)
-            || (target_is_multi
-                && output.1 == Type::Generic("List".into(), Box::new(input.1.clone())));
-        if !compatible {
+        let as_list = |ty: Type, multi: bool| {
+            if multi {
+                Type::Generic("List".into(), Box::new(ty))
+            } else {
+                ty
+            }
+        };
+        if as_list(output.1, source_is_multi) != as_list(input.1, target_is_multi) {
             return Err(format!(
                 "binding type mismatch: {}.{} -> {}.{}",
                 binding.source, binding.output, binding.target, binding.input

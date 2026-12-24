@@ -329,7 +329,14 @@ pub(super) fn emit_decision(model: &DecisionModel, program: &Program, out: &mut 
         format!("{}: {}", model.input, rust_type(&model.input_type))
     };
     let output = if model.braced && model.outputs.len() > 1 {
-        "serde_json::Value".into()
+        let name = format!("__BlOutputs_{}", model.name);
+        let ports = model
+            .outputs
+            .iter()
+            .map(|(port, ty, _)| (port.clone(), ty.clone()))
+            .collect::<Vec<_>>();
+        graph::emit_record(out, &name, &ports);
+        name
     } else {
         rust_type(&model.output)
     };
@@ -435,11 +442,11 @@ pub(super) fn emit_decision(model: &DecisionModel, program: &Program, out: &mut 
             .outputs
             .iter()
             .map(|(port, _, reference)| {
-                format!("{port:?}: {}", reference.split('.').next().unwrap())
+                format!("{port}: {}.clone()", reference.split('.').next().unwrap())
             })
             .collect::<Vec<_>>()
             .join(", ");
-        out.push_str(&format!("Ok(serde_json::json!({{{fields}}}))\n}}\n"));
+        out.push_str(&format!("Ok({output} {{{fields}}})\n}}\n"));
     } else {
         let validation = validate_output(&model.output_node, &model.output, program);
         out.push_str(&format!("{validation}Ok({})\n}}\n", model.output_node));

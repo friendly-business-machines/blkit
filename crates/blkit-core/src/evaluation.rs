@@ -1,11 +1,15 @@
-use std::{collections::HashMap, future::Future, pin::Pin, sync::Arc};
+use std::{future::Future, pin::Pin, sync::Arc};
 
-use serde_json::Value;
+use crate::compiled_graph::GraphData;
 
-pub type Values = HashMap<String, Value>;
-pub type Evaluate = Arc<dyn Fn(&Value, &Values) -> Result<Value, String> + Send + Sync>;
-pub type AsyncEvaluate = Arc<
-    dyn Fn(Value, Values) -> Pin<Box<dyn Future<Output = Result<Value, String>> + Send>>
+pub type Evaluate<D, R = <D as GraphData>::Value> = Arc<
+    dyn Fn(&<D as GraphData>::Value, &<D as GraphData>::Fields) -> Result<R, String> + Send + Sync,
+>;
+pub type AsyncEvaluate<D> = Arc<
+    dyn Fn(
+            <D as GraphData>::Value,
+            <D as GraphData>::Fields,
+        ) -> Pin<Box<dyn Future<Output = Result<<D as GraphData>::Value, String>> + Send>>
         + Send
         + Sync,
 >;

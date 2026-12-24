@@ -67,7 +67,7 @@ process limited {
 
 // Only fixture task bodies change: generated entrypoints/store/control/worker remain untouched.
 const TASKS: &str = r#"
-pub fn named_graph_definitions() -> Vec<blkit_core::compiled_graph::GraphDefinition> {
+pub fn named_graph_definitions() -> Vec<blkit_core::compiled_graph::GraphDefinition<__BlData>> {
     let mut graphs = compiled_graph_definitions();
     for graph in &mut graphs {
         for node in &mut graph.nodes {
@@ -76,7 +76,8 @@ pub fn named_graph_definitions() -> Vec<blkit_core::compiled_graph::GraphDefinit
             node.kind = blkit_core::compiled_graph::GraphNodeKind::Task(std::sync::Arc::new(move |input, _| {
                 use std::io::Write;
                 let root = std::path::PathBuf::from(std::env::var("BLKIT_DEPLOYMENT_GATE").unwrap());
-                let mode = input["mode"].as_str().unwrap();
+                let __BlValue::Start_work_start(start) = input else {panic!("wrong work input")};
+                let mode = start.mode.as_str();
                 assert!(["ok", "retry", "cancel", "deadline", "loss"].contains(&mode));
                 let log = root.join(format!("{mode}-{name}.log"));
                 writeln!(std::fs::OpenOptions::new().create(true).append(true).open(log).unwrap(), "{}", std::process::id()).unwrap();
@@ -88,7 +89,7 @@ pub fn named_graph_definitions() -> Vec<blkit_core::compiled_graph::GraphDefinit
                         std::thread::sleep(std::time::Duration::from_millis(10));
                     }
                 }
-                let result = Ok(input["mode"].clone());
+                let result = Ok(if name=="action" {__BlValue::Node_action(start.mode.clone())} else {__BlValue::Node_before(start.mode.clone())});
                 if name == "action" && matches!(mode, "cancel" | "deadline") {
                     std::fs::write(root.join(format!("{mode}-action-return.log")), "ready-to-return\n").unwrap();
                 }
@@ -490,7 +491,7 @@ async fn file_contains(path: &Path, needle: &str) {
     .unwrap_or_else(|_| panic!("fixture file {} missing {needle}", path.display()));
 }
 fn instrument(project: &Generated) {
-    let lib = project.root.join(".blkit/src/lib.rs");
+    let lib = project.root.join(".blkit/src/scope_0.rs");
     let source = fs::read_to_string(&lib).unwrap();
     assert_eq!(
         source.matches("pub fn named_graph_definitions()").count(),
@@ -1019,7 +1020,7 @@ async fn scenario(topology: &Topology, db: &Database, cloud: &str) {
             .as_ref()
             .unwrap()
             .completed
-            .contains_key("before")
+            .contains_key("Node_before")
     );
     let owner = old.owner_id.unwrap();
     worker.stop();

@@ -1,20 +1,20 @@
 use super::*;
 
-pub(super) fn compiled_child<'a>(
-    graph: &GraphDefinition,
+pub(super) fn compiled_child<'a, D: GraphData>(
+    graph: &GraphDefinition<D>,
     name: &str,
-    definitions: &'a NamedRegistry,
-) -> Result<&'a Arc<GraphDefinition>, String> {
+    definitions: &'a Definitions<D>,
+) -> Result<&'a Arc<GraphDefinition<D>>, String> {
     definitions
         .get(&(graph.namespace.into(), graph.version.into(), name.into()))
         .ok_or_else(|| format!("missing compiled subprocess: {name}"))
 }
 
-pub(super) fn resolve_children(
-    graph: &GraphDefinition,
-    input: &Value,
-    state: &mut GraphCheckpoint,
-    definitions: &NamedRegistry,
+pub(super) fn resolve_children<D: GraphData>(
+    graph: &GraphDefinition<D>,
+    input: &D::Value,
+    state: &mut LiveState<D>,
+    definitions: &Definitions<D>,
     path: &[u64],
     ended: &mut Vec<Vec<u64>>,
 ) -> Result<bool, String> {
@@ -43,7 +43,7 @@ pub(super) fn resolve_children(
         if !state.children.contains_key(&id) {
             let source = graph.activation_input(state, id, input)?;
             let values = graph.activation_values(state, id)?;
-            let child_input = (child.decode_input)(evaluate(&source, &values)?)?;
+            let child_input = evaluate(source, values)?;
             let now = crate::store::now_ms();
             let entered = graph.activation_started_at(state, id)?;
             let entered = if entered == 0 { now } else { entered };
@@ -65,7 +65,7 @@ pub(super) fn resolve_children(
                 id,
                 ChildActivation {
                     process: (*process).into(),
-                    checkpoint: Box::new(child.checkpoint(&child_input)?),
+                    checkpoint: Box::new(child.begin(&child_input)?),
                     input: child_input,
                     entered_at_ms: entered,
                     first_claimed_at_ms: Some(now),
@@ -115,7 +115,7 @@ pub(super) fn resolve_children(
         let terminal = nested.checkpoint.terminal.clone();
         if let Some(value) = outcome {
             state.children.remove(&id);
-            graph.complete_activation(input, state, id, value)?;
+            graph.complete_activation(input, state, id, D::child_result(&name, value)?)?;
             changed = true;
         } else if let Some(terminal) = terminal {
             ended.push(child_path);
@@ -156,10 +156,10 @@ pub(super) async fn signal_child_scopes(
     }
 }
 
-pub(super) fn nested_wake(
-    graph: &GraphDefinition,
-    state: &GraphCheckpoint,
-    definitions: &NamedRegistry,
+pub(super) fn nested_wake<D: GraphData>(
+    graph: &GraphDefinition<D>,
+    state: &LiveState<D>,
+    definitions: &Definitions<D>,
 ) -> Result<Option<i64>, String> {
     let mut next = graph.waiting_until(state);
     for child in state.children.values() {
@@ -177,10 +177,10 @@ pub(super) fn nested_wake(
     Ok(next)
 }
 
-pub(super) fn nested_pending(
-    graph: &GraphDefinition,
-    state: &GraphCheckpoint,
-    definitions: &NamedRegistry,
+pub(super) fn nested_pending<D: GraphData>(
+    graph: &GraphDefinition<D>,
+    state: &LiveState<D>,
+    definitions: &Definitions<D>,
 ) -> Result<bool, String> {
     if graph.has_pending(state) {
         return Ok(true);
@@ -194,11 +194,11 @@ pub(super) fn nested_pending(
     Ok(false)
 }
 
-pub(super) fn resume_nested_pending(
-    graph: &GraphDefinition,
-    input: &Value,
-    state: &mut GraphCheckpoint,
-    definitions: &NamedRegistry,
+pub(super) fn resume_nested_pending<D: GraphData>(
+    graph: &GraphDefinition<D>,
+    input: &D::Value,
+    state: &mut LiveState<D>,
+    definitions: &Definitions<D>,
 ) -> Result<(), String> {
     if graph.has_pending(state) {
         graph.resume_pending(input, state)?;
@@ -210,12 +210,12 @@ pub(super) fn resume_nested_pending(
     Ok(())
 }
 
-pub(super) fn nested_state<'a>(
-    state: &'a mut GraphCheckpoint,
+pub(super) fn nested_state<'a, D: GraphData>(
+    state: &'a mut LiveState<D>,
     path: &[u64],
-) -> Result<&'a mut GraphCheckpoint, String> {
+) -> Result<&'a mut LiveState<D>, String> {
     if let Some((first, rest)) = path.split_first() {
-        nested_state(
+        nested_state::<D>(
             &mut state
                 .children
                 .get_mut(first)

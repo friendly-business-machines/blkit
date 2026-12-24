@@ -1,5 +1,8 @@
 //! Measurements require an already CLI-prepared disposable PostgreSQL 17 database,
 //! explicit plaintext test transport, pg_stat_statements preloaded, and the opt-in gates below.
+#[path = "../../test-support/graph.rs"]
+mod fixture;
+type Evaluate = blkit_core::evaluation::Evaluate<fixture::Fixture>;
 #[path = "../../../crates/blkit-cli/tests/support/postgres.rs"]
 mod postgres_fixture;
 
@@ -11,7 +14,6 @@ use blkit_core::{
     compiled_graph::{GraphDefinition, GraphLink, GraphNode, GraphNodeKind},
     distributed::{DistributedControl, DistributedWorker},
     postgres_store::PostgresStore,
-    runtime::Evaluate,
     server::router_distributed,
 };
 use serde_json::{Value, json};
@@ -22,12 +24,12 @@ use std::{
 use tokio_postgres::NoTls;
 use tower::ServiceExt;
 
-fn graph() -> GraphDefinition {
+fn graph() -> GraphDefinition<fixture::Fixture> {
     let task: Evaluate = Arc::new(|input, _| {
         std::thread::sleep(Duration::from_millis(input.as_u64().unwrap()));
         Ok(input.clone())
     });
-    GraphDefinition {
+    GraphDefinition::<fixture::Fixture> {
         namespace: "measure",
         version: "1",
         name: "job",

@@ -4,7 +4,7 @@ use crate::{
     Program, Type,
     decision::{DecisionKind, DecisionModel, DecisionTable, Knowledge},
     expr::{Expr, Stmt},
-    graph::{NodeKind, PeerKind},
+    graph::PeerKind,
     semantic,
 };
 
@@ -3205,7 +3205,7 @@ fn emit_expr_with(expr: &Expr, program: &Program, knowledge: &[Knowledge]) -> St
                     }
                 }
                 format!(
-                    "{{ let {calendar_binding} = {calendars}; let mut {dedupe}: Option<String> = None; let mut {tiebreak} = String::from(\"first\"); {options} blkit_core::temporal::Calendar::merge({calendar_binding}, {dedupe}.as_deref(), &{tiebreak})? }}"
+                    "{{ let {calendar_binding} = {calendars}; let mut {dedupe}: ::std::option::Option<String> = None; let mut {tiebreak} = String::from(\"first\"); {options} blkit_core::temporal::Calendar::merge({calendar_binding}, {dedupe}.as_deref(), &{tiebreak})? }}"
                 )
             } else {
                 let calendar = emit_expr_with(&args[0], program, knowledge);
@@ -4016,66 +4016,13 @@ fn rust_type(ty: &Type) -> String {
             _ => name.clone(),
         },
         Type::Generic(kind, inner) => match kind.as_str() {
-            "Nullable" => format!("Option<{}>", rust_type(inner)),
+            "Nullable" => format!("::std::option::Option<{}>", rust_type(inner)),
             "Table" => "blkit_core::Table".into(),
             "Dictionary" => format!("std::collections::BTreeMap<String, {}>", rust_type(inner)),
             "DictionaryEntry" => format!("DictionaryEntry<{}>", rust_type(inner)),
             _ => format!("Vec<{}>", rust_type(inner)),
         },
     }
-}
-
-fn task_call(task: &str, argument: &str, program: &Program) -> String {
-    let suffix = if program
-        .tasks
-        .iter()
-        .any(|item| item.name == task && body_fallible(&item.body))
-    {
-        "?"
-    } else {
-        ""
-    };
-    format!("self::{task}({argument}){suffix}")
-}
-
-fn graph_closure(
-    expr: String,
-    env: &HashMap<String, Type>,
-    input: &str,
-    input_type: &Type,
-) -> String {
-    let mut names = vec![input.to_owned()];
-    let mut decoded = vec![format!(
-        "serde_json::from_value::<{}>(source.clone()).map_err(|e| e.to_string())?",
-        rust_type(input_type)
-    )];
-    let mut keys: Vec<_> = env
-        .iter()
-        .filter(|(name, _)| name.as_str() != input)
-        .collect();
-    keys.sort_by_key(|(name, _)| name.as_str());
-    for (name, ty) in keys {
-        names.push(name.clone());
-        decoded.push(format!("serde_json::from_value::<{}>(values.get({name:?}).ok_or(\"missing graph value: {name}\")?.clone()).map_err(|e| e.to_string())?", rust_type(ty)));
-    }
-    format!(
-        "std::sync::Arc::new(|source, values| {{ let ({},) = ({},); serde_json::to_value({expr}).map_err(|e| e.to_string()) }})",
-        names.join(", "),
-        decoded.join(", ")
-    )
-}
-
-fn external_graph_closure(
-    task: &str,
-    external: &crate::compiler::ExternalTask,
-    input: String,
-) -> Result<String, String> {
-    let (provider, _) = task.split_once('.').ok_or("invalid qualified task")?;
-    let output = rust_type(&external.output);
-    Ok(format!(
-        "std::sync::Arc::new(|source: serde_json::Value, values: blkit_core::runtime::Values| {{ let argument: blkit_core::runtime::Evaluate = {input}; Box::pin(async move {{ let value = argument(&source, &values)?; let result = {provider}::{}(value).await?; let typed: {output} = serde_json::from_value(result).map_err(|e| e.to_string())?; serde_json::to_value(typed).map_err(|e| e.to_string()) }}) }})",
-        external.function
-    ))
 }
 
 mod decision;
@@ -4095,14 +4042,7 @@ pub fn generate(program: &Program) -> Result<String, String> {
         .any(|item| item.named_graph.is_some() || item.source_graph.is_some());
     let serde = ", serde::Serialize, serde::Deserialize";
     out.push_str("#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]\n#[serde(deny_unknown_fields)]\npub struct DictionaryEntry<T> { pub key: String, pub value: T }\n");
-    if program.records.iter().any(|record| {
-        record
-            .fields
-            .iter()
-            .any(|(_, ty)| matches!(ty, Type::Generic(kind, _) if kind == "Nullable"))
-    }) {
-        out.push_str("fn __bl_required_nullable<'de, D: serde::Deserializer<'de>, T: serde::Deserialize<'de>>(deserializer: D) -> Result<Option<T>, D::Error> { <Option<T> as serde::Deserialize>::deserialize(deserializer) }\n");
-    }
+    out.push_str("#[allow(dead_code)] fn __bl_required_nullable<'de, D: serde::Deserializer<'de>, T: serde::Deserialize<'de>>(deserializer: D) -> Result<::std::option::Option<T>, D::Error> { <::std::option::Option<T> as serde::Deserialize>::deserialize(deserializer) }\n");
     for record in &program.records {
         out.push_str(&format!(
             "#[derive(Debug, Clone, PartialEq{serde})]\n#[serde(deny_unknown_fields)]\npub struct {} {{\n",
@@ -4266,7 +4206,7 @@ trait BlRangeValue: PartialOrd + Clone {
 impl BlRangeValue for Number {}
 impl BlRangeValue for DateTime {}
 #[derive(Debug, Clone)]
-struct BlRange<T> { lower: Option<T>, upper: Option<T>, include_lower: bool, include_upper: bool }
+struct BlRange<T> { lower: ::std::option::Option<T>, upper: ::std::option::Option<T>, include_lower: bool, include_upper: bool }
 impl<T: BlRangeValue> BlRange<T> {
     fn empty(&self) -> bool {
         self.lower.as_ref().zip(self.upper.as_ref()).is_some_and(|(a, b)|
@@ -4316,10 +4256,10 @@ impl<T: BlRangeValue> BlRange<T> {
         !Self { lower, upper, include_lower, include_upper }.empty()
     }
 }
-fn lower_cmp<T: PartialOrd>(a: Option<&T>, b: Option<&T>) -> std::cmp::Ordering {
+fn lower_cmp<T: PartialOrd>(a: ::std::option::Option<&T>, b: ::std::option::Option<&T>) -> std::cmp::Ordering {
     match (a, b) { (None, None) => std::cmp::Ordering::Equal, (None, _) => std::cmp::Ordering::Less, (_, None) => std::cmp::Ordering::Greater, (Some(a), Some(b)) => a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal) }
 }
-fn upper_cmp<T: PartialOrd>(a: Option<&T>, b: Option<&T>) -> std::cmp::Ordering {
+fn upper_cmp<T: PartialOrd>(a: ::std::option::Option<&T>, b: ::std::option::Option<&T>) -> std::cmp::Ordering {
     match (a, b) { (None, None) => std::cmp::Ordering::Equal, (None, _) => std::cmp::Ordering::Greater, (_, None) => std::cmp::Ordering::Less, (Some(a), Some(b)) => a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal) }
 }
 impl<T: BlRangeValue> PartialEq for BlRange<T> {

@@ -446,7 +446,7 @@ impl Project {
                 .map_err(|e| e.to_string())?;
             lib.push_str(&format!("pub mod scope_{index};\n"));
         }
-        lib.push_str("pub fn named_graph_definitions() -> Vec<blkit_core::compiled_graph::GraphDefinition> {\n    let mut definitions = Vec::new();\n");
+        lib.push_str("pub fn named_graph_definitions() -> Vec<blkit_core::compiled_graph::Executable> {\n    use blkit_core::compiled_graph::IntoExecutables;\n    let mut definitions = Vec::new();\n");
         for (index, program) in programs.iter().enumerate() {
             if program
                 .processes
@@ -454,7 +454,7 @@ impl Project {
                 .any(|p| p.named_graph.is_some() || p.source_graph.is_some())
             {
                 lib.push_str(&format!(
-                    "    definitions.extend(scope_{index}::named_graph_definitions());\n"
+                    "    definitions.extend(scope_{index}::named_graph_definitions().executables());\n"
                 ));
             }
         }

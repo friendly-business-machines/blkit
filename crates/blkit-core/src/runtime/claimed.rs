@@ -1,12 +1,11 @@
 use super::*;
 
 pub(crate) async fn execute_claimed(
-    graph: Arc<GraphDefinition>,
+    graph: Arc<Executable>,
     claimed: DistributedInstance,
     store: PostgresStore,
     worker_id: String,
     permits: Arc<Semaphore>,
-    definitions: Arc<NamedRegistry>,
 ) -> Result<(), String> {
     if claimed.instance.status == "cancelled" {
         return Ok(());
@@ -35,15 +34,9 @@ pub(crate) async fn execute_claimed(
         checkpoint.ensure_supported()?;
         (claimed.instance.input.clone(), checkpoint)
     } else {
-        let prepared = (|| {
-            let input = (graph.decode_input)(claimed.instance.input.clone())
-                .map_err(|error| format!("invalid input: {error}"))?;
-            let mut checkpoint = graph.checkpoint(&input)?;
-            graph.resume_due(&input, &mut checkpoint, crate::store::now_ms())?;
-            Ok::<_, String>((input, checkpoint))
-        })();
-        let (input, checkpoint) = match prepared {
-            Ok(prepared) => prepared,
+        let input = claimed.instance.input.clone();
+        let checkpoint = match graph.scope.start(&input, true) {
+            Ok(state) => state,
             Err(error) => {
                 store
                     .finish_owned(
@@ -93,7 +86,7 @@ pub(crate) async fn execute_claimed(
         }
     };
     let outcome = tokio::select! {
-        result = execute_named(&graph, &input, checkpoint, &permits, &context, &definitions) => result,
+        result = graph.scope.execute(&input, checkpoint, &permits, &context) => result,
         cancelled = watch => {
             return if cancelled? { Ok(()) } else { Err("lost claim during execution".into()) };
         }

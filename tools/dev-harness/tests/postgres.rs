@@ -3,6 +3,9 @@ mod managed_runtime;
 #[path = "../../../crates/blkit-cli/tests/support/postgres.rs"]
 mod postgres_fixture;
 
+#[path = "../../test-support/graph.rs"]
+mod fixture;
+type Evaluate = blkit_core::evaluation::Evaluate<fixture::Fixture>;
 use axum::{
     body::{Body, to_bytes},
     http::{Request, StatusCode},
@@ -13,7 +16,7 @@ use blkit::{
     compiled_graph::{GraphCheckpoint, GraphDefinition, GraphLink, GraphNode, GraphNodeKind},
     distributed::{DistributedControl, DistributedWorker},
     postgres_store::PostgresStore,
-    runtime::{Evaluate, Instance},
+    runtime::Instance,
     server::router_distributed,
 };
 use serde_json::json;
@@ -399,8 +402,8 @@ async fn postgres_pool_checkout_times_out_when_only_slot_is_held() {
     assert!(store.get("recovered").await.unwrap().is_some());
 }
 
-fn distributed_batch_graph(task: Evaluate) -> GraphDefinition {
-    GraphDefinition {
+fn distributed_batch_graph(task: Evaluate) -> GraphDefinition<fixture::Fixture> {
+    GraphDefinition::<fixture::Fixture> {
         namespace: "test",
         version: "1",
         name: "batch",
@@ -421,7 +424,12 @@ fn distributed_batch_graph(task: Evaluate) -> GraphDefinition {
                 name: "items",
                 kind: GraphNodeKind::MultiInstance {
                     task,
-                    items: Arc::new(|input, _| Ok(input.clone())),
+                    items: Arc::new(|input, _| {
+                        input
+                            .as_array()
+                            .cloned()
+                            .ok_or("multi-instance requires List input".into())
+                    }),
                     parallel: false,
                 },
             },
@@ -893,8 +901,8 @@ async fn distributed_takeover_resumes_uncommitted_multi_instance_item() {
     drop(node);
 }
 
-fn distributed_cycle_graph(task: Evaluate) -> GraphDefinition {
-    GraphDefinition {
+fn distributed_cycle_graph(task: Evaluate) -> GraphDefinition<fixture::Fixture> {
+    GraphDefinition::<fixture::Fixture> {
         namespace: "test",
         version: "1",
         name: "cycle",
@@ -948,9 +956,7 @@ fn distributed_cycle_graph(task: Evaluate) -> GraphDefinition {
                 target: "work",
                 value: None,
                 condition: Some(Arc::new(|_, values| {
-                    Ok(json!(
-                        values.get("joined").and_then(|v| v.as_i64()).unwrap_or(0) < 2
-                    ))
+                    Ok(values.get("joined").and_then(|v| v.as_i64()).unwrap_or(0) < 2)
                 })),
                 fallback: false,
                 label: None,
@@ -1116,7 +1122,7 @@ async fn distributed_pending_branch_is_claimed_despite_parallel_wait() {
             },
             GraphNode {
                 name: "task",
-                kind: GraphNodeKind::Task(Arc::new(move |input, _| {
+                kind: GraphNodeKind::Task(Arc::new(move |input: &serde_json::Value, _| {
                     hits.fetch_add(1, Ordering::SeqCst);
                     Ok(input.clone())
                 })),
@@ -1152,7 +1158,7 @@ async fn distributed_pending_branch_is_claimed_despite_parallel_wait() {
                 "joined",
                 "done",
                 Some(Arc::new(
-                    |_: &serde_json::Value, values: &blkit::runtime::Values| {
+                    |_: &serde_json::Value, values: &std::collections::HashMap<String, serde_json::Value>| {
                         Ok(values["joined"].clone())
                     },
                 )),
@@ -1178,7 +1184,7 @@ async fn distributed_pending_branch_is_claimed_despite_parallel_wait() {
             links.push(edge(split, join, Some(value.clone()), Some("only")));
             links.push(edge(join, next, None, None));
         }
-        GraphDefinition {
+        GraphDefinition::<fixture::Fixture> {
             namespace: "test",
             version: "1",
             name: "pending_wait",
@@ -1237,7 +1243,7 @@ async fn distributed_task_free_cycle_starts_before_first_claim_deadline() {
         PostgresStore::connect_with_options(&url, 4, &postgres_fixture::plaintext_options())
             .await
             .unwrap();
-    let graph = || GraphDefinition {
+    let graph = || GraphDefinition::<fixture::Fixture> {
         namespace: "test",
         version: "1",
         name: "task_free",
@@ -1281,7 +1287,7 @@ async fn distributed_task_free_cycle_starts_before_first_claim_deadline() {
                 source: "gate",
                 target: "joined",
                 value: Some(Arc::new(|input, _| Ok(input.clone()))),
-                condition: Some(Arc::new(|input, _| Ok(json!(input.as_i64().unwrap() > 0)))),
+                condition: Some(Arc::new(|input, _| Ok(input.as_i64().unwrap() > 0))),
                 fallback: false,
                 label: None,
             },
@@ -1390,7 +1396,7 @@ async fn distributed_deadline_precedes_iteration_bound_and_late_claim_writes() {
         graph.nodes[2].kind = GraphNodeKind::TaskLoop(
             task.clone(),
             blkit::compiled_graph::LoopPolicy {
-                condition: Arc::new(|_, _| Ok(json!(true))),
+                condition: Arc::new(|_, _| Ok(true)),
                 initial: None,
                 before: false,
                 max_iterations: Some(1),
@@ -1477,7 +1483,7 @@ async fn distributed_queued_and_first_claim_deadlines_expire_without_retrying_la
         PostgresStore::connect_with_options(&url, 4, &postgres_fixture::plaintext_options())
             .await
             .unwrap();
-    let graph = |origin: &'static str| GraphDefinition {
+    let graph = |origin: &'static str| GraphDefinition::<fixture::Fixture> {
         namespace: "test",
         version: "1",
         name: origin,
@@ -1498,7 +1504,7 @@ async fn distributed_queued_and_first_claim_deadlines_expire_without_retrying_la
             },
             GraphNode {
                 name: "slow",
-                kind: GraphNodeKind::Task(Arc::new(|input, _| {
+                kind: GraphNodeKind::Task(Arc::new(|input: &serde_json::Value, _| {
                     std::thread::sleep(Duration::from_millis(180));
                     Ok(input.clone())
                 })),
@@ -1515,10 +1521,16 @@ async fn distributed_queued_and_first_claim_deadlines_expire_without_retrying_la
                 target,
                 value: if target == "done" {
                     Some(
-                        Arc::new(|_: &serde_json::Value, values: &blkit::runtime::Values| {
-                            Ok(values["slow"].clone())
-                        }) as blkit::runtime::Evaluate,
-                    )
+                                Arc::new(
+                                    |_: &serde_json::Value,
+                                     values: &std::collections::HashMap<
+                                        String,
+                                        serde_json::Value,
+                                    >| {
+                                        Ok(values["slow"].clone())
+                                    },
+                                ) as Evaluate,
+                            )
                 } else {
                     None
                 },
@@ -1675,7 +1687,7 @@ async fn distributed_wait_releases_claim_and_resumes_on_another_worker() {
     let hits = Arc::new(AtomicUsize::new(0));
     let graph = || {
         let hits = hits.clone();
-        GraphDefinition {
+        GraphDefinition::<fixture::Fixture> {
             namespace: "test",
             version: "1",
             name: "pause",
@@ -1689,7 +1701,7 @@ async fn distributed_wait_releases_claim_and_resumes_on_another_worker() {
                 },
                 GraphNode {
                     name: "before",
-                    kind: GraphNodeKind::Task(Arc::new(move |input, _| {
+                    kind: GraphNodeKind::Task(Arc::new(move |input: &serde_json::Value, _| {
                         hits.fetch_add(1, Ordering::SeqCst);
                         Ok(input.clone())
                     })),
@@ -1700,7 +1712,7 @@ async fn distributed_wait_releases_claim_and_resumes_on_another_worker() {
                 },
                 GraphNode {
                     name: "after",
-                    kind: GraphNodeKind::Task(Arc::new(|input, _| Ok(input.clone()))),
+                    kind: GraphNodeKind::Task(Arc::new(|input: &serde_json::Value, _| Ok(input.clone()))),
                 },
                 GraphNode {
                     name: "done",
@@ -1719,9 +1731,9 @@ async fn distributed_wait_releases_claim_and_resumes_on_another_worker() {
                 target,
                 value: if target == "done" {
                     Some(
-                        Arc::new(|_: &serde_json::Value, values: &blkit::runtime::Values| {
+                        Arc::new(|_: &serde_json::Value, values: &std::collections::HashMap<String, serde_json::Value>| {
                             Ok(values["after"].clone())
-                        }) as blkit::runtime::Evaluate,
+                        }) as Evaluate,
                     )
                 } else {
                     None
@@ -1928,7 +1940,7 @@ async fn postgres_store_reopens_queued_checkpoint_retry_and_worker_capabilities(
 }
 
 #[tokio::test]
-async fn distributed_worker_resumes_version_two_checkpoint_without_request_field() {
+async fn distributed_worker_resumes_current_checkpoint_without_requests() {
     let node = Postgres::default()
         .with_tag("17.6-alpine")
         .start()
@@ -1972,7 +1984,7 @@ async fn distributed_worker_resumes_version_two_checkpoint_without_request_field
             .unwrap()
             .get("requests")
             .is_none(),
-        "fixture must persist the pre-request checkpoint shape"
+        "fixture must persist a checkpoint without requests"
     );
 
     drop(db);
@@ -2643,7 +2655,7 @@ async fn worker_advertises_linked_identity_and_runs_multiple_instances_under_bou
     let active = Arc::new(AtomicUsize::new(0));
     let peak = Arc::new(AtomicUsize::new(0));
     let release = Arc::new(AtomicBool::new(false));
-    let task: blkit::runtime::Evaluate = Arc::new({
+    let task: Evaluate = Arc::new({
         let (entered, active, peak, release) = (
             entered.clone(),
             active.clone(),
@@ -2664,7 +2676,7 @@ async fn worker_advertises_linked_identity_and_runs_multiple_instances_under_bou
             Ok(input.clone())
         }
     });
-    let graph = GraphDefinition {
+    let graph = GraphDefinition::<fixture::Fixture> {
         namespace: "orders",
         version: "1.0",
         name: "decide",
@@ -2787,7 +2799,7 @@ async fn worker_execution_error_releases_claim_for_retry_without_losing_checkpoi
         PostgresStore::connect_with_options(&url, 4, &postgres_fixture::plaintext_options())
             .await
             .unwrap();
-    let graph = GraphDefinition {
+    let graph = GraphDefinition::<fixture::Fixture> {
         namespace: "orders",
         version: "1.0",
         name: "decide",
@@ -2973,7 +2985,7 @@ async fn worker_binary_advertises_only_linked_identities_and_runs_without_source
         "decide",
         json!({"total":"1200"}),
     );
-    item.checkpoint = Some(graph.checkpoint(&item.input).unwrap());
+    item.checkpoint = Some(graph.checkpoint(&item.input).unwrap().snapshot().unwrap());
     store.create(&item).await.unwrap();
     let finished = tokio::time::timeout(Duration::from_secs(5), async {
         loop {
@@ -3004,8 +3016,8 @@ async fn worker_binary_advertises_only_linked_identities_and_runs_without_source
     drop(node);
 }
 
-fn subprocess_parent_graph() -> GraphDefinition {
-    GraphDefinition {
+fn subprocess_parent_graph() -> GraphDefinition<fixture::Fixture> {
+    GraphDefinition::<fixture::Fixture> {
         namespace: "orders",
         version: "1.0",
         name: "parent",
@@ -3069,7 +3081,7 @@ async fn distributed_subprocess_retry_and_wait_handoff_share_one_parent_claim() 
             .await
             .unwrap();
     let hits = Arc::new(AtomicUsize::new(0));
-    let call: blkit::runtime::Evaluate = {
+    let call: Evaluate = {
         let hits = hits.clone();
         Arc::new(move |input, _| {
             if hits.fetch_add(1, Ordering::SeqCst) == 0 {
@@ -3213,7 +3225,7 @@ async fn distributed_parent_cancellation_signals_parallel_children() {
         fallback: false,
         label,
     };
-    let parent = GraphDefinition {
+    let parent = GraphDefinition::<fixture::Fixture> {
         namespace: "orders",
         version: "1.0",
         name: "parent",
@@ -3304,10 +3316,10 @@ async fn distributed_parent_cancellation_signals_parallel_children() {
 
 fn versioned_graph(
     version: &'static str,
-    task: blkit::runtime::Evaluate,
+    task: Evaluate,
     retry: Option<RetryPolicy>,
-) -> GraphDefinition {
-    GraphDefinition {
+) -> GraphDefinition<fixture::Fixture> {
+    GraphDefinition::<fixture::Fixture> {
         namespace: "orders",
         version,
         name: "decide",
@@ -3355,7 +3367,7 @@ fn refill_graph(
     release_first_fast: Arc<AtomicBool>,
     active: Arc<AtomicUsize>,
     peak: Arc<AtomicUsize>,
-) -> GraphDefinition {
+) -> GraphDefinition<fixture::Fixture> {
     versioned_graph(
         "1.0",
         Arc::new(move |input, _| {
@@ -3995,7 +4007,7 @@ async fn draining_worker_finishes_owned_work_but_does_not_claim_old_version_back
     let entered = Arc::new(AtomicBool::new(false));
     let (release, receiver) = std::sync::mpsc::channel();
     let receiver = std::sync::Mutex::new(receiver);
-    let old_task: blkit::runtime::Evaluate = Arc::new({
+    let old_task: Evaluate = Arc::new({
         let entered = entered.clone();
         move |_, _| {
             entered.store(true, Ordering::SeqCst);
@@ -4007,7 +4019,7 @@ async fn draining_worker_finishes_owned_work_but_does_not_claim_old_version_back
             Ok(json!("old"))
         }
     });
-    let new_task: blkit::runtime::Evaluate = Arc::new(|_, _| Ok(json!("new")));
+    let new_task: Evaluate = Arc::new(|_, _| Ok(json!("new")));
     let old = versioned_graph("1.0", old_task, None);
     let new = versioned_graph("2.0", new_task, None);
     for (id, version, graph) in [
@@ -4210,7 +4222,7 @@ async fn retry_released_while_draining_goes_to_another_capable_worker() {
     let entered = Arc::new(AtomicBool::new(false));
     let release = Arc::new(AtomicBool::new(false));
     let hits = Arc::new(AtomicUsize::new(0));
-    let task: blkit::runtime::Evaluate = Arc::new({
+    let task: Evaluate = Arc::new({
         let entered = entered.clone();
         let release = release.clone();
         let hits = hits.clone();
@@ -4289,7 +4301,7 @@ async fn distributed_rest_starts_reports_and_cancels_inflight_worker_without_lat
     let entered = Arc::new(AtomicBool::new(false));
     let released = Arc::new(AtomicBool::new(false));
     let hooks = Arc::new(AtomicUsize::new(0));
-    let task: blkit::runtime::Evaluate = Arc::new({
+    let task: Evaluate = Arc::new({
         let entered = entered.clone();
         let released = released.clone();
         move |input, _| {
@@ -4567,8 +4579,8 @@ fn crash_test_graph(
     b_log: std::path::PathBuf,
     c_started: std::path::PathBuf,
     hold: std::path::PathBuf,
-) -> GraphDefinition {
-    GraphDefinition {
+) -> GraphDefinition<fixture::Fixture> {
+    GraphDefinition::<fixture::Fixture> {
         namespace: "orders",
         version: "1.0",
         name: "parallel",
@@ -4993,7 +5005,7 @@ async fn expired_lease_signals_inflight_hook_without_stopping_other_instances() 
     let entered = Arc::new(AtomicBool::new(false));
     let released = Arc::new(AtomicBool::new(false));
     let hooks = Arc::new(AtomicUsize::new(0));
-    let call: blkit::runtime::Evaluate = Arc::new({
+    let call: Evaluate = Arc::new({
         let entered = entered.clone();
         let released = released.clone();
         move |input, _| {
@@ -6931,9 +6943,9 @@ async fn remote_sse_recovers_expired_interest_duplicate_hints_and_listener_outag
     .unwrap();
 }
 
-fn input_wait_graph() -> GraphDefinition {
+fn input_wait_graph() -> GraphDefinition<fixture::Fixture> {
     use blkit::compiled_graph::{RequestSchema, RequestType};
-    GraphDefinition {
+    GraphDefinition::<fixture::Fixture> {
         namespace: "input",
         version: "1",
         name: "review",
@@ -7569,7 +7581,10 @@ async fn postgres_owned_request_checkpoint_rolls_back_on_request_write_failure()
     assert_eq!(saved.requests, checkpoint.requests());
 }
 
-fn input_with_sibling_graph(sibling: GraphNodeKind, process: &'static str) -> GraphDefinition {
+fn input_with_sibling_graph(
+    sibling: GraphNodeKind<fixture::Fixture>,
+    process: &'static str,
+) -> GraphDefinition<fixture::Fixture> {
     let mut review = input_wait_graph().nodes;
     let review = review.remove(1);
     let edge = |source, target, value, label| GraphLink {
@@ -7580,7 +7595,7 @@ fn input_with_sibling_graph(sibling: GraphNodeKind, process: &'static str) -> Gr
         fallback: false,
         label,
     };
-    GraphDefinition {
+    GraphDefinition::<fixture::Fixture> {
         namespace: "input",
         version: "1",
         name: process,
@@ -7664,7 +7679,7 @@ async fn distributed_sibling_completion_releases_input_claim_and_preserves_check
     let graph = input_with_sibling_graph(
         GraphNodeKind::Task(Arc::new({
             let hits = hits.clone();
-            move |input, _| {
+            move |input: &serde_json::Value, _| {
                 std::thread::sleep(Duration::from_millis(80));
                 hits.fetch_add(1, Ordering::SeqCst);
                 Ok(input.clone())
@@ -7917,7 +7932,7 @@ async fn distributed_reply_wins_before_timer_release_without_retrying_sibling() 
         kind: GraphNodeKind::Task(Arc::new({
             let release = release.clone();
             let hits = hits.clone();
-            move |input, _| {
+            move |input: &serde_json::Value, _| {
                 let start = std::time::Instant::now();
                 while !release.load(Ordering::SeqCst) && start.elapsed() < Duration::from_secs(3) {
                     std::thread::sleep(Duration::from_millis(5));

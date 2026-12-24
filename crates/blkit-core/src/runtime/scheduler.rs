@@ -2,11 +2,10 @@ use super::*;
 
 #[cfg(feature = "local-persistence")]
 pub(super) async fn run_named(
-    graph: Arc<GraphDefinition>,
+    graph: Arc<Executable>,
     instance: Instance,
     permits: Arc<Semaphore>,
     context: Context,
-    definitions: Arc<NamedRegistry>,
 ) {
     let Some(mut checkpoint) = instance.checkpoint else {
         return;
@@ -36,10 +35,7 @@ pub(super) async fn run_named(
                     break 'run;
                 };
                 let resumed = if saved.status == "waiting" {
-                    if graph
-                        .resume_due(&instance.input, &mut next, crate::store::now_ms())
-                        .is_err()
-                    {
+                    if graph.scope.resume(&instance.input, &mut next).is_err() {
                         break 'run;
                     }
                     let Ok(Some(resumed)) = context
@@ -86,15 +82,10 @@ pub(super) async fn run_named(
             };
             checkpoint = state;
         }
-        match execute_named(
-            &graph,
-            &instance.input,
-            checkpoint.clone(),
-            &permits,
-            &context,
-            &definitions,
-        )
-        .await
+        match graph
+            .scope
+            .execute(&instance.input, checkpoint.clone(), &permits, &context)
+            .await
         {
             Ok(NamedOutcome::Completed(value)) => {
                 let _ = context.complete(value).await;
@@ -138,32 +129,24 @@ pub(super) async fn run_named(
     }
 }
 
-async fn save_wait(
-    context: &Context,
-    checkpoint: &crate::compiled_graph::GraphCheckpoint,
-    wake: i64,
-) -> Result<bool, String> {
-    context.wait_until(checkpoint, wake).await
-}
-
-struct ReadyWork {
+struct ReadyWork<'a, D: GraphData> {
     path: Vec<u64>,
     activation: u64,
-    input: Value,
-    source: Value,
-    values: Values,
-    call: Option<Evaluate>,
-    async_call: Option<AsyncEvaluate>,
+    input: &'a D::Value,
+    source: &'a D::Value,
+    values: &'a D::Fields,
+    call: Option<Evaluate<D>>,
+    async_call: Option<AsyncEvaluate<D>>,
     cancel: Cancel,
 }
 
-fn collect_ready(
-    graph: &GraphDefinition,
-    input: &Value,
-    state: &GraphCheckpoint,
+fn collect_ready<'a, D: GraphData>(
+    graph: &GraphDefinition<D>,
+    input: &'a D::Value,
+    state: &'a LiveState<D>,
     path: &[u64],
-    definitions: &NamedRegistry,
-    work: &mut Vec<ReadyWork>,
+    definitions: &Definitions<D>,
+    work: &mut Vec<ReadyWork<'a, D>>,
 ) -> Result<(), String> {
     for (activation, name) in graph.ready_activations(state) {
         let node = graph
@@ -213,7 +196,7 @@ fn collect_ready(
         work.push(ReadyWork {
             path: path.to_vec(),
             activation,
-            input: input.clone(),
+            input,
             source: graph.activation_input(state, activation, input)?,
             values: graph.activation_values(state, activation)?,
             call,
@@ -225,11 +208,11 @@ fn collect_ready(
 }
 
 #[cfg(any(test, feature = "local-persistence"))]
-pub(super) fn input_pending(
-    graph: &GraphDefinition,
-    input: &Value,
-    checkpoint: &GraphCheckpoint,
-    definitions: &NamedRegistry,
+pub(super) fn input_pending<D: GraphData>(
+    graph: &GraphDefinition<D>,
+    input: &D::Value,
+    checkpoint: &LiveState<D>,
+    definitions: &Definitions<D>,
 ) -> Result<bool, String> {
     if checkpoint.requests().is_empty()
         || nested_pending(graph, checkpoint, definitions)?
@@ -242,13 +225,13 @@ pub(super) fn input_pending(
     Ok(work.is_empty())
 }
 
-pub(super) async fn execute_named(
-    graph: &GraphDefinition,
-    input: &Value,
-    mut checkpoint: crate::compiled_graph::GraphCheckpoint,
+pub(super) async fn execute_named<D: GraphData>(
+    graph: &GraphDefinition<D>,
+    input: &D::Value,
+    mut checkpoint: LiveState<D>,
     permits: &Arc<Semaphore>,
     context: &Context,
-    definitions: &Arc<NamedRegistry>,
+    definitions: &Definitions<D>,
 ) -> Result<NamedOutcome, String> {
     checkpoint.ensure_supported()?;
     let mut tasks = JoinSet::new();
@@ -261,7 +244,7 @@ pub(super) async fn execute_named(
         let mut ended = Vec::new();
         if resolve_children(graph, input, &mut next, definitions, &[], &mut ended)? {
             signal_child_scopes(context, &ended, &mut scopes, &mut in_flight).await;
-            context.checkpoint(&next).await?;
+            context.checkpoint(&next.snapshot()?).await?;
             checkpoint = next;
             continue;
         }
@@ -269,7 +252,7 @@ pub(super) async fn execute_named(
             return Ok(NamedOutcome::Terminal(terminal.clone()));
         }
         if let Some(result) = &checkpoint.outcome {
-            return Ok(NamedOutcome::Completed(result.clone()));
+            return Ok(NamedOutcome::Completed(D::result(result)?));
         }
         if graph
             .waiting_until(&checkpoint)
@@ -277,7 +260,7 @@ pub(super) async fn execute_named(
         {
             let mut next = checkpoint.clone();
             graph.resume_due(input, &mut next, crate::store::now_ms())?;
-            context.checkpoint(&next).await?;
+            context.checkpoint(&next.snapshot()?).await?;
             checkpoint = next;
             continue;
         }
@@ -305,21 +288,18 @@ pub(super) async fn execute_named(
                 .find(|(id, _)| outstanding.iter().any(|request| request.id == *id))
             {
                 let mut next = checkpoint.clone();
-                let ended = Registry {
-                    named: definitions.clone(),
-                }
-                .complete_request_with_ended(
-                    graph.namespace,
-                    graph.version,
-                    graph.name,
+                let ended = complete_request_with_ended(
+                    graph,
+                    definitions,
                     input,
                     &mut next,
                     &id,
                     response,
                 )?;
+                let snapshot = next.snapshot()?;
                 #[cfg(feature = "local-persistence")]
                 if let Some(store) = &context.store {
-                    store.consume_response(&context.id, &id, &next).await?;
+                    store.consume_response(&context.id, &id, &snapshot).await?;
                 }
                 #[cfg(feature = "remote-persistence")]
                 if let Some(claim) = &context.claim
@@ -330,7 +310,7 @@ pub(super) async fn execute_named(
                             &claim.worker_id,
                             claim.generation,
                             &id,
-                            &next,
+                            &snapshot,
                         )
                         .await?
                 {
@@ -346,15 +326,15 @@ pub(super) async fn execute_named(
         if tasks.is_empty() && work.is_empty() && !nested_pending(graph, &checkpoint, definitions)?
         {
             if let Some(wake) = nested_wake(graph, &checkpoint, definitions)? {
-                if !save_wait(context, &checkpoint, wake).await? {
-                    context.checkpoint(&checkpoint).await?;
+                if !context.wait_until(&checkpoint.snapshot()?, wake).await? {
+                    context.checkpoint(&checkpoint.snapshot()?).await?;
                     continue;
                 }
                 return Ok(NamedOutcome::Waiting(wake));
             }
             if !checkpoint.requests().is_empty() {
-                if !context.release_input(&checkpoint).await? {
-                    context.checkpoint(&checkpoint).await?;
+                if !context.release_input(&checkpoint.snapshot()?).await? {
+                    context.checkpoint(&checkpoint.snapshot()?).await?;
                     continue;
                 }
                 return Ok(NamedOutcome::InputPending);
@@ -410,6 +390,9 @@ pub(super) async fn execute_named(
             drop(state);
             in_flight.insert((path.clone(), activation));
             scopes.insert(key, (path.clone(), activation));
+            let child_input = child_input.clone();
+            let source = source.clone();
+            let values = values.clone();
             if let Some(call) = async_call {
                 let handle = tasks.spawn(async move {
                     let _permit = permit;
@@ -453,7 +436,7 @@ pub(super) async fn execute_named(
                 }
                 let mut next = checkpoint.clone();
                 resume_nested_pending(graph, input, &mut next, definitions)?;
-                context.checkpoint(&next).await?;
+                context.checkpoint(&next.snapshot()?).await?;
                 checkpoint = next;
                 drop(state);
                 tokio::task::yield_now().await;
@@ -512,7 +495,7 @@ pub(super) async fn execute_named(
                         continue;
                     };
                     let mut next = checkpoint.clone();
-                    let child = nested_state(&mut next, &path[..depth - 1])?
+                    let child = nested_state::<D>(&mut next, &path[..depth - 1])?
                         .children
                         .get_mut(&path[depth - 1])
                         .ok_or("missing child activation")?;
@@ -527,7 +510,7 @@ pub(super) async fn execute_named(
                             &mut in_flight,
                         )
                         .await;
-                        context.checkpoint(&next).await?;
+                        context.checkpoint(&next.snapshot()?).await?;
                         checkpoint = next;
                         continue 'drive;
                     }
@@ -538,7 +521,7 @@ pub(super) async fn execute_named(
         let mut next = checkpoint.clone();
         current_graph.complete_activation(
             &child_input,
-            nested_state(&mut next, &path)?,
+            nested_state::<D>(&mut next, &path)?,
             activation,
             result,
         )?;
@@ -550,16 +533,16 @@ pub(super) async fn execute_named(
             collect_ready(graph, input, &next, &[], definitions, &mut work)?;
             if work.is_empty() {
                 if let Some(wake) = nested_wake(graph, &next, definitions)? {
-                    if !save_wait(context, &next, wake).await? {
-                        context.checkpoint(&next).await?;
+                    if !context.wait_until(&next.snapshot()?, wake).await? {
+                        context.checkpoint(&next.snapshot()?).await?;
                         checkpoint = next;
                         continue;
                     }
                     return Ok(NamedOutcome::Waiting(wake));
                 }
                 if !next.requests().is_empty() {
-                    if !context.release_input(&next).await? {
-                        context.checkpoint(&next).await?;
+                    if !context.release_input(&next.snapshot()?).await? {
+                        context.checkpoint(&next.snapshot()?).await?;
                         checkpoint = next;
                         continue;
                     }
@@ -567,7 +550,7 @@ pub(super) async fn execute_named(
                 }
             }
         }
-        context.checkpoint(&next).await?;
+        context.checkpoint(&next.snapshot()?).await?;
         checkpoint = next;
     }
 }

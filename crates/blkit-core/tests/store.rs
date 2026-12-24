@@ -1,3 +1,5 @@
+#[path = "../../../tools/test-support/graph.rs"]
+mod fixture;
 use blkit::compiled_graph::{
     GraphDefinition, GraphLink, GraphNode, GraphNodeKind, RequestSchema, RequestType,
 };
@@ -9,7 +11,7 @@ use blkit_core as blkit;
 use serde_json::json;
 
 fn request_checkpoint() -> GraphCheckpoint {
-    let graph = GraphDefinition {
+    let graph = GraphDefinition::<fixture::Fixture> {
         namespace: "test",
         version: "1",
         name: "request",
@@ -102,7 +104,12 @@ async fn answered_request_prevents_unrelated_timed_wait_handoff() {
     let mut instance = Instance::new("job", "test", "1", "request", json!(null));
     instance.checkpoint = Some(checkpoint.clone());
     store.create(&instance).await.unwrap();
-    let engine = Engine::new(Registry::new(vec![]).unwrap(), store.clone(), 1).unwrap();
+    let engine = Engine::new(
+        Registry::new(Vec::<blkit_core::compiled_graph::Executable>::new()).unwrap(),
+        store.clone(),
+        1,
+    )
+    .unwrap();
     engine
         .respond("job", &id, json!({"proceed": true}))
         .await
@@ -381,7 +388,12 @@ async fn legacy_checkpoint_recovery_fails_without_changing_stored_work() {
     drop(store);
     let store = LocalStore::open(&path).await.unwrap();
     let before = store.get("legacy").await.unwrap().unwrap();
-    let engine = Engine::new(Registry::new(vec![]).unwrap(), store.clone(), 1).unwrap();
+    let engine = Engine::new(
+        Registry::new(Vec::<blkit_core::compiled_graph::Executable>::new()).unwrap(),
+        store.clone(),
+        1,
+    )
+    .unwrap();
     assert!(
         engine
             .recover()
@@ -408,13 +420,18 @@ async fn nested_legacy_checkpoint_recovery_preserves_parent_and_child() {
     let mut parent = serde_json::to_value(GraphCheckpoint::default()).unwrap();
     let mut child = parent.clone();
     child.as_object_mut().unwrap().remove("version");
-    parent["version"] = json!(2);
+    assert_eq!(parent["version"], json!(3));
     parent["children"] = json!({"1": {"process": "child", "input": null, "checkpoint": child}});
     let mut item = Instance::new("nested", "test", "1", "work", json!(null));
     item.checkpoint = Some(serde_json::from_value(parent).unwrap());
     store.create(&item).await.unwrap();
     let before = serde_json::to_value(store.get("nested").await.unwrap()).unwrap();
-    let engine = Engine::new(Registry::new(vec![]).unwrap(), store.clone(), 1).unwrap();
+    let engine = Engine::new(
+        Registry::new(Vec::<blkit_core::compiled_graph::Executable>::new()).unwrap(),
+        store.clone(),
+        1,
+    )
+    .unwrap();
     assert!(
         engine
             .recover()

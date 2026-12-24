@@ -262,6 +262,64 @@ fn declared_table_input_preserves_temporal_and_enum_cell_types() {
 }
 
 #[test]
+fn typed_decision_fields_survive_a_committed_checkpoint() {
+    compile_and_test_graph(
+        r#"namespace fields; version "1";
+Order = {amount: Number?};
+start_event start { output orders: List<Order>; output price: Number?; }
+decision_task produce {
+  input orders: List<Order>; input price: Number?;
+  output entries: List<Order> = items; output cost: Number? = total;
+  literal_expression items { output entries: List<Order>; expression orders; }
+  literal_expression total { output cost: Number?; expression price; }
+}
+decision_task consume {
+  input orders: List<Order>; input price: Number?;
+  output result: List<Order> = items;
+  literal_expression items { output result: List<Order>; expression orders; }
+}
+end_event done { input result: List<Order>; }
+process route {
+  flow start -> produce; flow produce -> consume; flow consume -> done;
+  bind start.orders -> produce.orders; bind start.price -> produce.price;
+  bind produce.entries -> consume.orders; bind produce.cost -> consume.price;
+  bind consume.result -> done.result;
+}"#,
+        r#"let result = produce(vec![Order { amount: None }], None).unwrap();
+let _: &Vec<Order> = &result.entries;
+let _: Option<Number> = result.cost;
+let graph = named_graph_definitions().remove(0);
+let input = serde_json::json!({"orders":[{"amount":null}], "price":null});
+let typed = (graph.decode_input)(input.clone()).unwrap();
+let mut state = graph.checkpoint(&input).unwrap();
+graph.complete(&typed, &mut state, "produce", __BlValue::Node_produce(result)).unwrap();
+let mut saved = state.snapshot().unwrap();
+let mut restored = graph.restore(&saved).unwrap();
+assert_eq!(graph.ready(&restored), ["consume"]);
+assert_eq!(graph.run(&input, &mut restored).unwrap(), input["orders"]);
+saved.completed.get_mut("Node_produce").unwrap()[0]["cost"] = serde_json::json!(false);
+let error = graph.restore(&saved).err().unwrap();
+assert!(error.contains("route") && error.contains("Node_produce") && error.contains("cost"), "{error}");
+use blkit::runtime::{Engine, Instance, LocalStore, Registry};
+let store = LocalStore::open(std::path::Path::new("invalid-recovery.db")).await.unwrap();
+let mut item = Instance::new("invalid", "fields","1","route",input);
+item.checkpoint = Some(saved);
+store.create(&item).await.unwrap();
+let before = serde_json::to_value(store.get("invalid").await.unwrap()).unwrap();
+let engine = Engine::new(Registry::new(vec![graph]).unwrap(),store.clone(),1).unwrap();
+let error = engine.recover().await.unwrap_err();
+assert!(error.contains("cost"), "{error}");
+assert_eq!(serde_json::to_value(store.get("invalid").await.unwrap()).unwrap(),before);"#,
+    );
+}
+
+#[test]
+fn minimal_reference_rust_example_compiles() {
+    let example = include_str!("../../../docs/reference.md").split("```rust\n").nth(1).unwrap().split("```").next().unwrap();
+    compile_and_test_graph(include_str!("../../../examples/minimal.bl"), &format!("fn example() -> Result<(), String> {{ {example} Ok(()) }} example().unwrap();"));
+}
+
+#[test]
 fn declared_table_graph_ports_check_json_before_routing() {
     compile_and_test_graph(
         r#"namespace tables; version "1";
@@ -275,6 +333,9 @@ let valid = serde_json::json!({"columns":["id","price"],"rows":[{"id":1,"price":
 let input = serde_json::json!({"data":valid.clone()});
 let mut state = graph.checkpoint(&input).unwrap();
 assert_eq!(graph.run(&input, &mut state).unwrap(), valid);
+let mut saved = state.snapshot().unwrap();
+saved.completed.get_mut("Node_echo").unwrap()[0]["rows"][0]["price"] = serde_json::json!("invalid");
+assert!(graph.restore(&saved).is_err());
 for data in [serde_json::json!({"columns":["id","price"],"rows":[{"id":null,"price":1}]}),serde_json::json!({"columns":["id","price"],"rows":[{"id":1,"price":"wrong"}]}),serde_json::json!({"columns":["price","id"],"rows":[]})] { assert!((graph.decode_input)(serde_json::json!({"data":data})).is_err()); }"###,
     );
 }
@@ -304,7 +365,7 @@ for data in [serde_json::json!([{"rate":1}]), serde_json::json!({"columns":["rat
 
 #[test]
 fn direct_source_compiles_with_core_without_transpiler_dependency() {
-    let source = "namespace orders; version \"1\"; start_event start { output value: Number; } end_event done { input result: Number; } process route { flow start -> done; bind start.value -> done.result; }";
+    let source = include_str!("../../../examples/minimal.bl");
     let generated = transpile(source).unwrap();
     assert!(
         generated.contains("blkit_core::compiled_graph"),
@@ -324,7 +385,7 @@ fn direct_source_compiles_with_core_without_transpiler_dependency() {
         ),
     )
     .unwrap();
-    fs::write(directory.join("src/lib.rs"), generated).unwrap();
+    fs::write(directory.join("src/lib.rs"), &generated).unwrap();
     let output = test_cargo::disposable()
         .args(["check", "--offline", "--manifest-path"])
         .arg(directory.join("Cargo.toml"))
@@ -338,6 +399,20 @@ fn direct_source_compiles_with_core_without_transpiler_dependency() {
             String::from_utf8_lossy(&output.stderr)
         );
     }
+    // Break a generated binding after BL validation. Rust must still reject the call.
+    let broken = generated.replace("self::calculate(input_0)", "self::calculate(true)");
+    assert_ne!(generated, broken);
+    fs::write(directory.join("src/lib.rs"), broken).unwrap();
+    let output = test_cargo::disposable()
+        .args(["check", "--offline", "--manifest-path"])
+        .arg(directory.join("Cargo.toml"))
+        .output()
+        .unwrap();
+    let errors = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        !output.status.success() && errors.contains("E0308") && errors.contains("bool"),
+        "{errors}"
+    );
     temp.close().unwrap();
 }
 
@@ -2290,6 +2365,78 @@ decision_task amount { input order: Order; output result: Number = value; litera
 
 batch! { subprocesses_batch;
 #[test]
+fn record_and_boolean_outputs_route_to_recovered_children() {
+    compile_and_test_graph(
+        r#"namespace orders; version "1";
+Order = {amount: Number};
+start_event start { output order: Order; }
+decision_task inspect {
+  input order: Order;
+  output pass: Bool = positive; output checked: Order = copy;
+  literal_expression positive { output result: Bool; expression order.amount > 0; }
+  literal_expression copy { output result: Order; expression order; }
+}
+xor_split choice {}
+xor_join joined { split choice; input value: Order; output result: Order; }
+input_request review { prompt "Confirm?"; output ok: Bool; }
+decision_task fallback { input order: Order; output result: Order = copy; literal_expression copy { output result: Order; expression order; } }
+end_event done { input result: Order; }
+subprocess called { process child; input order: Order; output result: Order; }
+process child { flow start -> review; flow review -> done; bind start.order -> done.result; }
+process parent {
+  flow start -> inspect; flow inspect -> choice;
+  flow choice -> called when inspect.pass; flow choice -> fallback else;
+  flow called -> joined; flow fallback -> joined; flow joined -> done;
+  bind start.order -> inspect.order; bind inspect.checked -> called.order;
+  bind inspect.checked -> fallback.order;
+  bind called.result -> joined.value; bind fallback.result -> joined.value;
+  bind joined.result -> done.result;
+}"#,
+        r#"use blkit::runtime::{Engine, LocalStore, Registry};
+let result = inspect(Order { amount: Number::ONE }).unwrap();
+let _: bool = result.pass;
+let _: Order = result.checked;
+let path = std::path::Path::new("typed-restart.db");
+let store = LocalStore::open(path).await.unwrap();
+let engine = Engine::new(Registry::new(named_graph_definitions()).unwrap(), store, 2).unwrap();
+let mut jobs = Vec::new();
+for amount in ["1","2"] {
+    let order = serde_json::json!({"amount":amount});
+    let id = engine.start("orders","1","parent",serde_json::json!({"order":order})).await.unwrap();
+    jobs.push((id, order));
+}
+tokio::time::timeout(std::time::Duration::from_secs(5), async {
+    for (id, _) in &jobs {
+        while engine.status(id).await.unwrap().unwrap().status != "waiting-for-input" {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    }
+}).await.unwrap();
+drop(engine);
+let store = LocalStore::open(path).await.unwrap();
+let mut graphs = named_graph_definitions();
+let parent = graphs.iter_mut().find(|graph| graph.name=="parent").unwrap();
+parent.nodes.iter_mut().find(|node| node.name=="inspect").unwrap().kind =
+    blkit::compiled_graph::GraphNodeKind::Task(std::sync::Arc::new(|_,_| Err("committed task replayed".into())));
+let engine = Engine::new(Registry::new(graphs).unwrap(), store, 2).unwrap();
+engine.recover().await.unwrap();
+for (id, expected) in jobs.into_iter().rev() {
+    let request = engine.status(&id).await.unwrap().unwrap().checkpoint.unwrap().requests().remove(0);
+    assert!(engine.respond(&id,&request.id,serde_json::json!({"ok":1})).await.is_err());
+    engine.respond(&id,&request.id,serde_json::json!({"ok":true})).await.unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            let item = engine.status(&id).await.unwrap().unwrap();
+            assert_ne!(item.status,"failed", "{:?}",item.error);
+            if item.status=="completed" {assert_eq!(item.result.as_ref(), Some(&expected)); break;}
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    }).await.unwrap();
+}"#,
+    );
+}
+
+#[test]
 fn generated_subprocess_calls_registered_typed_child() {
     compile_and_test_graph(
         r#"namespace orders;
@@ -2335,7 +2482,7 @@ start_event start { output input: DateTime; }
 end_event done { input result: DateTime; }
 pause_until wait { input at: DateTime; }
 process later { flow start -> wait; flow wait -> done; bind start.input -> wait.at; bind start.input -> done.result; }"#,
-        "let graph = named_graph_definitions().remove(0); let input = serde_json::json!({\"input\":\"2026-10-02T09:30:00+02:00\"}); let mut state = graph.checkpoint(&input).unwrap(); assert!(graph.waiting_until(&state).is_some()); graph.resume_due(&input, &mut state, i64::MAX).unwrap(); assert_eq!(state.outcome, Some(serde_json::json!(\"2026-10-02T09:30:00+02:00\")));",
+        "let graph = named_graph_definitions().remove(0); let input = serde_json::json!({\"input\":\"2026-10-02T09:30:00+02:00\"}); let mut state = graph.checkpoint(&input).unwrap(); let wake = graph.waiting_until(&state).unwrap(); let mut state = graph.restore(&state.snapshot().unwrap()).unwrap(); assert_eq!(graph.waiting_until(&state),Some(wake)); graph.resume_due(&(graph.decode_input)(input.clone()).unwrap(), &mut state, i64::MAX).unwrap(); assert_eq!(graph.run(&input,&mut state).unwrap(), serde_json::json!(\"2026-10-02T09:30:00+02:00\"));",
     );
 }
 
@@ -2402,6 +2549,7 @@ process route {
         r#"let graph = named_graph_definitions().remove(0);
            let input = serde_json::json!({});
            let mut state = graph.checkpoint(&input).unwrap();
+           let mut state = graph.restore(&state.snapshot().unwrap()).unwrap();
            let id = match graph.ready_activations(&state).as_slice() { [(id, "review")] => *id, _ => panic!("request was not activated") };
            let blkit::compiled_graph::GraphNodeKind::InputRequest { prompt, schema, decode_response } = &graph.nodes.iter().find(|node| node.name == "review").unwrap().kind else { panic!("missing request node") };
            assert_eq!(*prompt, "Approve?");
@@ -2409,11 +2557,11 @@ process route {
            for invalid in [serde_json::json!({"approved":"true", "comment":"ok"}), serde_json::json!({"approved":true}), serde_json::json!({"approved":true, "comment":"ok", "extra":0})] {
                assert!(decode_response(invalid).is_err());
            }
-           let response = decode_response(serde_json::json!({"approved":true, "comment":"ok"})).unwrap();
-           assert_eq!(response, serde_json::json!({"approved":true, "comment":"ok"}));
+           let response = serde_json::json!({"approved":true, "comment":"ok"});
+           let __BlValue::Node_review(reply) = decode_response(response.clone()).unwrap() else {panic!("wrong reply type")}; assert_eq!(serde_json::to_value(reply).unwrap(),response);
            assert!(graph.run(&input, &mut state).is_err(), "request must not execute as a task");
-           graph.complete_request(&input, &mut state, &id.to_string(), response).unwrap();
-           assert_eq!(state.outcome, Some(serde_json::json!(true)));
+           graph.complete_request(&(graph.decode_input)(input.clone()).unwrap(), &mut state, &id.to_string(), response).unwrap();
+           assert_eq!(graph.run(&input,&mut state).unwrap(),serde_json::json!(true));
         "#,
     );
 }
@@ -2433,14 +2581,14 @@ for data in [r#"{"columns":["rate"],"rows":[{"rate":0.12345678901234567890123456
     let input = serde_json::json!({});
     let mut state = graph.checkpoint(&input).unwrap();
     let id = graph.ready_activations(&state)[0].0;
-    graph.complete_request(&input, &mut state, &id.to_string(), serde_json::json!({"data":data.clone()})).unwrap();
-    assert_eq!(state.outcome, Some(data));
+    graph.complete_request(&(graph.decode_input)(input.clone()).unwrap(), &mut state, &id.to_string(), serde_json::json!({"data":data.clone()})).unwrap();
+    assert_eq!(graph.run(&input,&mut state).unwrap(),data);
 }
 let input = serde_json::json!({});
 let mut state = graph.checkpoint(&input).unwrap();
 let id = graph.ready_activations(&state)[0].0;
 for data in [serde_json::json!([{"rate":1}]), serde_json::json!({}), serde_json::json!({"columns":["rate"],"rows":[],"extra":true}), serde_json::json!({"columns":["rate"],"rows":[{"other":1}]}), serde_json::json!({"columns":["rate"],"rows":[{"rate":null}]})] {
-    assert!(graph.complete_request(&input, &mut state, &id.to_string(), serde_json::json!({"data":data})).is_err());
+    assert!(graph.complete_request(&(graph.decode_input)(input.clone()).unwrap(), &mut state, &id.to_string(), serde_json::json!({"data":data})).is_err());
     assert_eq!(graph.ready_activations(&state), vec![(id, "review")]);
 }"###,
     );
@@ -2469,9 +2617,9 @@ process route {
                let mut state = graph.checkpoint(&input).unwrap();
                let id = graph.ready_activations(&state)[0].0;
                let blkit::compiled_graph::GraphNodeKind::InputRequest { decode_response, .. } = &graph.nodes.iter().find(|node| node.name == "review").unwrap().kind else { panic!("missing request") };
-               let response = decode_response(serde_json::json!({"approved":approved})).unwrap();
-               graph.complete_request(&input, &mut state, &id.to_string(), response).unwrap();
-               assert_eq!(state.outcome, Some(serde_json::json!(true)));
+               let response=serde_json::json!({"approved":approved}); assert!(decode_response(response.clone()).is_ok());
+               graph.complete_request(&(graph.decode_input)(input.clone()).unwrap(), &mut state, &id.to_string(), response).unwrap();
+               assert_eq!(graph.run(&input,&mut state).unwrap(),serde_json::json!(true));
            }"#,
     );
 }
@@ -2500,7 +2648,7 @@ process route { flow start -> review; flow review -> done; bind review.order -> 
            assert_eq!(serde_json::from_value::<blkit::compiled_graph::RequestSchema>(expected).unwrap(), *schema);
            let valid = serde_json::json!({"order":{"details":{"amount":"12.50","due":"2025-01-01T12:00:00Z","tags":{"ok":[true,false]}},"children":[]},"decision":"approved","entries":[{"key":"fee","value":"2"}]});
            assert!(schema.validate_response(&valid).is_ok());
-           assert_eq!(decode_response(valid.clone()).unwrap(), valid);
+           let __BlValue::Node_review(reply)=decode_response(valid.clone()).unwrap() else {panic!("wrong reply type")}; assert_eq!(serde_json::to_value(reply).unwrap(),valid);
            let mut extra_entry = valid.clone();
            extra_entry["entries"][0]["extra"] = serde_json::json!(0);
            assert!(decode_response(extra_entry.clone()).is_err(), "generated DictionaryEntry must reject nested extras");
@@ -2870,6 +3018,93 @@ process route {
 }
 
 #[test]
+fn option_record_does_not_shadow_generated_types() {
+    compile_and_test_graph(r#"namespace checks; version "1";
+Option = {total: Number?};
+start_event start { output data: Option; }
+decision_task echo { input item: Option; output result: Option = value; literal_expression value { output result: Option; expression item; } }
+end_event done { input result: Option; }
+process check { flow start -> echo; flow echo -> done; bind start.data -> echo.item; bind echo.result -> done.result; }"#,
+r#"let graph = named_graph_definitions().remove(0);
+let input=serde_json::json!({"data":{"total":null}});
+let mut state=graph.checkpoint(&input).unwrap();
+assert_eq!(graph.run(&input,&mut state).unwrap(),input["data"]);"#);
+}
+
+#[test]
+fn subprocess_checks_dynamic_start_values() {
+    compile_and_test_graph(r#"namespace checks; version "1";
+start_event start {}
+start_event nested { output data: Value; }
+input_request ask { prompt "Data"; output data: Value; }
+subprocess call_child { process child; input data: Value; output result: Value; }
+end_event done { input result: Value; }
+process child { flow nested -> done; bind nested.data -> done.result; }
+process parent { flow start -> ask; flow ask -> call_child; flow call_child -> done; bind ask.data -> call_child.data; bind call_child.result -> done.result; }"#,
+r#"let graphs = named_graph_definitions();
+let graph = graphs.iter().find(|g|g.name=="parent").unwrap();
+let input = serde_json::json!({});
+let typed = (graph.decode_input)(input.clone()).unwrap();
+let mut state = graph.checkpoint(&input).unwrap();
+let request = state.requests().remove(0);
+let data = serde_json::json!({"data":{"item":[null]}});
+assert!(graphs.iter().find(|g|g.name=="child").unwrap().checkpoint(&data).is_err());
+graph.complete_request(&typed, &mut state, &request.id, data).unwrap();
+let blkit::compiled_graph::GraphNodeKind::Subprocess {input:bind,..} = &graph.nodes.iter().find(|n|n.name=="call_child").unwrap().kind else {panic!()};
+assert!(bind(&typed,&state.completed).is_err());"#);
+}
+
+#[test]
+fn record_literals_in_batch_and_loop_routes() {
+    compile_and_test_graph(r#"namespace checks; version "1";
+Order = {total: Number};
+start_event start { output item: Order; output items: List<Order>; }
+decision_task echo { input order: Order; output result: Order = value; literal_expression value { output result: Order; expression order; } }
+end_event list_done { input result: List<Order>; }
+end_event done { input result: Order; }
+process batch { multi_instance echo each [{total: 1}] parallel; flow start -> echo; flow echo -> list_done; bind start.items -> echo.order; bind echo.result -> list_done.result; }
+process single { repeat_pre echo while false initial {total: 2} max_iterations 2; flow start -> echo; flow echo -> done; bind start.item -> echo.order; bind echo.result -> done.result; }"#,
+r#"let input=serde_json::json!({"item":{"total":"0"},"items":[]});
+for graph in named_graph_definitions() {
+    let mut state=graph.checkpoint(&input).unwrap();
+    let expected=if graph.name=="batch"{serde_json::json!([{"total":"1"}])}else{serde_json::json!({"total":"2"})};
+    assert_eq!(graph.run(&input,&mut state).unwrap(),expected);
+}"#);
+}
+
+#[test]
+fn heterogeneous_join_restores_the_first_branch() {
+    compile_and_test_graph(r#"namespace routes; version "1";
+Pair = {left: Number, right: Bool};
+start_event start { output amount: Number; output flag: Bool; }
+end_event done { input result: Pair; }
+and_split fork {}
+and_join both { split fork; input left: Number; input right: Bool; output result: Pair; }
+decision_task high { input amount: Number; output result: Number = value; literal_expression value { output result: Number; expression amount; } }
+decision_task low { input flag: Bool; output result: Bool = value; literal_expression value { output result: Bool; expression flag; } }
+process parallel {
+  flow start -> fork; flow fork -> high as left; flow fork -> low as right;
+  flow high -> both; flow low -> both; flow both -> done;
+  bind start.amount -> high.amount; bind start.flag -> low.flag;
+  bind high.result -> both.left; bind low.result -> both.right; bind both.result -> done.result;
+}"#, r#"let graph = named_graph_definitions().remove(0);
+let input = serde_json::json!({"amount":"2","flag":true});
+let typed = (graph.decode_input)(input.clone()).unwrap();
+let mut state = graph.checkpoint(&input).unwrap();
+graph.complete(&typed, &mut state, "low", __BlValue::Node_low(true)).unwrap();
+let saved = serde_json::to_value(&state).unwrap();
+for (field, value) in [(1,serde_json::json!({"Part_0_both":"2"})),(0,serde_json::json!(999))] {
+    let mut bad = saved.clone();
+    bad["route_progress"]["both#1"][0][field] = value;
+    if field == 0 { bad["selected"]["fork#1"][1] = serde_json::json!(999); }
+    assert!(graph.restore(&serde_json::from_value(bad).unwrap()).is_err());
+}
+let mut restored = graph.restore(&state.snapshot().unwrap()).unwrap();
+assert_eq!(graph.ready(&restored), ["high"]);
+assert_eq!(graph.run(&input, &mut restored).unwrap(), serde_json::json!({"left":"2","right":true}));"#);
+}
+
+#[test]
 fn braced_and_or_routes_join_activated_branches_in_order() {
     let source = r#"namespace routes;
 version "1";
@@ -2916,7 +3151,11 @@ process optional {
 }"#;
     compile_and_test_graph(
         source,
-        r#"let graphs = named_graph_definitions(); let parallel = graphs.iter().find(|graph| graph.name == "parallel").unwrap(); let optional = graphs.iter().find(|graph| graph.name == "optional").unwrap(); let run = |graph: &blkit::compiled_graph::GraphDefinition, amount: &str| { let input = serde_json::json!({"amount":amount}); let mut state = graph.checkpoint(&input).unwrap(); graph.run(&input, &mut state).unwrap() }; assert_eq!(run(parallel, "120"), serde_json::json!({"left":"120","right":"2"})); assert_eq!(run(optional, "120"), serde_json::json!(["120","2"])); assert_eq!(run(optional, "10"), serde_json::json!(["2"])); assert_eq!(run(optional, "2"), serde_json::json!(["0"]));"#,
+        r#"let graphs = named_graph_definitions(); let parallel = graphs.iter().find(|graph| graph.name == "parallel").unwrap(); let optional = graphs.iter().find(|graph| graph.name == "optional").unwrap(); let run = |graph: &blkit::compiled_graph::GraphDefinition<__BlData>, amount: &str| { let input = serde_json::json!({"amount":amount}); let mut state = graph.checkpoint(&input).unwrap(); graph.run(&input, &mut state).unwrap() }; let input = serde_json::json!({"amount":"120"});
+let mut live = parallel.checkpoint(&input).unwrap();
+parallel.run(&input, &mut live).unwrap();
+assert!(optional.run(&input, &mut live).is_err());
+assert_eq!(run(parallel, "120"), serde_json::json!({"left":"120","right":"2"})); assert_eq!(run(optional, "120"), serde_json::json!(["120","2"])); assert_eq!(run(optional, "10"), serde_json::json!(["2"])); assert_eq!(run(optional, "2"), serde_json::json!(["0"]));"#,
     );
     let crossed = source
         .replace(
@@ -3015,7 +3254,7 @@ process pause {
 process error { flow start -> failure; }
 process cancel { flow start -> stopped; }
 process terminate { flow start -> halted; }"#,
-        r#"let graphs = named_graph_definitions(); let wait = graphs.iter().find(|graph| graph.name == "pause").unwrap(); assert_eq!(wait.retry.as_ref().unwrap().max_retries, 2); assert_eq!(wait.deadline.as_ref().unwrap().duration.as_secs(), 20); let input = serde_json::json!({"amount":"7","until":"2020-01-01T00:00:00Z"}); let mut state = wait.checkpoint(&input).unwrap(); let first = wait.waiting_until(&state).unwrap(); wait.resume_due(&input, &mut state, first).unwrap(); let second = wait.waiting_until(&state).unwrap(); wait.resume_due(&input, &mut state, second).unwrap(); assert_eq!(wait.run(&input, &mut state).unwrap(), serde_json::json!("7")); for (name, terminal) in [("error", "failure"), ("cancel", "stopped"), ("terminate", "halted")] { let graph = graphs.iter().find(|graph| graph.name == name).unwrap(); let mut state = graph.checkpoint(&input).unwrap(); assert!(graph.run(&input, &mut state).unwrap_err().contains(terminal)); }"#,
+        r#"let graphs = named_graph_definitions(); let wait = graphs.iter().find(|graph| graph.name == "pause").unwrap(); assert_eq!(wait.retry.as_ref().unwrap().max_retries, 2); assert_eq!(wait.deadline.as_ref().unwrap().duration.as_secs(), 20); let input = serde_json::json!({"amount":"7","until":"2020-01-01T00:00:00Z"}); let mut state = wait.checkpoint(&input).unwrap(); let first = wait.waiting_until(&state).unwrap(); wait.resume_due(&(wait.decode_input)(input.clone()).unwrap(), &mut state, first).unwrap(); let second = wait.waiting_until(&state).unwrap(); wait.resume_due(&(wait.decode_input)(input.clone()).unwrap(), &mut state, second).unwrap(); assert_eq!(wait.run(&input, &mut state).unwrap(), serde_json::json!("7")); for (name, terminal) in [("error", "failure"), ("cancel", "stopped"), ("terminate", "halted")] { let graph = graphs.iter().find(|graph| graph.name == name).unwrap(); let mut state = graph.checkpoint(&input).unwrap(); assert!(graph.run(&input, &mut state).unwrap_err().contains(terminal)); }"#,
     );
 }
 
@@ -3100,6 +3339,31 @@ process pre { repeat_pre echo while echo.result < 3 initial 7 max_iterations 2; 
 }
 
 #[test]
+fn batch_routes_read_the_collected_list_and_select_an_end() {
+    compile_and_test_graph(
+        r#"namespace branches; version "1";
+start_event start { output amounts: List<Number>; output fallback: List<Number>; }
+end_event found { input result: List<Number>; }
+end_event empty { input result: List<Number>; }
+xor_split choice {}
+decision_task echo { input amount: Number; output result: Number = value; literal_expression value { output result: Number; expression amount; } }
+process route {
+  multi_instance echo each start.amounts parallel;
+  flow start -> echo; flow echo -> choice;
+  flow choice -> found when count(echo.result) > 0; flow choice -> empty else;
+  bind start.amounts -> echo.amount; bind echo.result -> found.result; bind start.fallback -> empty.result;
+}"#,
+        r#"let graph = named_graph_definitions().remove(0);
+for (amounts,expected) in [(serde_json::json!([]),serde_json::json!(["0"])),(serde_json::json!(["2"]),serde_json::json!(["2"]))] {
+    let input=serde_json::json!({"amounts":amounts,"fallback":["0"]});
+    let mut state=graph.checkpoint(&input).unwrap();
+    assert_eq!(graph.run(&input,&mut state).unwrap(),expected);
+    assert!(graph.restore(&state.snapshot().unwrap()).is_ok());
+}"#,
+    );
+}
+
+#[test]
 fn braced_decision_task_multi_instance_supports_sequential_and_parallel() {
     compile_and_test_graph(
         r#"namespace loops;
@@ -3109,7 +3373,27 @@ end_event done { input result: List<Number>; }
 decision_task echo { input amount: Number; output result: Number = value; literal_expression value { output result: Number; expression amount; } }
 process sequential { multi_instance echo each start.amounts sequential; flow start -> echo; flow echo -> done; bind start.amounts -> echo.amount; bind echo.result -> done.result; }
 process parallel { multi_instance echo each start.amounts parallel; flow start -> echo; flow echo -> done; bind start.amounts -> echo.amount; bind echo.result -> done.result; }"#,
-        r#"let graphs = named_graph_definitions(); let input = serde_json::json!({"amounts":["1","2"]}); for (name, ready) in [("sequential",1), ("parallel",2)] { let graph = graphs.iter().find(|graph| graph.name == name).unwrap(); let mut state = graph.checkpoint(&input).unwrap(); assert_eq!(graph.ready(&state).len(), ready); assert_eq!(graph.run(&input, &mut state).unwrap(), serde_json::json!(["1","2"])); }"#,
+        r#"let graphs = named_graph_definitions(); let input = serde_json::json!({"amounts":["1","2"]}); for (name, ready) in [("sequential",1), ("parallel",2)] { let graph = graphs.iter().find(|graph| graph.name == name).unwrap(); let mut state = graph.checkpoint(&input).unwrap(); assert_eq!(graph.ready(&state).len(), ready);
+let typed = (graph.decode_input)(input.clone()).unwrap();
+let id = graph.ready_activations(&state).last().unwrap().0;
+graph.complete_activation(&typed, &mut state, id, __BlValue::Node_echo(Number::from(ready as u32))).unwrap();
+let saved = state.snapshot().unwrap();
+let mut invalid = serde_json::to_value(&saved).unwrap();
+let mut replay = invalid.clone();
+replay["ready"][0]["item_index"] = serde_json::json!(ready - 1);
+assert!(graph.restore(&serde_json::from_value(replay).unwrap()).is_err());
+let mut duplicate = invalid.clone();
+let mut token = duplicate["ready"][0].clone();
+token["id"] = serde_json::json!(99);
+duplicate["ready"].as_array_mut().unwrap().push(token);
+assert!(graph.restore(&serde_json::from_value(duplicate).unwrap()).is_err());
+invalid["ready"][0]["item"] = serde_json::json!({"Node_echo":"1"});
+assert!(graph.restore(&serde_json::from_value(invalid).unwrap()).is_err());
+let mut restored = graph.restore(&saved).unwrap();
+assert_eq!(graph.run(&input, &mut restored).unwrap(), serde_json::json!(["1","2"]));
+let empty = serde_json::json!({"amounts":[]});
+let mut state = graph.checkpoint(&empty).unwrap();
+assert_eq!(graph.run(&empty, &mut state).unwrap(), serde_json::json!([])); }"#,
     );
 }
 
@@ -4669,7 +4953,7 @@ process route { flow start -> review; flow review -> done; bind review.order -> 
 let blkit::compiled_graph::GraphNodeKind::InputRequest { schema, decode_response, .. } = &graph.nodes.iter().find(|n| n.name == "review").unwrap().kind else { panic!("missing request") };
 for good in [serde_json::json!({"order":{"id":"1","price":null}}), serde_json::json!({"order":{"id":"1","price":"20"}})] {
     assert!(schema.validate_response(&good).is_ok());
-    assert_eq!(decode_response(good.clone()).unwrap(), good);
+    let __BlValue::Node_review(reply)=decode_response(good.clone()).unwrap() else {panic!("wrong reply type")}; assert_eq!(serde_json::to_value(reply).unwrap(),good);
 }
 for bad in [serde_json::json!({"order":{"id":"1"}}), serde_json::json!({"order":{"id":null,"price":null}}), serde_json::json!({"order":{"id":"1","price":false}}), serde_json::json!({"order":{"id":"1","price":"bad"}})] {
     assert!(schema.validate_response(&bad).is_err(), "API accepted {bad}");

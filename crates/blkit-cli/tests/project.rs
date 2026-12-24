@@ -946,17 +946,18 @@ async fn generated_remote_role_pool_budgets_are_bounded_independently() {
         let worker_active = binary != "orders-api";
         let app = format!("pool_{}", NEXT.fetch_add(1, Ordering::Relaxed));
         if worker_active {
-            let lib = root.join(".blkit/src/lib.rs");
+            let lib = root.join(".blkit/src/scope_0.rs");
             let generated = fs::read_to_string(&lib).unwrap();
             fs::write(&lib, format!("{}\n{}", generated.replacen("pub fn named_graph_definitions()", "fn compiled_graph_definitions()", 1), r#"
-pub fn named_graph_definitions() -> Vec<blkit_core::compiled_graph::GraphDefinition> {
+pub fn named_graph_definitions() -> Vec<blkit_core::compiled_graph::GraphDefinition<__BlData>> {
     let mut graphs = compiled_graph_definitions();
     let task = graphs[0].nodes.iter_mut().find(|node| node.name == "echo").unwrap();
     task.kind = blkit_core::compiled_graph::GraphNodeKind::Task(std::sync::Arc::new(|input, _| {
+        let __BlValue::Start_start(start)=input else {panic!("invalid start")};
         let gate = std::path::PathBuf::from(std::env::var("BLKIT_TEST_GATE_DIR").unwrap());
-        std::fs::write(gate.join(format!("entered-{}", input["input"].as_str().unwrap())), "").unwrap();
+        std::fs::write(gate.join(format!("entered-{}", start.input)), "").unwrap();
         while !gate.join("release").exists() { std::thread::sleep(std::time::Duration::from_millis(10)); }
-        Ok(input["input"].clone())
+        Ok(__BlValue::Node_echo(start.input))
     }));
     graphs
 }"#)).unwrap();
@@ -1539,7 +1540,7 @@ async fn generated_remote_workers_drain_active_claims_without_claiming_backlog()
             .unwrap()
             .transpile()
             .unwrap();
-        let lib = root.join(".blkit/src/lib.rs");
+        let lib = root.join(".blkit/src/scope_0.rs");
         let generated = fs::read_to_string(&lib).unwrap();
         assert!(generated.contains("pub fn named_graph_definitions()"));
         // Instrument only the generated fixture's task so the real binary can be drained mid-claim.
@@ -1548,17 +1549,18 @@ async fn generated_remote_workers_drain_active_claims_without_claiming_backlog()
             format!(
                 "{}\n{}",
                 generated.replacen("pub fn named_graph_definitions()", "fn compiled_graph_definitions()", 1),
-                r#"pub fn named_graph_definitions() -> Vec<blkit_core::compiled_graph::GraphDefinition> {
+                r#"pub fn named_graph_definitions() -> Vec<blkit_core::compiled_graph::GraphDefinition<__BlData>> {
     let mut graphs = compiled_graph_definitions();
     let task = graphs[0].nodes.iter_mut().find(|node| node.name == "echo").unwrap();
     task.kind = blkit_core::compiled_graph::GraphNodeKind::Task(std::sync::Arc::new(|input, _| {
+        let __BlValue::Start_start(start)=input else {panic!("invalid start")};
         let gate = std::path::PathBuf::from(std::env::var("BLKIT_TEST_GATE_DIR").unwrap());
-        let name = if input["input"] == "1" { "slow" } else { "fast" };
+        let name = if start.input == Number::ONE { "slow" } else { "fast" };
         std::fs::write(gate.join(format!("{name}-entered")), "").unwrap();
         while !gate.join(format!("{name}-release")).exists() {
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
-        Ok(input["input"].clone())
+        Ok(__BlValue::Node_echo(start.input))
     }));
     graphs
 }"#
@@ -2124,7 +2126,7 @@ fn project_builds_a_reusable_library_from_multiple_scopes_and_cross_file_tasks()
     let consumer = root.join("consumer");
     fs::create_dir_all(consumer.join("src")).unwrap();
     fs::write(consumer.join("Cargo.toml"), format!("[package]\nname = \"consumer\"\nversion = \"0.0.0\"\nedition = \"2024\"\n[dependencies]\norders = {{ path = {:?} }}\nserde_json = \"1\"\n", root.join(".blkit").to_str().unwrap())).unwrap();
-    fs::write(consumer.join("src/lib.rs"), "#[test] fn imported_processes_run() { let defs = orders::named_graph_definitions(); assert_eq!(defs.len(), 2); let graph = defs.into_iter().find(|d| d.version == \"1\").unwrap(); let input = serde_json::json!({\"input\": {\"value\": \"2\"}}); let mut checkpoint = graph.checkpoint(&input).unwrap(); assert_eq!(graph.run(&input, &mut checkpoint).unwrap(), serde_json::json!({\"value\":\"2\"})); }\n").unwrap();
+    fs::write(consumer.join("src/lib.rs"), "#[test] fn imported_processes_run() { let defs = orders::named_graph_definitions(); assert_eq!(defs.len(), 2); let graph = defs.into_iter().find(|d| d.version() == \"1\").unwrap(); let input = serde_json::json!({\"input\": {\"value\": \"2\"}}); let mut checkpoint = graph.checkpoint(&input).unwrap(); assert_eq!(graph.run(&input, &mut checkpoint).unwrap(), serde_json::json!({\"value\":\"2\"})); }\n").unwrap();
     let output = test_cargo::disposable()
         .args(["test", "--offline", "--manifest-path"])
         .arg(consumer.join("Cargo.toml"))
@@ -2705,15 +2707,10 @@ fn project_server_executes_compiled_process_over_loopback_rest() {
 #[tokio::test]
 async fn project_worker_binary_claims_only_its_compiled_process_version() {
     let (_cloud, endpoint) = seaweed::start().await;
-    use blkit_core::{
-        compiled_graph::{GraphDefinition, GraphLink, GraphNode, GraphNodeKind},
-        postgres_store::PostgresStore,
-        runtime::Instance,
-    };
+    use blkit_core::{postgres_store::PostgresStore, runtime::Instance};
     use serde_json::json;
     use std::{
         process::{Command, Stdio},
-        sync::Arc,
         time::Duration,
     };
     use testcontainers_modules::{
@@ -2750,49 +2747,8 @@ async fn project_worker_binary_claims_only_its_compiled_process_version() {
         PostgresStore::connect_with_options(&url, 4, &postgres_fixture::plaintext_options())
             .await
             .unwrap();
-    let graph = GraphDefinition {
-        namespace: "orders",
-        version: "1",
-        name: "route",
-        retry: None,
-        deadline: None,
-        decode_input: Box::new(Ok),
-        nodes: vec![
-            GraphNode {
-                name: "start",
-                kind: GraphNodeKind::Start,
-            },
-            GraphNode {
-                name: "echo",
-                kind: GraphNodeKind::Task(Arc::new(|input, _| Ok(input["input"].clone()))),
-            },
-            GraphNode {
-                name: "done",
-                kind: GraphNodeKind::End,
-            },
-        ],
-        links: vec![
-            GraphLink {
-                source: "start",
-                target: "echo",
-                value: None,
-                condition: None,
-                fallback: false,
-                label: None,
-            },
-            GraphLink {
-                source: "echo",
-                target: "done",
-                value: Some(Arc::new(|_, values| Ok(values["echo"].clone()))),
-                condition: None,
-                fallback: false,
-                label: None,
-            },
-        ],
-    };
     for (id, version) in [("matched", "1"), ("other-version", "2")] {
-        let mut item = Instance::new(id, "orders", version, "route", json!({"input":"7"}));
-        item.checkpoint = Some(graph.checkpoint(&item.input).unwrap());
+        let item = Instance::new(id, "orders", version, "route", json!({"input":"7"}));
         store.create(&item).await.unwrap();
     }
     let mut command = Command::new(binary);

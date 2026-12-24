@@ -1,3 +1,5 @@
+#[path = "../../../tools/test-support/graph.rs"]
+mod fixture;
 use std::{sync::Arc, time::Duration};
 
 use blkit_cli::postgres_admin::{Preparation, prepare_database};
@@ -54,8 +56,11 @@ async fn stores(db: &Database) -> (PostgresStore, PostgresStore) {
     (stores.pop().unwrap(), worker)
 }
 
-fn graph(name: &'static str, middle: GraphNodeKind) -> GraphDefinition {
-    GraphDefinition {
+fn graph(
+    name: &'static str,
+    middle: GraphNodeKind<fixture::Fixture>,
+) -> GraphDefinition<fixture::Fixture> {
+    GraphDefinition::<fixture::Fixture> {
         namespace: "roles",
         version: "1",
         name,
@@ -110,7 +115,7 @@ fn graph(name: &'static str, middle: GraphNodeKind) -> GraphDefinition {
     }
 }
 
-fn task_graph() -> GraphDefinition {
+fn task_graph() -> GraphDefinition<fixture::Fixture> {
     graph(
         "task",
         GraphNodeKind::Task(Arc::new(|_, _| Ok(serde_json::json!(42)))),
@@ -216,7 +221,7 @@ async fn concurrent_conflicting_advertisements_roll_back_worker_and_capabilities
     );
 }
 
-fn review_graph() -> GraphDefinition {
+fn review_graph() -> GraphDefinition<fixture::Fixture> {
     graph(
         "review",
         GraphNodeKind::InputRequest {

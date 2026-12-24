@@ -8,6 +8,8 @@
 #[path = "../../blkit-cli/tests/support/postgres.rs"]
 mod postgres_fixture;
 
+#[path = "../../../tools/test-support/graph.rs"]
+mod fixture;
 use axum::{
     body::{Body, Bytes},
     http::{Request, StatusCode},
@@ -51,7 +53,14 @@ async fn json_routes_keep_existing_validation_while_multipart_cannot_be_acknowle
     let root = std::env::temp_dir().join(format!("blkit-route-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&root).unwrap();
     let store = LocalStore::open(&root.join("db")).await.unwrap();
-    let engine = Arc::new(Engine::new(Registry::new(vec![]).unwrap(), store, 1).unwrap());
+    let engine = Arc::new(
+        Engine::new(
+            Registry::new(Vec::<blkit_core::compiled_graph::Executable>::new()).unwrap(),
+            store,
+            1,
+        )
+        .unwrap(),
+    );
     let app = router(engine);
     let start = "/processes/demo/1/unknown/instances";
     let reply = "/instances/missing/requests/missing/response";
@@ -103,7 +112,7 @@ async fn multipart_start_commits_two_ordered_files_and_rejects_invalid_typed_inp
     let db = root.join("db");
     let metadata = LocalStore::open(&db).await.unwrap();
     let objects = AttachmentStore::local(&db, None).await.unwrap();
-    let graph = GraphDefinition {
+    let graph = GraphDefinition::<fixture::Fixture> {
         namespace: "demo",
         version: "1",
         name: "typed",
@@ -511,8 +520,14 @@ async fn local_multipart_reply_commits_ordered_files_once_and_preserves_json_val
     let conn = database.connect().unwrap();
     conn.execute("INSERT INTO input_requests (instance_id,request_id,prompt,schema) VALUES ('job','ask','Approve?',?1)", [r#"{"ports":{"approved":{"Named":"Bool"}},"records":{},"enums":{}}"#]).await.unwrap();
     let objects = AttachmentStore::local(&db, None).await.unwrap();
-    let engine =
-        Arc::new(Engine::new(Registry::new(vec![]).unwrap(), metadata.clone(), 1).unwrap());
+    let engine = Arc::new(
+        Engine::new(
+            Registry::new(Vec::<blkit_core::compiled_graph::Executable>::new()).unwrap(),
+            metadata.clone(),
+            1,
+        )
+        .unwrap(),
+    );
     let app = router_with_attachments(engine, objects.clone());
     let path = "/instances/job/requests/ask/response";
     let send = |body: String, content_type: &str| {

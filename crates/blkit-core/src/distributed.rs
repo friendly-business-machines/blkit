@@ -10,8 +10,8 @@ use tokio::task::JoinSet;
 use crate::postgres_store::{DistributedInstance, PostgresStore};
 #[cfg(feature = "worker")]
 use crate::{
-    compiled_graph::GraphDefinition,
-    runtime::{NamedRegistry, execute_claimed, validate_named_registry},
+    compiled_graph::IntoExecutables,
+    runtime::{NamedRegistry, Registry, execute_claimed},
 };
 use serde_json::Value;
 
@@ -521,29 +521,18 @@ impl DistributedWorker {
     pub fn new(
         store: PostgresStore,
         id: &str,
-        definitions: Vec<GraphDefinition>,
+        definitions: impl IntoExecutables,
         limit: usize,
         lease_ms: i64,
     ) -> Result<Self, String> {
         if limit == 0 || lease_ms <= 0 {
             return Err("task limit and lease duration must be positive".into());
         }
-        let mut entries = HashMap::new();
-        for graph in definitions {
-            let key = (
-                graph.namespace.into(),
-                graph.version.into(),
-                graph.name.into(),
-            );
-            if entries.insert(key, Arc::new(graph)).is_some() {
-                return Err("duplicate process identity".into());
-            }
-        }
-        validate_named_registry(&entries)?;
+        let definitions = Registry::new(definitions)?.named;
         Ok(Self {
             store,
             id: id.into(),
-            definitions: Arc::new(entries),
+            definitions,
             permits: Arc::new(Semaphore::new(limit)),
             limit,
             lease_ms,
@@ -638,19 +627,11 @@ impl DistributedWorker {
                     let store = self.store.clone();
                     let worker_id = self.id.clone();
                     let permits = self.permits.clone();
-                    let definitions = self.definitions.clone();
+
                     tasks.spawn(async move {
                         (
                             id,
-                            execute_claimed(
-                                graph,
-                                instance,
-                                store,
-                                worker_id,
-                                permits,
-                                definitions,
-                            )
-                            .await,
+                            execute_claimed(graph, instance, store, worker_id, permits).await,
                         )
                     });
                 }

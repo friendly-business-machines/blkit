@@ -19,7 +19,8 @@ import time
 
 ROOT = Path(__file__).resolve().parents[1]
 GIB = 1024**3
-MAX_TARGET = 20 * GIB
+MAX_TARGET = 32 * GIB
+WARN_TARGET = 24 * GIB
 MIN_FREE = 10 * GIB
 
 
@@ -84,14 +85,49 @@ def supervised(target):
         return False
 
 
-def check_disk(target, max_target=MAX_TARGET, min_free=MIN_FREE, *, nested=False):
-    paths = [target, ROOT]
-    # WSL may have much more guest free space than the Windows drive backing Docker.
-    if Path('/mnt/c').is_dir():
-        paths.append(Path('/mnt/c'))
-    # Keep the cheap free-space checks. One active guard scans the shared tree.
-    used = 0 if nested and supervised(target) else allocated_bytes(target)
-    check_limits(used, [(str(p), shutil.disk_usage(p).free) for p in paths], max_target, min_free)
+def gib_override(name, default):
+    raw = os.environ.get(name)
+    if raw is None:
+        return default
+    try:
+        amount = int(raw)
+    except ValueError:
+        amount = 0
+    if amount <= 0 or not raw.isascii() or not raw.isdecimal():
+        raise RuntimeError(f'{name} must be a positive whole number of GiB')
+    return amount * GIB
+
+
+class DiskBudget:
+    def __init__(self, max_target=MAX_TARGET, min_free=MIN_FREE, warn_target=WARN_TARGET):
+        self.max_target = max_target
+        self.min_free = min_free
+        self.warn_target = warn_target
+        self.peak = 0
+
+    @classmethod
+    def from_env(cls):
+        maximum = gib_override('BLKIT_TEST_MAX_TARGET_GIB', MAX_TARGET)
+        warning = gib_override('BLKIT_TEST_WARN_TARGET_GIB', min(WARN_TARGET, maximum))
+        if warning > maximum:
+            raise RuntimeError('BLKIT_TEST_WARN_TARGET_GIB cannot exceed BLKIT_TEST_MAX_TARGET_GIB')
+        return cls(maximum, gib_override('BLKIT_TEST_MIN_FREE_GIB', MIN_FREE), warning)
+
+    def check_disk(self, target, *, nested=False):
+        paths = [target, ROOT]
+        # WSL may have much more guest free space than the Windows drive backing Docker.
+        if Path('/mnt/c').is_dir():
+            paths.append(Path('/mnt/c'))
+        # Keep the cheap free-space checks. One active guard scans the shared tree.
+        used = 0 if nested and supervised(target) else allocated_bytes(target)
+        crossed = self.peak < self.warn_target <= used
+        self.peak = max(self.peak, used)
+        check_limits(used, [(str(p), shutil.disk_usage(p).free) for p in paths],
+                     self.max_target, self.min_free)
+        if crossed:
+            print(f'warning: test target reached {self.warn_target // GIB} GiB '
+                  f'({used / GIB:.2f} GiB used, limit {self.max_target // GIB} GiB)',
+                  file=sys.stderr)
 
 
 def stop(process):
@@ -126,9 +162,9 @@ def stop(process):
     process.wait()
 
 
-def run(command, target, env, max_target=MAX_TARGET, min_free=MIN_FREE, interval=1, *, nested=False):
+def run(command, target, env, *, budget, interval=1, nested=False):
     target.mkdir(parents=True, exist_ok=True)
-    check_disk(target, max_target, min_free, nested=nested)
+    budget.check_disk(target, nested=nested)
     if not nested:
         env = dict(env, BLKIT_TEST_GUARD=f'{os.getpid()}:{target}')
     def interrupted(_signum, _frame):
@@ -141,10 +177,10 @@ def run(command, target, env, max_target=MAX_TARGET, min_free=MIN_FREE, interval
         while True:
             try:
                 status = process.wait(timeout=interval)
-                check_disk(target, max_target, min_free, nested=nested)
+                budget.check_disk(target, nested=nested)
                 return status
             except subprocess.TimeoutExpired:
-                check_disk(target, max_target, min_free, nested=nested)
+                budget.check_disk(target, nested=nested)
     except BaseException:
         if process is not None:
             stop(process)
@@ -154,7 +190,7 @@ def run(command, target, env, max_target=MAX_TARGET, min_free=MIN_FREE, interval
 
 
 @contextlib.contextmanager
-def nested_lock(target):
+def nested_lock(target, budget):
     """Cargo's own lock does not cover test execution or subsequent cleanup."""
     target.mkdir(parents=True, exist_ok=True)
     with (target / '.blkit-test-build.lock').open('a+b') as lock:
@@ -165,7 +201,7 @@ def nested_lock(target):
                     fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
                     break
                 except BlockingIOError:
-                    check_disk(target, nested=True)
+                    budget.check_disk(target, nested=True)
                     time.sleep(1)
         else:
             import msvcrt
@@ -178,7 +214,7 @@ def nested_lock(target):
                     msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
                     break
                 except OSError:
-                    check_disk(target)
+                    budget.check_disk(target, nested=True)
                     time.sleep(1)
         yield
 
@@ -253,6 +289,15 @@ def seed_lockfile(manifest, scratch, args):
 
 
 def main(args):
+    budget = DiskBudget.from_env()
+    try:
+        return execute(args, budget)
+    finally:
+        if args[:1] != ['--nested'] and budget.peak:
+            print(f'blkit test target peak: {budget.peak / GIB:.2f} GiB', file=sys.stderr)
+
+
+def execute(args, budget):
     nested = bool(args and args[0] == '--nested')
     if nested:
         args = args[1:]
@@ -279,7 +324,7 @@ def main(args):
     # Probe before metadata too: metadata may update locks/download registry data.
     target = Path(env.get('CARGO_TARGET_DIR', ROOT / 'target'))
     prepare_target(target)
-    check_disk(target, nested=nested)
+    budget.check_disk(target, nested=nested)
     data = metadata(manifest, env) if cleanup or not explicit_target else None
     if not explicit_target:
         target = Path(data['target_directory']).resolve()
@@ -301,7 +346,7 @@ def main(args):
     if private:
         scratch = Path(tempfile.mkdtemp(prefix='run-', dir=scratch))
     env.update(TMPDIR=str(scratch), TEMP=str(scratch), TMP=str(scratch))
-    context = nested_lock(target) if nested else contextlib.nullcontext()
+    context = nested_lock(target, budget) if nested else contextlib.nullcontext()
     status = None
     try:
         with context:
@@ -311,7 +356,7 @@ def main(args):
             if nested:
                 seed_lockfile(manifest, scratch, args)
             try:
-                status = run(['cargo', *args], target, env, nested=nested)
+                status = run(['cargo', *args], target, env, budget=budget, nested=nested)
                 return status
             finally:
                 if cleanup:

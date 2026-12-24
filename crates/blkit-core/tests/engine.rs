@@ -1,9 +1,15 @@
-use blkit::compiled_graph::{
-    GraphCheckpoint, GraphDefinition, GraphLink, GraphNode, GraphNodeKind, GraphTerminal,
-};
+#[path = "../../../tools/test-support/graph.rs"]
+mod fixture;
+use fixture::Fixture;
+type GraphDefinition = blkit_core::compiled_graph::GraphDefinition<Fixture>;
+type GraphNodeKind = blkit_core::compiled_graph::GraphNodeKind<Fixture>;
+type GraphLink = blkit_core::compiled_graph::GraphLink<Fixture>;
+type Evaluate = blkit_core::evaluation::Evaluate<Fixture>;
+
+use blkit::compiled_graph::{GraphCheckpoint, GraphNode, GraphTerminal};
 use blkit::{
     RetryPolicy,
-    runtime::{Engine, Evaluate, Instance, LocalStore, Registry, next_retry_at},
+    runtime::{Engine, Instance, LocalStore, Registry, next_retry_at},
 };
 use blkit_core as blkit;
 use serde_json::{Value, json};
@@ -318,7 +324,7 @@ async fn subprocess_parallel_and_repeated_activations_share_capacity_one() {
                 "called",
                 None,
                 Some(Arc::new(|_, values| {
-                    Ok(json!(values["called"].as_i64().unwrap() < 3))
+                    Ok(values["called"].as_i64().unwrap() < 3)
                 })),
                 false,
                 None,
@@ -794,6 +800,34 @@ fn child_policy_graphs(
             ],
         },
     ]
+}
+
+#[test]
+fn subprocess_registry_rejects_an_unrelated_child_scope() {
+    use blkit::compiled_graph::IntoExecutables;
+    let graphs = || child_policy_graphs(echo_task(), None, None, None, None);
+    let mut entries = graphs().executables();
+    entries[0] = graphs().executables().remove(0);
+    assert!(Registry::new(entries).is_err());
+    let separated = graphs()
+        .into_iter()
+        .flat_map(|graph| vec![graph].executables())
+        .collect::<Vec<_>>();
+    assert!(Registry::new(separated).is_err());
+}
+
+#[test]
+fn checkpoint_rejects_child_at_the_wrong_activation() {
+    let graphs = child_policy_graphs(echo_task(), None, None, None, None);
+    let mut parent = serde_json::to_value(graphs[1].checkpoint(&json!(1)).unwrap()).unwrap();
+    parent["children"]["777"] = json!({
+        "process":"child","input":1,"checkpoint":graphs[0].checkpoint(&json!(1)).unwrap()
+    });
+    let registry = Registry::new(graphs).unwrap();
+    let executable = registry.get("test", "1", "parent").unwrap();
+    let mut state = serde_json::from_value(parent).unwrap();
+    let err = executable.run(&json!(1), &mut state).unwrap_err();
+    assert!(err.contains("child activation 777"), "{err}");
 }
 
 #[test]
@@ -1430,13 +1464,14 @@ fn immediate_pending_branches_are_advanced_fairly() {
         fallback: false,
         label: None,
     });
-    let mut state: GraphCheckpoint = serde_json::from_value(json!({
-        "version": 2, "next_activation_id": 10,
+    let saved: GraphCheckpoint = serde_json::from_value(json!({
+        "version": 3, "identity": ["test","1","fair"], "next_activation_id": 10,
         "ready": [], "pending": [
             {"node":"finite","path":[],"id":1,"values":{},"generations":[]},
             {"node":"gate","path":[],"id":2,"values":{},"generations":[]}
         ], "waiting":[], "completed":{}, "selected":{}, "progress":{}, "outcome":null, "terminal":null
     })).unwrap();
+    let mut state = graph.restore(&saved).unwrap();
     for _ in 0..3 {
         graph.resume_pending(&json!(1), &mut state).unwrap();
     }
@@ -1488,7 +1523,7 @@ fn task_free_cycle_graph(name: &'static str, origin: &'static str) -> GraphDefin
                 source: "gate",
                 target: "joined",
                 value: Some(Arc::new(|input, _| Ok(input.clone()))),
-                condition: Some(Arc::new(|input, _| Ok(json!(input.as_i64().unwrap() > 0)))),
+                condition: Some(Arc::new(|input, _| Ok(input.as_i64().unwrap() > 0))),
                 fallback: false,
                 label: None,
             },
@@ -1912,7 +1947,12 @@ fn multi_graph(parallel: bool, task: Evaluate) -> GraphDefinition {
                 name: "batch",
                 kind: GraphNodeKind::MultiInstance {
                     task,
-                    items: Arc::new(|input, _| Ok(input.clone())),
+                    items: Arc::new(|input, _| {
+                        input
+                            .as_array()
+                            .cloned()
+                            .ok_or("multi-instance requires List input".into())
+                    }),
                     parallel,
                 },
             },
@@ -1953,7 +1993,7 @@ fn multi_instance_empty_sequential_resume_and_parallel_order() {
     let first = graph.ready_activations(&state)[0].0;
     assert_eq!(
         graph.activation_input(&state, first, &input).unwrap(),
-        json!(3)
+        &json!(3)
     );
     graph
         .complete_activation(&input, &mut state, first, json!(3))
@@ -2033,8 +2073,8 @@ fn bounded_loop_graph(before: bool, limit: u32, condition: bool) -> GraphDefinit
             values.get("repeat").and_then(Value::as_i64).unwrap_or(0) + 1
         ))
     });
-    let check: Evaluate =
-        Arc::new(move |_, values| Ok(json!(condition && values["repeat"].as_i64().unwrap() < 2)));
+    let check: blkit::evaluation::Evaluate<Fixture, bool> =
+        Arc::new(move |_, values| Ok(condition && values["repeat"].as_i64().unwrap() < 2));
     GraphDefinition {
         namespace: "test",
         version: "1",
@@ -2054,8 +2094,9 @@ fn bounded_loop_graph(before: bool, limit: u32, condition: bool) -> GraphDefinit
                     LoopPolicy {
                         condition: check,
                         initial: before.then(|| {
-                            Arc::new(|_: &Value, _: &blkit::runtime::Values| Ok(json!(0)))
-                                as Evaluate
+                            Arc::new(|_: &Value, _: &std::collections::HashMap<String, Value>| {
+                                Ok(json!(0))
+                            }) as Evaluate
                         }),
                         before,
                         max_iterations: Some(limit),
@@ -2285,9 +2326,7 @@ fn repeated_node_visits_have_distinct_committed_activations() {
                 target: "work",
                 value: None,
                 condition: Some(Arc::new(|_, values| {
-                    Ok(json!(
-                        values.get("joined").and_then(Value::as_i64).unwrap_or(0) < 2
-                    ))
+                    Ok(values.get("joined").and_then(Value::as_i64).unwrap_or(0) < 2)
                 })),
                 fallback: false,
                 label: None,
@@ -2369,7 +2408,7 @@ fn split_generations_join_only_their_own_branches() {
         .unwrap()
         .kind = echo_task();
     let mut state: GraphCheckpoint = serde_json::from_value(json!({
-        "version":2, "next_activation_id":100,
+        "version":3, "identity":["test","1","parallel"], "next_activation_id":100,
         "ready":[
             {"node":"b","id":11,"path":[["fork",1]],"generations":[1],"values":{}},
             {"node":"c","id":12,"path":[["fork",2]],"generations":[1],"values":{}},
@@ -2717,7 +2756,7 @@ fn conditional_graph(kind: &'static str) -> GraphDefinition {
                 source: "fork",
                 target: "a",
                 value: None,
-                condition: Some(Arc::new(|input, _| Ok(json!(input.as_i64().unwrap() > 0)))),
+                condition: Some(Arc::new(|input, _| Ok(input.as_i64().unwrap() > 0))),
                 fallback: false,
                 label: None,
             },
@@ -2725,7 +2764,7 @@ fn conditional_graph(kind: &'static str) -> GraphDefinition {
                 source: "fork",
                 target: "b",
                 value: None,
-                condition: Some(Arc::new(|input, _| Ok(json!(input.as_i64().unwrap() > 1)))),
+                condition: Some(Arc::new(|input, _| Ok(input.as_i64().unwrap() > 1))),
                 fallback: false,
                 label: None,
             },
@@ -3770,7 +3809,7 @@ fn request_graph() -> GraphDefinition {
                 source: "route",
                 target: "approved",
                 condition: Some(Arc::new(|_, values| {
-                    Ok(values["review"]["approved"].clone())
+                    Ok(values["review"]["approved"].as_bool().unwrap())
                 })),
                 fallback: false,
                 value: Some(Arc::new(|_, _| Ok(json!("yes")))),
@@ -5430,10 +5469,171 @@ async fn terminal_graph_does_not_expose_or_accept_stale_requests() {
 }
 
 #[test]
-fn old_version_two_checkpoint_without_requests_still_loads() {
+fn current_checkpoint_without_requests_still_loads() {
     let mut json = serde_json::to_value(GraphCheckpoint::default()).unwrap();
     json.as_object_mut().unwrap().remove("requests");
     let restored: GraphCheckpoint = serde_json::from_value(json).unwrap();
     restored.ensure_supported().unwrap();
     assert!(restored.requests().is_empty());
+}
+
+#[test]
+fn typed_checkpoint_requires_current_format_and_matching_process() {
+    let graph = wait_graph();
+    let state = graph.checkpoint(&json!(13)).unwrap();
+    let snapshot = state.snapshot().unwrap();
+    assert_eq!(
+        graph.waiting_until(&state),
+        graph.waiting_until(&graph.restore(&snapshot).unwrap())
+    );
+    let mut other = wait_graph();
+    other.name = "other";
+    assert!(
+        other
+            .restore(&snapshot)
+            .unwrap_err()
+            .contains("process mismatch")
+    );
+    let mut old = serde_json::to_value(&snapshot).unwrap();
+    old["version"] = json!(2);
+    let old = serde_json::from_value(old).unwrap();
+    assert!(
+        graph
+            .restore(&old)
+            .unwrap_err()
+            .contains("unsupported checkpoint version: 2")
+    );
+}
+
+#[tokio::test]
+async fn committed_successor_uses_live_fields_until_restart() {
+    use blkit::compiled_graph::{GraphData, GraphDefinition, GraphLink, GraphNodeKind, Payload};
+
+    struct Numbers;
+
+    #[derive(Default, Clone, serde::Serialize, serde::Deserialize)]
+    struct Fields {
+        first: Option<u32>,
+        second: Option<u32>,
+        // A round trip through a checkpoint necessarily loses this flag.
+        #[serde(skip)]
+        live: bool,
+    }
+
+    impl GraphData for Numbers {
+        type Value = u32;
+        type Fields = Fields;
+
+        fn put(fields: &mut Fields, node: &str, value: u32) -> Result<(), String> {
+            match node {
+                "first" => {
+                    fields.first = Some(value);
+                    fields.live = true;
+                }
+                "second" => fields.second = Some(value),
+                _ => return Err(format!("unexpected node {node}")),
+            }
+            Ok(())
+        }
+
+        fn clear(_: &mut Fields, _: &str) {}
+        fn intersect(_: &mut Fields, _: &Fields) {
+            unreachable!()
+        }
+        fn join(_: &str, _: &str, _: Vec<(Option<&str>, u32)>) -> Result<u32, String> {
+            unreachable!()
+        }
+        fn batch(_: &str, _: Vec<u32>) -> Result<u32, String> {
+            unreachable!()
+        }
+        fn child_result(_: &str, _: u32) -> Result<u32, String> {
+            unreachable!()
+        }
+        fn restore_fields(_: &mut Fields) -> Result<(), String> {
+            Ok(())
+        }
+        fn restore_value(_: Payload<'_>, _: &mut u32) -> Result<(), String> {
+            Ok(())
+        }
+        fn result(value: &u32) -> Result<Value, String> {
+            Ok(json!(value))
+        }
+    }
+
+    let link = |source, target, value| GraphLink {
+        source,
+        target,
+        value,
+        condition: None,
+        fallback: false,
+        label: None,
+    };
+    let graph = GraphDefinition::<Numbers> {
+        namespace: "test",
+        version: "1",
+        name: "numbers",
+        retry: None,
+        deadline: None,
+        decode_input: Box::new(|v| serde_json::from_value(v).map_err(|e| e.to_string())),
+        nodes: vec![
+            GraphNode {
+                name: "start",
+                kind: GraphNodeKind::Start,
+            },
+            GraphNode {
+                name: "first",
+                kind: GraphNodeKind::Task(Arc::new(|input, _| Ok(input + 1))),
+            },
+            GraphNode {
+                name: "second",
+                kind: GraphNodeKind::Task(Arc::new(|_, fields: &Fields| {
+                    let first = fields.first.ok_or("missing first")?;
+                    Ok(if fields.live { first + 1 } else { first })
+                })),
+            },
+            GraphNode {
+                name: "end",
+                kind: GraphNodeKind::End,
+            },
+        ],
+        links: vec![
+            link("start", "first", None),
+            link("first", "second", None),
+            link(
+                "second",
+                "end",
+                Some(Arc::new(|_, fields: &Fields| {
+                    fields.second.ok_or("missing second".into())
+                })),
+            ),
+        ],
+    };
+    let mut state = graph.checkpoint(&json!(1)).unwrap();
+    graph.complete(&1, &mut state, "first", 2).unwrap();
+    let mut restored = graph.restore(&state.snapshot().unwrap()).unwrap();
+    assert_eq!(graph.ready(&restored), ["second"]);
+    assert_eq!(graph.run(&json!(1), &mut restored).unwrap(), json!(2));
+
+    let path = std::env::temp_dir().join(format!("blkit-live-{}.db", std::process::id()));
+    let store = LocalStore::open(&path).await.unwrap();
+    let engine = Engine::new(Registry::new(vec![graph]).unwrap(), store, 1).unwrap();
+    let id = engine
+        .start("test", "1", "numbers", json!(1))
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let item = engine.status(&id).await.unwrap().unwrap();
+            assert_ne!(item.status, "failed", "{:?}", item.error);
+            if item.status == "completed" {
+                assert_eq!(item.result, Some(json!(3)));
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    drop(engine);
+    std::fs::remove_file(path).unwrap();
 }

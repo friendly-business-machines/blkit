@@ -1,5 +1,6 @@
 """Behavioral checks for the build budget and disposable-package lifecycle."""
 import importlib.util
+import io
 import json
 import os
 from pathlib import Path
@@ -147,7 +148,8 @@ class CargoResources(unittest.TestCase):
                      'assert not covered(target / "another")\n'
                      'os.environ["BLKIT_TEST_GUARD"] = "0:" + str(target)\n'
                      'assert not covered(target)\n')
-            self.assertEqual(BUILD.run([sys.executable, '-c', probe, tmp], target, os.environ.copy()), 0)
+            self.assertEqual(BUILD.run([sys.executable, '-c', probe, tmp], target, os.environ.copy(),
+                                       budget=BUILD.DiskBudget()), 0)
 
     def test_sampling_counts_hard_links_once_and_skips_external_contents(self):
         with self.temporary_directory() as tmp:
@@ -194,9 +196,60 @@ class CargoResources(unittest.TestCase):
     def test_host_full_is_rejected_even_when_guest_has_space(self):
         with self.assertRaises(RuntimeError):
             BUILD.check_limits(0, [('guest', 800 * BUILD.GIB), ('host', 4 * BUILD.GIB)])
-        BUILD.check_limits(20 * BUILD.GIB, [('host', 10 * BUILD.GIB)])
+        BUILD.check_limits(32 * BUILD.GIB, [('host', 10 * BUILD.GIB)])
         with self.assertRaises(RuntimeError):
-            BUILD.check_limits(20 * BUILD.GIB + 1, [('host', 100 * BUILD.GIB)])
+            BUILD.check_limits(32 * BUILD.GIB + 1, [('host', 100 * BUILD.GIB)])
+
+    def test_target_warning_is_once_per_run_and_peak_is_retained(self):
+        with self.temporary_directory() as tmp, patch('sys.stderr', new_callable=io.StringIO) as stderr:
+            with patch.dict(os.environ, {}, clear=True), \
+                    patch.object(BUILD.shutil, 'disk_usage') as disk, \
+                    patch.object(BUILD, 'allocated_bytes', side_effect=[
+                        24 * BUILD.GIB - 1, 24 * BUILD.GIB, 28 * BUILD.GIB, 22 * BUILD.GIB]), \
+                    patch.object(BUILD.subprocess, 'Popen') as popen:
+                disk.return_value.free = 100 * BUILD.GIB
+                popen.return_value.wait.side_effect = [subprocess.TimeoutExpired('cargo', 1), 0]
+                self.assertEqual(BUILD.main(['build', '--target-dir', tmp]), 0)
+                self.assertEqual(stderr.getvalue().count('warning'), 1)
+                self.assertIn('24 GiB (24.00 GiB used', stderr.getvalue())
+                self.assertIn('peak: 28.00 GiB', stderr.getvalue())
+
+    def test_budget_overrides_apply_before_cargo_and_during_execution(self):
+        limits = dict(BLKIT_TEST_WARN_TARGET_GIB='2', BLKIT_TEST_MAX_TARGET_GIB='3',
+                      BLKIT_TEST_MIN_FREE_GIB='5')
+        with self.temporary_directory() as tmp, patch.dict(os.environ, limits), \
+                patch.object(BUILD, 'run') as run, patch.object(BUILD, 'allocated_bytes') as size, \
+                patch.object(BUILD.shutil, 'disk_usage') as disk, \
+                patch('sys.stderr', new_callable=io.StringIO) as stderr:
+            args = ['--nested', 'build', '--target-dir', tmp]
+            disk.return_value.free = 5 * BUILD.GIB
+            size.return_value = 3 * BUILD.GIB + 1
+            with self.assertRaisesRegex(RuntimeError, 'exceeds 3 GiB'):
+                BUILD.main(args)
+            run.assert_not_called()
+            size.return_value = 2 * BUILD.GIB
+            BUILD.main(args)
+            self.assertIn('2 GiB', stderr.getvalue())
+            budget = run.call_args.kwargs['budget']
+            disk.return_value.free -= 1
+            with self.assertRaisesRegex(RuntimeError, 'less than 5 GiB'):
+                budget.check_disk(Path(tmp))
+            disk.return_value.free += 1
+            size.return_value = 3 * BUILD.GIB + 1
+            with self.assertRaisesRegex(RuntimeError, 'exceeds 3 GiB'):
+                budget.check_disk(Path(tmp))
+
+    def test_invalid_budgets_do_not_launch_cargo(self):
+        with self.temporary_directory() as tmp, patch.object(BUILD, 'run') as run:
+            for name, value in [('BLKIT_TEST_MAX_TARGET_GIB', '0'), ('BLKIT_TEST_MIN_FREE_GIB', '-1'),
+                                ('BLKIT_TEST_WARN_TARGET_GIB', 'nan'), ('BLKIT_TEST_MAX_TARGET_GIB', '')]:
+                with self.subTest(name=name, value=value), patch.dict(os.environ, {name: value}), \
+                        self.assertRaisesRegex(RuntimeError, name):
+                    BUILD.main(['build', '--target-dir', tmp])
+            with patch.dict(os.environ, BLKIT_TEST_MAX_TARGET_GIB='12', BLKIT_TEST_WARN_TARGET_GIB='13'), \
+                    self.assertRaisesRegex(RuntimeError, 'BLKIT_TEST_WARN_TARGET_GIB'):
+                BUILD.main(['build', '--target-dir', tmp])
+            run.assert_not_called()
 
     @unittest.skipUnless(os.name == 'posix', 'process-group assertion uses /proc')
     def test_budget_stops_build_and_its_grandchild(self):
@@ -214,7 +267,7 @@ class CargoResources(unittest.TestCase):
                               'time.sleep(60)\n')
             with self.assertRaises(RuntimeError):
                 BUILD.run([sys.executable, str(parent)], target, os.environ.copy(),
-                          max_target=32768, min_free=0, interval=0.05)
+                          budget=BUILD.DiskBudget(max_target=32768, min_free=0), interval=0.05)
             pid = int((root / 'child.pid').read_text())
             state = Path(f'/proc/{pid}/stat')
             # A killed orphan can briefly remain as an inert zombie until PID 1 reaps it.
@@ -237,7 +290,7 @@ class CargoResources(unittest.TestCase):
             runner = root / 'runner.py'
             runner.write_text('import runpy, os, sys\nfrom pathlib import Path\n'
                               f'm = runpy.run_path({str(BUILD.ROOT / "tools/cargo-test.py")!r})\n'
-                              f'm["run"]([sys.executable, {str(child)!r}], Path({str(root / "target")!r}), os.environ.copy(), min_free=0)\n')
+                              f'm["run"]([sys.executable, {str(child)!r}], Path({str(root / "target")!r}), os.environ.copy(), budget=m["DiskBudget"](min_free=0))\n')
             guard = subprocess.Popen([sys.executable, str(runner)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             try:
                 deadline = time.monotonic() + 5

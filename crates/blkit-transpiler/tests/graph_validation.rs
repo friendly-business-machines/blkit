@@ -162,6 +162,13 @@ fn cycles_require_deadlines_and_reachable_exit() {
 #[test]
 fn repetition_and_multi_instance_require_typed_bounded_inputs() {
     let source = include_str!("../../../examples/iteration.bl");
+    reject(
+        &source.replace(
+            "done { input result: List<Number>;",
+            "done { input result: Number;",
+        ),
+        "binding type mismatch",
+    );
     for property in [
         "repeat_post echo while echo.result < 3 max_iterations 0;",
         "repeat_pre echo while echo.result < 3 max_iterations 3;",
@@ -462,4 +469,41 @@ process run {
   flow review -> done;
 }"#;
     reject(early_route, "unavailable");
+}
+
+#[test]
+fn decision_bindings_pass_rust_values_directly() {
+    let rust = blkit_transpiler::transpile(include_str!("../../../examples/minimal.bl")).unwrap();
+    let task = rust
+        .split("GraphNodeKind::Task(")
+        .nth(1)
+        .unwrap()
+        .split("GraphNode {")
+        .next()
+        .unwrap();
+    assert!(task.contains("calculate("));
+    assert!(!task.contains("serde_json"), "{task}");
+}
+
+#[test]
+fn typed_graph_names_cannot_collide_with_user_declarations() {
+    let collision =
+        include_str!("../../../examples/minimal.bl").replace("calculate", "__bl_required_nullable");
+    assert!(
+        transpile(&collision)
+            .unwrap_err()
+            .contains("reserved generated name")
+    );
+    for name in ["__BlFields", "__BlData", "__BlValue", "__BlStart_start"] {
+        let source = SIMPLE.replace(
+            "start_event",
+            &format!("{name} = {{id: Number}}; start_event"),
+        );
+        assert!(
+            transpile(&source)
+                .unwrap_err()
+                .contains("reserved generated name"),
+            "{name}"
+        );
+    }
 }

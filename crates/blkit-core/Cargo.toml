@@ -25,6 +25,7 @@ rustls = { version = "0.23", default-features = false, features = ["std", "tls12
 rustls-native-certs = { version = "0.8", optional = true }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["arbitrary_precision"] }
+serde_path_to_error = "0.1"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time", "net"], optional = true }
 tokio-postgres = { version = "0.7.18", optional = true }
 tokio-postgres-rustls = { version = "0.14", default-features = false, features = ["ring"], optional = true }
