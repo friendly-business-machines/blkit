@@ -245,7 +245,7 @@ fn specialize_expr(
                             None
                         )
                     );
-                    *expr = Expr::Call("__bl_emitted_table".into(), vec![Expr::String(code)]);
+                    *expr = Expr::Call("#emitted".into(), vec![Expr::String(code)]);
                     return;
                 }
                 if lhs == Some(Type::Named("Value".into()))
@@ -253,7 +253,7 @@ fn specialize_expr(
                     && *target != Type::Named("Value".into())
                 {
                     **left = Expr::Call(
-                        format!("__bl_cast_to_{}", rust_type(target)),
+                        format!("#cast_to_{}", rust_type(target)),
                         vec![*left.clone()],
                     );
                 } else if rhs == Some(Type::Named("Value".into()))
@@ -261,7 +261,7 @@ fn specialize_expr(
                     && *target != Type::Named("Value".into())
                 {
                     **right = Expr::Call(
-                        format!("__bl_cast_to_{}", rust_type(target)),
+                        format!("#cast_to_{}", rust_type(target)),
                         vec![*right.clone()],
                     );
                 }
@@ -360,7 +360,7 @@ fn specialize_expr(
             | Expr::TableJoin(..)
             | Expr::TableEqual(..) => {
                 let emitted = emit_table_expr(expr, program, knowledge, env, expected);
-                *expr = Expr::Call("__bl_emitted_table".into(), vec![Expr::String(emitted)]);
+                *expr = Expr::Call("#emitted".into(), vec![Expr::String(emitted)]);
             }
             Expr::Index(base, key) if matches!((base.as_ref(), key.as_ref()), (Expr::Name(row), Expr::String(field)) if env.contains_key(&format!("#table_row:{row}")) || env.contains_key(&format!("#table_cell:{row}:{field}"))) =>
             {
@@ -371,7 +371,7 @@ fn specialize_expr(
                     env,
                     expected,
                 );
-                *expr = Expr::Call("__bl_emitted_table".into(), vec![Expr::String(emitted)]);
+                *expr = Expr::Call("#emitted".into(), vec![Expr::String(emitted)]);
             }
             Expr::Index(base, key)
                 if semantic::infer_with(base, None, env, program, knowledge)
@@ -386,7 +386,7 @@ fn specialize_expr(
                     columns: None,
                 };
                 let emitted = emit_table_expr(&table, program, knowledge, env, expected);
-                *expr = Expr::Call("__bl_emitted_table".into(), vec![Expr::String(emitted)]);
+                *expr = Expr::Call("#emitted".into(), vec![Expr::String(emitted)]);
             }
             Expr::Index(base, key) => {
                 let empty_base = matches!(base.as_ref(), Expr::List(items) if items.is_empty());
@@ -463,6 +463,24 @@ fn specialize_expr(
                 );
             }
             Expr::Call(name, args) => {
+                // Lower authored calls before selecting any internal operation.
+                // A leading # cannot occur in a source identifier.
+                if let Some(item) = knowledge
+                    .iter()
+                    .find(|item| item.braced && item.name == *name)
+                {
+                    let arguments = args
+                        .iter()
+                        .zip(&item.params)
+                        .map(|(arg, (_, ty))| {
+                            let value = emit_typed_expr(arg, program, knowledge, env, Some(ty));
+                            format!("{value},")
+                        })
+                        .collect::<String>();
+                    let call = format!("__bl_call_{name}!(({arguments}))");
+                    *expr = Expr::Call("#emitted".into(), vec![Expr::String(call)]);
+                    return;
+                }
                 if name == "union"
                     && !knowledge.iter().any(|item| item.name == *name)
                     && args.first().is_some_and(|table| {
@@ -472,12 +490,12 @@ fn specialize_expr(
                     })
                 {
                     let code = emit_typed_expr(expr, program, knowledge, env, expected);
-                    *expr = Expr::Call("__bl_emitted_table".into(), vec![Expr::String(code)]);
+                    *expr = Expr::Call("#emitted".into(), vec![Expr::String(code)]);
                     return;
                 }
                 if name == "coalesce" && !knowledge.iter().any(|item| item.name == *name) {
                     let code = emit_typed_expr(expr, program, knowledge, env, expected);
-                    *expr = Expr::Call("__bl_emitted_table".into(), vec![Expr::String(code)]);
+                    *expr = Expr::Call("#emitted".into(), vec![Expr::String(code)]);
                     return;
                 }
                 if name == "getValue"
@@ -502,10 +520,10 @@ fn specialize_expr(
                             format!("vec![{key}]")
                         };
                         let code = format!(
-                            "{{ let __bl_lookup: {} = blkit_core::dictionary::get({base}, &{path})?; {decoding} __bl_lookup }}",
+                            "{{ let __bl_lookup: {} = ::blkit_core::dictionary::get({base}, &{path})?; {decoding} __bl_lookup }}",
                             rust_type(&ty)
                         );
-                        *expr = Expr::Call("__bl_emitted_table".into(), vec![Expr::String(code)]);
+                        *expr = Expr::Call("#emitted".into(), vec![Expr::String(code)]);
                         return;
                     }
                 }
@@ -515,7 +533,7 @@ fn specialize_expr(
                         emit_typed_expr(&args[0], program, knowledge, env, None),
                         emit_typed_expr(&args[1], program, knowledge, env, None)
                     );
-                    *expr = Expr::Call("__bl_emitted_table".into(), vec![Expr::String(code)]);
+                    *expr = Expr::Call("#emitted".into(), vec![Expr::String(code)]);
                     return;
                 }
                 if name == "isEmpty"
@@ -529,14 +547,14 @@ fn specialize_expr(
                         "({}).rows().is_empty()",
                         emit_typed_expr(&args[0], program, knowledge, env, None)
                     );
-                    *expr = Expr::Call("__bl_emitted_table".into(), vec![Expr::String(code)]);
+                    *expr = Expr::Call("#emitted".into(), vec![Expr::String(code)]);
                     return;
                 }
                 if matches!(name.as_str(), "table" | "tableFromDicts")
                     && !knowledge.iter().any(|item| item.name == *name)
                 {
                     let emitted = emit_table_constructor(name, args, program, knowledge, env);
-                    *expr = Expr::Call("__bl_emitted_table".into(), vec![Expr::String(emitted)]);
+                    *expr = Expr::Call("#emitted".into(), vec![Expr::String(emitted)]);
                     return;
                 }
                 if matches!(name.as_str(), "remove" | "listReplace")
@@ -830,7 +848,7 @@ fn specialize_expr(
                             "({base}).into_iter().map(|(key, value)| DictionaryEntry {{ key, value }}).collect::<Vec<_>>()"
                         )
                     };
-                    *expr = Expr::Call("__bl_emitted_table".into(), vec![Expr::String(code)]);
+                    *expr = Expr::Call("#emitted".into(), vec![Expr::String(code)]);
                     return;
                 }
                 if (matches!(name.as_str(), "values" | "getEntries")
@@ -1007,10 +1025,10 @@ fn specialize_expr(
                 for (key, value) in entries {
                     let source = match &*value {
                         Expr::Call(wrapper, args)
-                            if wrapper.ends_with("_as_value")
+                            if wrapper.starts_with('#')
+                                && wrapper.ends_with("_as_value")
                                 && (args.len() == 1
-                                    || wrapper == "__bl_collection_as_value"
-                                        && args.len() == 2) =>
+                                    || wrapper == "#collection_as_value" && args.len() == 2) =>
                         {
                             &args[0]
                         }
@@ -1096,7 +1114,7 @@ fn specialize_expr(
                 }
                 if table_source && body_expected.is_some() && !*every {
                     let code = emit_typed_expr(body, program, knowledge, &local, body_expected);
-                    **body = Expr::Call("__bl_emitted_table".into(), vec![Expr::String(code)]);
+                    **body = Expr::Call("#emitted".into(), vec![Expr::String(code)]);
                 } else {
                     visit(body, program, knowledge, &local, body_expected);
                 }
@@ -1107,7 +1125,7 @@ fn specialize_expr(
                 {
                     let cell = Expr::Index(base.clone(), Box::new(Expr::String(field.clone())));
                     let emitted = emit_typed_expr(&cell, program, knowledge, env, expected);
-                    *expr = Expr::Call("__bl_emitted_table".into(), vec![Expr::String(emitted)]);
+                    *expr = Expr::Call("#emitted".into(), vec![Expr::String(emitted)]);
                     return;
                 }
                 if semantic::infer_with(base, None, env, program, knowledge)
@@ -1115,7 +1133,7 @@ fn specialize_expr(
                     .is_some_and(|ty| semantic::is_table_type(&ty))
                 {
                     let emitted = emit_table_expr(expr, program, knowledge, env, expected);
-                    *expr = Expr::Call("__bl_emitted_table".into(), vec![Expr::String(emitted)]);
+                    *expr = Expr::Call("#emitted".into(), vec![Expr::String(emitted)]);
                     return;
                 }
                 if let Ok(Type::Generic(kind, element)) =
@@ -1178,10 +1196,8 @@ fn specialize_expr(
                     if let Some(ty) = literal_type
                         && ty != Type::Named("Value".into())
                     {
-                        *expr = Expr::Call(
-                            format!("__bl_cast_to_{}", rust_type(&ty)),
-                            vec![expr.clone()],
-                        );
+                        *expr =
+                            Expr::Call(format!("#cast_to_{}", rust_type(&ty)), vec![expr.clone()]);
                     }
                     return;
                 }
@@ -1243,7 +1259,7 @@ fn dynamic_wrapper(
             && matches!(&ty, Type::Generic(kind, _) if kind == "Dictionary")
         {
             return Expr::Call(
-                "__bl_collection_as_value".into(),
+                "#collection_as_value".into(),
                 vec![expr, Expr::String(type_label(&ty))],
             );
         }
@@ -1259,11 +1275,11 @@ fn dynamic_wrapper(
                 scope.insert(key.clone(), ty);
             }
         }
-        return Expr::Call("__bl_as_value".into(), vec![Expr::Dictionary(fields)]);
+        return Expr::Call("#as_value".into(), vec![Expr::Dictionary(fields)]);
     }
     if let Expr::List(items) = &expr {
         return Expr::Call(
-            "__bl_as_value".into(),
+            "#as_value".into(),
             vec![Expr::List(
                 items
                     .iter()
@@ -1274,18 +1290,18 @@ fn dynamic_wrapper(
         );
     }
     let method = match semantic::infer_with(&expr, None, env, program, knowledge) {
-        Ok(Type::Named(name)) if name == "Number" => "__bl_number_as_value".to_owned(),
+        Ok(Type::Named(name)) if name == "Number" => "#number_as_value".to_owned(),
         Ok(Type::Generic(kind, inner)) if kind == "Dictionary" || kind == "List" => {
             let ty = Type::Generic(kind, inner);
             return Expr::Call(
-                "__bl_collection_as_value".into(),
+                "#collection_as_value".into(),
                 vec![expr, Expr::String(type_label(&ty))],
             );
         }
         Ok(Type::Named(name)) if program.records.iter().any(|record| record.name == name) => {
-            format!("__bl_named_as_value_{name}")
+            format!("#named_as_value_{name}")
         }
-        _ => "__bl_as_value".to_owned(),
+        _ => "#as_value".to_owned(),
     };
     Expr::Call(method, vec![expr])
 }
@@ -1294,82 +1310,84 @@ fn emit_table_cell_type(source: &str, ty: &Type, program: &Program) -> String {
     match ty {
         Type::Generic(kind, inner) if kind == "Nullable" => {
             let cell = emit_table_cell_type("value", inner, program);
-            format!("match {source} {{ Some(value) => {cell}, None => blkit_core::Cell::Null }}")
+            format!(
+                "match {source} {{ ::std::option::Option::Some(value) => {cell}, ::std::option::Option::None => ::blkit_core::Cell::Null }}"
+            )
         }
         Type::Generic(kind, _) if kind == "Table" => {
-            format!("blkit_core::Cell::Table(Box::new({source}))")
+            format!("::blkit_core::Cell::Table(::std::boxed::Box::new({source}))")
         }
         Type::Generic(kind, inner) if kind == "List" => {
             let cell = emit_table_cell_type("value", inner, program);
             format!(
-                "blkit_core::Cell::List(({source}).into_iter().map(|value| Ok({cell})).collect::<Result<Vec<_>, String>>()?)"
+                "::blkit_core::Cell::List(({source}).into_iter().map(|value| ::std::result::Result::Ok({cell})).collect::<::std::result::Result<Vec<_>, String>>()?)"
             )
         }
         Type::Generic(kind, inner) if kind == "Dictionary" => {
             let cell = emit_table_cell_type("value", inner, program);
             format!(
-                "blkit_core::Cell::Dictionary(({source}).into_iter().map(|(key, value)| Ok((key, {cell}))).collect::<Result<std::collections::BTreeMap<_, _>, String>>()?)"
+                "::blkit_core::Cell::Dictionary(({source}).into_iter().map(|(key, value)| ::std::result::Result::Ok((key, {cell}))).collect::<::std::result::Result<::std::collections::BTreeMap<_, _>, String>>()?)"
             )
         }
         Type::Generic(kind, inner) if kind == "DictionaryEntry" => {
             let cell = emit_table_cell_type("value.value", inner, program);
             format!(
-                "{{ let value = {source}; blkit_core::Cell::Dictionary(std::collections::BTreeMap::from([(\"key\".into(), blkit_core::Cell::String(value.key)), (\"value\".into(), {cell})])) }}"
+                "{{ let value = {source}; ::blkit_core::Cell::Dictionary(::std::collections::BTreeMap::from([(\"key\".into(), ::blkit_core::Cell::String(value.key)), (\"value\".into(), {cell})])) }}"
             )
         }
         Type::Named(name) if name == "Dictionary" => {
             format!(
-                "blkit_core::Cell::Dictionary(({source}).into_iter().map(|(key, value)| Ok((key, blkit_core::Cell::try_from(value)?))).collect::<Result<std::collections::BTreeMap<_, _>, String>>()?)"
+                "::blkit_core::Cell::Dictionary(({source}).into_iter().map(|(key, value)| ::std::result::Result::Ok((key, ::blkit_core::Cell::try_from(value)?))).collect::<::std::result::Result<::std::collections::BTreeMap<_, _>, String>>()?)"
             )
         }
         Type::Named(name) if name == "Value" => {
-            format!("blkit_core::Cell::try_from({source})?")
+            format!("::blkit_core::Cell::try_from({source})?")
         }
         Type::Named(name) if name == "Table" => {
-            format!("blkit_core::Cell::Table(Box::new({source}))")
+            format!("::blkit_core::Cell::Table(::std::boxed::Box::new({source}))")
         }
         Type::Named(name) if program.records.iter().any(|record| &record.name == name) => {
-            format!("__bl_into_cell_{name}({source})?")
+            format!("{name}::__bl_into_cell({source})?")
         }
         Type::Named(name) if program.enums.iter().any(|item| item.name == *name) => {
             format!(
-                "blkit_core::Cell::Enum {{ kind: {name:?}.into(), variant: serde_json::to_value({source}).and_then(serde_json::from_value::<String>).map_err(|error| error.to_string())? }}"
+                "::blkit_core::Cell::Enum {{ kind: {name:?}.into(), variant: ::serde_json::to_value({source}).and_then(::serde_json::from_value::<String>).map_err(|error| error.to_string())? }}"
             )
         }
-        _ => format!("blkit_core::Cell::from({source})"),
+        _ => format!("::blkit_core::Cell::from({source})"),
     }
 }
 
 fn emit_table_cell_decode(source: &str, ty: &Type, program: &Program) -> String {
     match ty {
         Type::Named(name) if name == "Number" => {
-            format!("blkit_core::dictionary::cast_number({source})?")
+            format!("::blkit_core::dictionary::cast_number({source})?")
         }
         Type::Named(name) if program.records.iter().any(|record| record.name == *name) => {
-            format!("__bl_from_cell_{name}({source})?")
+            format!("{name}::__bl_from_cell({source})?")
         }
         Type::Generic(kind, inner) if kind == "Nullable" => {
             let decode = emit_table_cell_decode("__bl_value", inner, program);
             format!(
-                "{{ let __bl_value = {source}; if __bl_value.is_null() {{ None }} else {{ Some({decode}) }} }}"
+                "{{ let __bl_value = {source}; if __bl_value.is_null() {{ ::std::option::Option::None }} else {{ ::std::option::Option::Some({decode}) }} }}"
             )
         }
         Type::Generic(kind, inner) if kind == "List" || kind == "Dictionary" => {
             let decode = emit_table_cell_decode("__bl_value", inner, program);
             if kind == "List" {
                 format!(
-                    "serde_json::from_value::<Vec<serde_json::Value>>({source}).map_err(|error| error.to_string())?.into_iter().map(|__bl_value| Ok({decode})).collect::<Result<Vec<_>, String>>()?"
+                    "::serde_json::from_value::<Vec<::serde_json::Value>>({source}).map_err(|error| error.to_string())?.into_iter().map(|__bl_value| ::std::result::Result::Ok({decode})).collect::<::std::result::Result<Vec<_>, String>>()?"
                 )
             } else {
                 format!(
-                    "serde_json::from_value::<std::collections::BTreeMap<String, serde_json::Value>>({source}).map_err(|error| error.to_string())?.into_iter().map(|(__bl_key, __bl_value)| Ok((__bl_key, {decode}))).collect::<Result<std::collections::BTreeMap<_, _>, String>>()?"
+                    "::serde_json::from_value::<::std::collections::BTreeMap<String, ::serde_json::Value>>({source}).map_err(|error| error.to_string())?.into_iter().map(|(__bl_key, __bl_value)| ::std::result::Result::Ok((__bl_key, {decode}))).collect::<::std::result::Result<::std::collections::BTreeMap<_, _>, String>>()?"
                 )
             }
         }
         Type::Generic(kind, inner) if kind == "DictionaryEntry" => {
             let decode = emit_table_cell_decode("__bl_entry.value", inner, program);
             format!(
-                "{{ let __bl_entry = serde_json::from_value::<DictionaryEntry<serde_json::Value>>({source}).map_err(|error| error.to_string())?; DictionaryEntry {{ key: __bl_entry.key, value: {decode} }} }}"
+                "{{ let __bl_entry = ::serde_json::from_value::<DictionaryEntry<::serde_json::Value>>({source}).map_err(|error| error.to_string())?; DictionaryEntry {{ key: __bl_entry.key, value: {decode} }} }}"
             )
         }
         Type::Generic(kind, inner) if kind == "Table" => {
@@ -1377,11 +1395,11 @@ fn emit_table_cell_decode(source: &str, ty: &Type, program: &Program) -> String 
                 unreachable!("validated table row type")
             };
             format!(
-                "__bl_decode_table_{row}(&serde_json::from_value::<blkit_core::Table>({source}).map_err(|error| error.to_string())?)?"
+                "{row}::__bl_decode_table(&::serde_json::from_value::<::blkit_core::Table>({source}).map_err(|error| error.to_string())?)?"
             )
         }
         _ => format!(
-            "serde_json::from_value::<{}>({source}).map_err(|error| error.to_string())?",
+            "::serde_json::from_value::<{}>({source}).map_err(|error| error.to_string())?",
             rust_type(ty)
         ),
     }
@@ -1390,7 +1408,7 @@ fn emit_table_cell_decode(source: &str, ty: &Type, program: &Program) -> String 
 fn emit_table_projection(table: &str, column: &str, ty: &Type, program: &Program) -> String {
     let decode = emit_table_cell_decode("__bl_value", ty, program);
     format!(
-        "({table}).project::<serde_json::Value>({column})?.into_iter().map(|__bl_value| Ok({decode})).collect::<Result<Vec<_>, String>>()?"
+        "({table}).project::<::serde_json::Value>({column})?.into_iter().map(|__bl_value| ::std::result::Result::Ok({decode})).collect::<::std::result::Result<Vec<_>, String>>()?"
     )
 }
 
@@ -1479,7 +1497,7 @@ fn emit_table_literal_pair(
     };
     let cell = match expr {
         Expr::Dictionary(_) => format!(
-            "blkit_core::Cell::Dictionary(std::collections::BTreeMap::from([{}]))",
+            "::blkit_core::Cell::Dictionary(::std::collections::BTreeMap::from([{}]))",
             cells
                 .iter()
                 .map(|(key, cell)| format!("({:?}.to_owned(), {cell})", key.as_ref().unwrap()))
@@ -1487,7 +1505,7 @@ fn emit_table_literal_pair(
                 .join(", ")
         ),
         Expr::List(_) => format!(
-            "blkit_core::Cell::List(vec![{}])",
+            "::blkit_core::Cell::List(vec![{}])",
             cells
                 .iter()
                 .map(|(_, cell)| cell.clone())
@@ -1534,7 +1552,7 @@ fn emit_table_cell(
             }
         }
         return format!(
-            "{{ {statements} blkit_core::Cell::Dictionary(std::collections::BTreeMap::from([{}])) }}",
+            "{{ {statements} ::blkit_core::Cell::Dictionary(::std::collections::BTreeMap::from([{}])) }}",
             fields.join(", ")
         );
     }
@@ -1544,7 +1562,7 @@ fn emit_table_cell(
             .map(|item| emit_table_cell(item, program, knowledge, env))
             .collect::<Vec<_>>()
             .join(", ");
-        return format!("blkit_core::Cell::List(vec![{cells}])");
+        return format!("::blkit_core::Cell::List(vec![{cells}])");
     }
     let ty = semantic::infer_with(expr, None, env, program, knowledge).unwrap();
     let value = emit_typed_expr(expr, program, knowledge, env, Some(&ty));
@@ -1564,22 +1582,22 @@ fn emit_table_constructor(
         let columns = emit_typed_expr(headers, program, knowledge, env, Some(&strings));
         let rows = rows.iter().map(|row| {
             if let Expr::List(cells) = row {
-                format!("vec![{}]", cells.iter().map(|cell| format!("Some({})", emit_table_cell(cell, program, knowledge, env))).collect::<Vec<_>>().join(", "))
+                format!("vec![{}]", cells.iter().map(|cell| format!("::std::option::Option::Some({})", emit_table_cell(cell, program, knowledge, env))).collect::<Vec<_>>().join(", "))
             } else {
                 let ty = semantic::infer_with(row, None, env, program, knowledge).unwrap();
                 let Type::Generic(_, inner) = ty else { unreachable!() };
                 let value = emit_typed_expr(row, program, knowledge, env, Some(&Type::Generic("List".into(), inner.clone())));
                 let cell = emit_table_cell_type("value", &inner, program);
-                format!("({value}).into_iter().map(|value| Ok(Some({cell}))).collect::<Result<Vec<_>, String>>()?")
+                format!("({value}).into_iter().map(|value| ::std::result::Result::Ok(::std::option::Option::Some({cell}))).collect::<::std::result::Result<Vec<_>, String>>()?")
             }
         }).collect::<Vec<_>>().join(", ");
-        return format!("blkit_core::Table::from_optional({columns}, vec![{rows}])?");
+        return format!("::blkit_core::Table::from_optional({columns}, vec![{rows}])?");
     }
     let rows = &args[0];
     let dicts = if let Expr::List(items) = rows {
         let rows = items.iter().map(|item| {
             let cell = emit_table_cell(item, program, knowledge, env);
-            format!("match {cell} {{ blkit_core::Cell::Dictionary(row) => row, _ => unreachable!() }}")
+            format!("match {cell} {{ ::blkit_core::Cell::Dictionary(row) => row, _ => unreachable!() }}")
         }).collect::<Vec<_>>().join(", ");
         format!("vec![{rows}]")
     } else {
@@ -1590,11 +1608,11 @@ fn emit_table_constructor(
         let value = emit_typed_expr(rows, program, knowledge, env, None);
         let cell = emit_table_cell_type("value", &inner, program);
         format!(
-            "({value}).into_iter().map(|value| match {cell} {{ blkit_core::Cell::Dictionary(row) => Ok(row), _ => Err(\"tableFromDicts requires dictionaries\".into()) }}).collect::<Result<Vec<_>, String>>()?"
+            "({value}).into_iter().map(|value| match {cell} {{ ::blkit_core::Cell::Dictionary(row) => ::std::result::Result::Ok(row), _ => ::std::result::Result::Err(\"tableFromDicts requires dictionaries\".into()) }}).collect::<::std::result::Result<Vec<_>, String>>()?"
         )
     };
     format!(
-        "{{ let __bl_dicts: Vec<std::collections::BTreeMap<String, blkit_core::Cell>> = {dicts}; let __bl_columns: Vec<String> = __bl_dicts.first().map(|row| row.keys().cloned().collect()).unwrap_or_default(); let __bl_rows = __bl_dicts.into_iter().map(|row| {{ if row.keys().ne(__bl_columns.iter()) {{ return Err(\"table dictionaries must have identical keys\".to_owned()); }} Ok(row.into_values().map(Some).collect()) }}).collect::<Result<Vec<_>, String>>()?; blkit_core::Table::from_optional(__bl_columns, __bl_rows)? }}"
+        "{{ let __bl_dicts: Vec<::std::collections::BTreeMap<String, ::blkit_core::Cell>> = {dicts}; let __bl_columns: Vec<String> = __bl_dicts.first().map(|row| row.keys().cloned().collect()).unwrap_or_default(); let __bl_rows = __bl_dicts.into_iter().map(|row| {{ if row.keys().ne(__bl_columns.iter()) {{ return ::std::result::Result::Err(\"table dictionaries must have identical keys\".to_owned()); }} ::std::result::Result::Ok(row.into_values().map(::std::option::Option::Some).collect()) }}).collect::<::std::result::Result<Vec<_>, String>>()?; ::blkit_core::Table::from_optional(__bl_columns, __bl_rows)? }}"
     )
 }
 
@@ -1631,11 +1649,11 @@ fn emit_table_row_indices(
                             Some(&number),
                         );
                         format!(
-                            "{{ let __bl_start = __bl_table.row_index({start})?; let __bl_end = __bl_table.row_index({end})?; let __bl_count = __bl_start.abs_diff(__bl_end).checked_add(1).ok_or(\"table selector exceeds resource limit\")?; if __bl_count > 1_000_000usize.saturating_sub(__bl_indices.len()) {{ return Err(\"table selector exceeds resource limit\".into()); }} if __bl_start <= __bl_end {{ __bl_indices.extend(__bl_start..=__bl_end); }} else {{ __bl_indices.extend((__bl_end..=__bl_start).rev()); }} }}"
+                            "{{ let __bl_start = __bl_table.row_index({start})?; let __bl_end = __bl_table.row_index({end})?; let __bl_count = __bl_start.abs_diff(__bl_end).checked_add(1).ok_or(\"table selector exceeds resource limit\")?; if __bl_count > 1_000_000usize.saturating_sub(__bl_indices.len()) {{ return ::std::result::Result::Err(\"table selector exceeds resource limit\".into()); }} if __bl_start <= __bl_end {{ __bl_indices.extend(__bl_start..=__bl_end); }} else {{ __bl_indices.extend((__bl_end..=__bl_start).rev()); }} }}"
                         )
                     }
                     _ => format!(
-                        "{{ let __bl_index = __bl_table.row_index({})?; if __bl_indices.len() >= 1_000_000 {{ return Err(\"table selector exceeds resource limit\".into()); }} __bl_indices.push(__bl_index); }}",
+                        "{{ let __bl_index = __bl_table.row_index({})?; if __bl_indices.len() >= 1_000_000 {{ return ::std::result::Result::Err(\"table selector exceeds resource limit\".into()); }} __bl_indices.push(__bl_index); }}",
                         emit_typed_expr(
                             &semantic::types::table_row_expr(item),
                             program,
@@ -1663,7 +1681,7 @@ fn emit_table_row_indices(
             {
                 let predicate = emit_typed_expr(&row, program, knowledge, &local, kind.as_ref());
                 let check = if matches!(kind, Some(Type::Generic(_, _))) {
-                    format!("({predicate}) == Some(true)")
+                    format!("({predicate}) == ::std::option::Option::Some(true)")
                 } else {
                     predicate
                 };
@@ -1744,8 +1762,10 @@ fn emit_table_expr(
         Expr::Field(base, field) => {
             let table = emit_typed_expr(base, program, knowledge, env, None);
             match field.as_str() {
-                "nRows" => format!("Number::from(({table}).rows().len() as u64)"),
-                "nCols" => format!("Number::from(({table}).columns().len() as u64)"),
+                "nRows" => format!("Number::from(({table}).rows().len() as ::std::primitive::u64)"),
+                "nCols" => {
+                    format!("Number::from(({table}).columns().len() as ::std::primitive::u64)")
+                }
                 "colNames" => format!(
                     "{{ let mut names = ({table}).columns().to_vec(); names.sort(); names }}"
                 ),
@@ -1839,13 +1859,16 @@ fn emit_table_expr(
                                 emit_table_cell_type("value", inner, program)
                             )
                         } else {
-                            format!("Some({})", emit_table_cell_type(&value, &ty, program))
+                            format!(
+                                "::std::option::Option::Some({})",
+                                emit_table_cell_type(&value, &ty, program)
+                            )
                         }
                     })
                     .collect::<Vec<_>>()
                     .join(", ");
                 return format!(
-                    "({table}).aggregate(&[{keys}], &[{}], |__bl_group| Ok(vec![{cells}]))?",
+                    "({table}).aggregate(&[{keys}], &[{}], |__bl_group| ::std::result::Result::Ok(vec![{cells}]))?",
                     names.join(", ")
                 );
             }
@@ -1901,8 +1924,8 @@ fn emit_table_expr(
                             _ => unreachable!("validated sort key"),
                         };
                         let variant = match order {
-                            crate::expr::TableSortOrder::Asc => "blkit_core::table::SortOrder::Asc".to_owned(),
-                            crate::expr::TableSortOrder::Desc => "blkit_core::table::SortOrder::Desc".to_owned(),
+                            crate::expr::TableSortOrder::Asc => "::blkit_core::table::SortOrder::Asc".to_owned(),
+                            crate::expr::TableSortOrder::Desc => "::blkit_core::table::SortOrder::Desc".to_owned(),
                             crate::expr::TableSortOrder::InOrder(expr) => {
                                 let column_ty = &fields.iter().find(|(field, _)| field == name).expect("validated sort column").1;
                                 let list = Type::Generic("List".into(), Box::new(column_ty.clone()));
@@ -1910,9 +1933,9 @@ fn emit_table_expr(
                                 let cell = if let Type::Generic(kind, inner) = column_ty && kind == "Nullable" {
                                     format!("value.map(|value| {})", emit_table_cell_type("value", inner, program))
                                 } else {
-                                    format!("Some({})", emit_table_cell_type("value", column_ty, program))
+                                    format!("::std::option::Option::Some({})", emit_table_cell_type("value", column_ty, program))
                                 };
-                                format!("blkit_core::table::SortOrder::InOrder(({values}).into_iter().map(|value| {cell}).collect())")
+                                format!("::blkit_core::table::SortOrder::InOrder(({values}).into_iter().map(|value| {cell}).collect())")
                             }
                         };
                         format!("({name:?}.to_owned(), {variant})")
@@ -1957,7 +1980,10 @@ fn emit_table_expr(
                             emit_table_cell_type("value", inner, program)
                         )
                     } else {
-                        format!("Some({})", emit_table_cell_type(&value, &ty, program))
+                        format!(
+                            "::std::option::Option::Some({})",
+                            emit_table_cell_type(&value, &ty, program)
+                        )
                     };
                     format!(
                         "{{ let __bl_table = {table}; let mut __bl_values = Vec::with_capacity(__bl_table.rows().len()); for __bl_index in 0..__bl_table.rows().len() {{ let __bl_row = __bl_table.row_dict(__bl_index)?; __bl_values.push({cell}); }} __bl_table.with_column({name:?}, __bl_values)? }}"
@@ -1969,7 +1995,7 @@ fn emit_table_expr(
                         .cloned()
                         .unwrap_or_else(|| Type::Named("Value".into()));
                     emit_table_cell_decode(
-                        &format!("({table}).to_value::<serde_json::Value>()?"),
+                        &format!("({table}).to_value::<::serde_json::Value>()?"),
                         &ty,
                         program,
                     )
@@ -1987,15 +2013,15 @@ fn emit_table_expr(
                             program,
                         );
                         format!(
-                            "{{ let __bl_table = {table}; if __bl_table.columns().len() != 1 {{ return Err(\"toList requires one column for cell values\".into()); }} {conversion} }}"
+                            "{{ let __bl_table = {table}; if __bl_table.columns().len() != 1 {{ return ::std::result::Result::Err(\"toList requires one column for cell values\".into()); }} {conversion} }}"
                         )
                     } else if ty.is_some_and(|ty| *ty == Type::Named("Dictionary".into())) {
                         format!(
-                            "{{ let __bl_table = {table}; if __bl_table.columns().len() == 1 {{ __bl_table.project::<std::collections::BTreeMap<String, serde_json::Value>>(&__bl_table.columns()[0])? }} else {{ __bl_table.row_dicts()? }} }}"
+                            "{{ let __bl_table = {table}; if __bl_table.columns().len() == 1 {{ __bl_table.project::<::std::collections::BTreeMap<String, ::serde_json::Value>>(&__bl_table.columns()[0])? }} else {{ __bl_table.row_dicts()? }} }}"
                         )
                     } else {
                         format!(
-                            "{{ let __bl_table = {table}; if __bl_table.columns().len() == 1 {{ __bl_table.project::<serde_json::Value>(&__bl_table.columns()[0])? }} else {{ __bl_table.row_dicts()?.into_iter().map(|row| serde_json::to_value(row).map_err(|error| error.to_string())).collect::<Result<Vec<_>, String>>()? }} }}"
+                            "{{ let __bl_table = {table}; if __bl_table.columns().len() == 1 {{ __bl_table.project::<::serde_json::Value>(&__bl_table.columns()[0])? }} else {{ __bl_table.row_dicts()?.into_iter().map(|row| ::serde_json::to_value(row).map_err(|error| error.to_string())).collect::<::std::result::Result<Vec<_>, String>>()? }} }}"
                         )
                     }
                 }
@@ -2084,7 +2110,7 @@ fn emit_typed_expr(
             unreachable!("validated nullable argument")
         };
         return format!(
-            "match {} {{ Some(__bl_value) => __bl_value, None => {} }}",
+            "match {} {{ ::std::option::Option::Some(__bl_value) => __bl_value, ::std::option::Option::None => {} }}",
             emit_typed_expr(value, program, knowledge, env, Some(&actual)),
             emit_typed_expr(fallback, program, knowledge, env, Some(inner))
         );
@@ -2116,21 +2142,18 @@ fn emit_typed_expr(
             let lhs = if is_nullable(&left_ty) {
                 left_code
             } else {
-                format!("Some({left_code})")
+                format!("::std::option::Option::Some({left_code})")
             };
             let rhs = if is_nullable(&right_ty) {
                 right_code
             } else {
-                format!("Some({right_code})")
+                format!("::std::option::Option::Some({right_code})")
             };
-            if op == "and" {
+            if matches!(op.as_str(), "and" | "or") {
+                let left = fresh_local(right, "__bl_left", knowledge);
+                let stop = op == "or";
                 return format!(
-                    "{{ let __bl_left = {lhs}; if __bl_left == Some(false) {{ Some(false) }} else {{ let __bl_right = {rhs}; match (__bl_left, __bl_right) {{ (Some(true), right) => right, (_, Some(false)) => Some(false), _ => None }} }} }}"
-                );
-            }
-            if op == "or" {
-                return format!(
-                    "{{ let __bl_left = {lhs}; if __bl_left == Some(true) {{ Some(true) }} else {{ let __bl_right = {rhs}; match (__bl_left, __bl_right) {{ (Some(false), right) => right, (_, Some(true)) => Some(true), _ => None }} }} }}"
+                    "{{ let {left} = {lhs}; if {left} == ::std::option::Option::Some({stop}) {{ ::std::option::Option::Some({stop}) }} else {{ match ({left}, {rhs}) {{ (::std::option::Option::Some(_), right) => right, (_, ::std::option::Option::Some({stop})) => ::std::option::Option::Some({stop}), _ => ::std::option::Option::None }} }} }}"
                 );
             }
             let mut scope = env.clone();
@@ -2143,7 +2166,7 @@ fn emit_typed_expr(
             );
             let code = emit_typed_expr(&nonnull, program, knowledge, &scope, None);
             return format!(
-                "{{ let __bl_left = {lhs}; let __bl_right = {rhs}; match (__bl_left, __bl_right) {{ (Some(__bl_left), Some(__bl_right)) => Some({code}), _ => None }} }}"
+                "{{ match ({lhs}, {rhs}) {{ (::std::option::Option::Some(__bl_left), ::std::option::Option::Some(__bl_right)) => ::std::option::Option::Some({code}), _ => ::std::option::Option::None }} }}"
             );
         }
     }
@@ -2245,7 +2268,7 @@ fn emit_typed_expr(
                     _ => None,
                 });
                 let value = if nullable.is_some() {
-                    format!("Some({value})")
+                    format!("::std::option::Option::Some({value})")
                 } else {
                     value
                 };
@@ -2256,7 +2279,7 @@ fn emit_typed_expr(
         return format!("{{ {statements} {shape} {{ {members} }} }}");
     }
     if let Some(target) = cast {
-        expr = Expr::Call(format!("__bl_cast_to_{target}"), vec![expr]);
+        expr = Expr::Call(format!("#cast_to_{target}"), vec![expr]);
     }
     emit_expr_with(&expr, program, knowledge)
 }
@@ -2264,7 +2287,7 @@ fn emit_typed_expr(
 fn emit_calendar_target(expr: &Expr, program: &Program, knowledge: &[Knowledge]) -> String {
     match expr {
         Expr::List(items) => format!(
-            "blkit_core::temporal::CalendarTarget::Any(vec![{}])",
+            "::blkit_core::temporal::CalendarTarget::Any(vec![{}])",
             items
                 .iter()
                 .map(|item| emit_calendar_target(item, program, knowledge))
@@ -2272,17 +2295,17 @@ fn emit_calendar_target(expr: &Expr, program: &Program, knowledge: &[Knowledge])
                 .join(", ")
         ),
         Expr::Call(name, args) if name == "pattern" => format!(
-            "blkit_core::temporal::CalendarTarget::pattern(&({}))?",
+            "::blkit_core::temporal::CalendarTarget::pattern(&({}))?",
             emit_expr_with(&args[0], program, knowledge)
         ),
         Expr::Range(..) => {
             let r = emit_expr_with(expr, program, knowledge);
             format!(
-                "{{ let r = {r}; blkit_core::temporal::CalendarTarget::Range(r.lower.map(Into::into), r.upper.map(Into::into), r.include_lower, r.include_upper) }}"
+                "{{ let r = {r}; ::blkit_core::temporal::CalendarTarget::Range(r.lower.map(::std::convert::Into::into), r.upper.map(::std::convert::Into::into), r.include_lower, r.include_upper) }}"
             )
         }
         _ => format!(
-            "blkit_core::temporal::CalendarTarget::from({})",
+            "::blkit_core::temporal::CalendarTarget::from({})",
             emit_expr_with(expr, program, knowledge)
         ),
     }
@@ -2299,37 +2322,26 @@ fn type_label(ty: &Type) -> String {
 fn emit_dynamic_value(source: &str, ty: &Type, program: &Program) -> String {
     match ty {
         Type::Named(name) if name == "Number" => {
-            format!("serde_json::from_str::<serde_json::Value>(&({source}).to_string()).unwrap()")
+            format!(
+                "::serde_json::from_str::<::serde_json::Value>(&({source}).to_string()).unwrap()"
+            )
         }
         Type::Generic(kind, inner) if kind == "Dictionary" => {
             let converted = emit_dynamic_value("value", inner, program);
             format!(
-                "serde_json::Value::Object(({source}).into_iter().map(|(key, value)| (key, {converted})).collect())"
+                "::serde_json::Value::Object(({source}).into_iter().map(|(key, value)| (key, {converted})).collect())"
             )
         }
         Type::Generic(kind, inner) if kind == "List" => {
             let converted = emit_dynamic_value("value", inner, program);
             format!(
-                "serde_json::Value::Array(({source}).into_iter().map(|value| {converted}).collect())"
+                "::serde_json::Value::Array(({source}).into_iter().map(|value| {converted}).collect())"
             )
         }
-        Type::Named(name)
-            if let Some(record) = program.records.iter().find(|record| record.name == *name) =>
-        {
-            let mut converted = format!(
-                "{{ let object = {source}; let mut value = serde_json::to_value(&object).unwrap(); "
-            );
-            for (field, ty) in &record.fields {
-                let member = format!("object.{}.clone()", rust_record_field(program, name, field));
-                converted.push_str(&format!(
-                    "value[{field:?}] = {}; ",
-                    emit_dynamic_value(&member, ty, program)
-                ));
-            }
-            converted.push_str("value }");
-            converted
+        Type::Named(name) if program.records.iter().any(|record| record.name == *name) => {
+            format!("{name}::__bl_dynamic_value({source})")
         }
-        _ => format!("serde_json::to_value({source}).unwrap()"),
+        _ => format!("::serde_json::to_value({source}).unwrap()"),
     }
 }
 
@@ -2414,9 +2426,9 @@ fn emit_dictionary_entries(
             )
         } else if let Expr::Call(wrapper, args) = value
             && (args.len() == 1
-                && (matches!(wrapper.as_str(), "__bl_number_as_value" | "__bl_as_value")
-                    || wrapper.starts_with("__bl_named_as_value_"))
-                || wrapper == "__bl_collection_as_value" && args.len() == 2)
+                && (matches!(wrapper.as_str(), "#number_as_value" | "#as_value")
+                    || wrapper.starts_with("#named_as_value_"))
+                || wrapper == "#collection_as_value" && args.len() == 2)
         {
             let mut mapped_args = vec![Expr::Name(binding.clone())];
             mapped_args.extend(args.iter().skip(1).cloned());
@@ -2481,52 +2493,6 @@ fn fresh_local(expr: &Expr, base: &str, knowledge: &[Knowledge]) -> String {
     name
 }
 
-fn bind_filter_item(expr: &mut Expr, binding: &str) {
-    match expr {
-        Expr::FilterItem => *expr = Expr::Name(binding.into()),
-        Expr::InlinePredicate { body, .. } | Expr::NamedArgument(_, body) => {
-            bind_filter_item(body, binding)
-        }
-        Expr::Some {
-            bindings,
-            predicate,
-        } => {
-            for (_, source) in bindings {
-                bind_filter_item(source, binding);
-            }
-            bind_filter_item(predicate, binding);
-        }
-        Expr::Field(base, _) | Expr::Not(base) => bind_filter_item(base, binding),
-        Expr::Binary(left, _, right) | Expr::Index(left, right) | Expr::Sequence(left, right) => {
-            bind_filter_item(left, binding);
-            bind_filter_item(right, binding);
-        }
-        Expr::Call(name, args) if name == "__bl_list_filter" => {
-            bind_filter_item(&mut args[0], binding);
-        }
-        Expr::Call(_, args) | Expr::List(args) => {
-            for arg in args {
-                bind_filter_item(arg, binding);
-            }
-        }
-        Expr::Dictionary(entries) => {
-            for (_, value) in entries {
-                bind_filter_item(value, binding);
-            }
-        }
-        Expr::Iteration { source, body, .. } => {
-            bind_filter_item(source, binding);
-            bind_filter_item(body, binding);
-        }
-        Expr::Range(lower, upper, _, _) => {
-            for bound in lower.iter_mut().chain(upper.iter_mut()) {
-                bind_filter_item(bound, binding);
-            }
-        }
-        _ => {}
-    }
-}
-
 fn emit_expr_with(expr: &Expr, program: &Program, knowledge: &[Knowledge]) -> String {
     match expr {
         Expr::Number(value) => {
@@ -2540,7 +2506,7 @@ fn emit_expr_with(expr: &Expr, program: &Program, knowledge: &[Knowledge]) -> St
         Expr::String(value) => format!("String::from({value:?})"),
         Expr::Bool(value) => value.to_string(),
         Expr::Name(name) => format!("({name}).clone()"),
-        Expr::FilterItem => unreachable!("filter item must be bound before emission"),
+        Expr::FilterItem => "__bl_filter_value!()".into(),
         Expr::TableSelect { .. }
         | Expr::Column(_)
         | Expr::OuterVar(_)
@@ -2562,7 +2528,7 @@ fn emit_expr_with(expr: &Expr, program: &Program, knowledge: &[Knowledge]) -> St
                 emit_expr_with(&args[0], program, knowledge)
             )
         }
-        Expr::Call(name, args) if name == "__bl_emitted_table" => {
+        Expr::Call(name, args) if name == "#emitted" => {
             let [Expr::String(emitted)] = args.as_slice() else {
                 unreachable!()
             };
@@ -2571,13 +2537,13 @@ fn emit_expr_with(expr: &Expr, program: &Program, knowledge: &[Knowledge]) -> St
         Expr::Call(name, args) if name == "__bl_path_list" => {
             emit_expr_with(&args[0], program, knowledge)
         }
-        Expr::Call(name, args) if name.starts_with("__bl_cast_to_") => {
-            let target = name.strip_prefix("__bl_cast_to_").unwrap();
+        Expr::Call(name, args) if name.starts_with("#cast_to_") => {
+            let target = name.strip_prefix("#cast_to_").unwrap();
             let source = emit_expr_with(&args[0], program, knowledge);
             if target == "Number" {
-                format!("blkit_core::dictionary::cast_number({source})?")
+                format!("::blkit_core::dictionary::cast_number({source})?")
             } else {
-                format!("blkit_core::dictionary::cast::<{target}>({source})?")
+                format!("::blkit_core::dictionary::cast::<{target}>({source})?")
             }
         }
         Expr::Iteration {
@@ -2616,9 +2582,9 @@ fn emit_expr_with(expr: &Expr, program: &Program, knowledge: &[Knowledge]) -> St
         {
             let source = emit_expr_with(&args[0], program, knowledge);
             match name.as_str() {
-                "dictionaryMerge" => format!("blkit_core::dictionary::merge({source})?"),
+                "dictionaryMerge" => format!("::blkit_core::dictionary::merge({source})?"),
                 "dictionaryRemove" => format!(
-                    "blkit_core::dictionary::remove({source}, &{})?",
+                    "::blkit_core::dictionary::remove({source}, &{})?",
                     emit_expr_with(&args[1], program, knowledge)
                 ),
                 _ => {
@@ -2631,7 +2597,7 @@ fn emit_expr_with(expr: &Expr, program: &Program, knowledge: &[Knowledge]) -> St
                         format!("vec![{path}]")
                     };
                     let value = emit_expr_with(&args[2], program, knowledge);
-                    format!("blkit_core::dictionary::put({source}, &{path}, {value})?")
+                    format!("::blkit_core::dictionary::put({source}, &{path}, {value})?")
                 }
             }
         }
@@ -2649,7 +2615,7 @@ fn emit_expr_with(expr: &Expr, program: &Program, knowledge: &[Knowledge]) -> St
             } else {
                 name
             };
-            let result = format!("blkit_core::dictionary::{method}({base})?");
+            let result = format!("::blkit_core::dictionary::{method}({base})?");
             match name.as_str() {
                 "size" => format!("Number::from({result})"),
                 "__bl_dict_isEmpty" => format!("({result} == 0)"),
@@ -2668,7 +2634,7 @@ fn emit_expr_with(expr: &Expr, program: &Program, knowledge: &[Knowledge]) -> St
             let base = emit_expr_with(&args[0], program, knowledge);
             let key = emit_expr_with(&args[1], program, knowledge);
             if name == "has" {
-                format!("blkit_core::dictionary::has({base}, &{key})?")
+                format!("::blkit_core::dictionary::has({base}, &{key})?")
             } else {
                 let method = if name == "__bl_get_dynamic_number" {
                     "get_number"
@@ -2682,11 +2648,11 @@ fn emit_expr_with(expr: &Expr, program: &Program, knowledge: &[Knowledge]) -> St
                 } else {
                     format!("vec![{key}]")
                 };
-                format!("blkit_core::dictionary::{method}({base}, &{path})?")
+                format!("::blkit_core::dictionary::{method}({base}, &{path})?")
             }
         }
         Expr::Sequence(start, end) => format!(
-            "blkit_core::number_ops::sequence({}, {}, Number::ONE)?",
+            "::blkit_core::number_ops::sequence({}, {}, Number::ONE)?",
             emit_expr_with(start, program, knowledge),
             emit_expr_with(end, program, knowledge)
         ),
@@ -2704,33 +2670,31 @@ fn emit_expr_with(expr: &Expr, program: &Program, knowledge: &[Knowledge]) -> St
                 .map(|(key, value)| format!("({key:?}.to_owned(), {value})"))
                 .collect::<Vec<_>>()
                 .join(", ");
-            format!("{{ {statements} std::collections::BTreeMap::from([{pairs}]) }}")
+            format!("{{ {statements} ::std::collections::BTreeMap::from([{pairs}]) }}")
         }
-        Expr::Call(name, args) if name == "__bl_collection_as_value" => {
+        Expr::Call(name, args) if name == "#collection_as_value" => {
             let Expr::String(label) = &args[1] else {
                 unreachable!()
             };
             let ty = crate::compiler::type_ref(label).expect("validated collection type");
             emit_dynamic_value(&emit_expr_with(&args[0], program, knowledge), &ty, program)
         }
-        Expr::Call(name, args) if name.starts_with("__bl_named_as_value_") => {
-            let shape = name.strip_prefix("__bl_named_as_value_").unwrap();
+        Expr::Call(name, args) if name.starts_with("#named_as_value_") => {
+            let shape = name.strip_prefix("#named_as_value_").unwrap();
             emit_dynamic_value(
                 &emit_expr_with(&args[0], program, knowledge),
                 &Type::Named(shape.into()),
                 program,
             )
         }
-        Expr::Call(name, args)
-            if matches!(name.as_str(), "__bl_number_as_value" | "__bl_as_value") =>
-        {
+        Expr::Call(name, args) if matches!(name.as_str(), "#number_as_value" | "#as_value") => {
             let value = emit_expr_with(&args[0], program, knowledge);
-            if name == "__bl_number_as_value" {
+            if name == "#number_as_value" {
                 format!(
-                    "serde_json::from_str::<serde_json::Value>(&({value}).to_string()).unwrap()"
+                    "::serde_json::from_str::<::serde_json::Value>(&({value}).to_string()).unwrap()"
                 )
             } else {
-                format!("serde_json::to_value({value}).unwrap()")
+                format!("::serde_json::to_value({value}).unwrap()")
             }
         }
         Expr::Call(name, args)
@@ -2744,7 +2708,7 @@ fn emit_expr_with(expr: &Expr, program: &Program, knowledge: &[Knowledge]) -> St
             };
             let source = emit_expr_with(&args[0], program, knowledge);
             format!(
-                "({source}).iter().map(|item| item.get({field:?}).cloned().ok_or_else(|| format!(\"missing dictionary key: {{}}\", {field:?}))).collect::<Result<Vec<_>, String>>()?"
+                "({source}).iter().map(|item| item.get({field:?}).cloned().ok_or_else(|| format!(\"missing dictionary key: {{}}\", {field:?}))).collect::<::std::result::Result<Vec<_>, String>>()?"
             )
         }
         Expr::Call(name, args) if name == "__bl_projection" => {
@@ -2777,7 +2741,7 @@ fn emit_expr_with(expr: &Expr, program: &Program, knowledge: &[Knowledge]) -> St
             let step = args.get(2).map_or("Number::ONE".to_owned(), |arg| {
                 emit_expr_with(arg, program, knowledge)
             });
-            format!("blkit_core::number_ops::sequence({start}, {end}, {step})?")
+            format!("::blkit_core::number_ops::sequence({start}, {end}, {step})?")
         }
         Expr::Call(name, args)
             if matches!(name.as_str(), "all" | "any")
@@ -2790,21 +2754,21 @@ fn emit_expr_with(expr: &Expr, program: &Program, knowledge: &[Knowledge]) -> St
             let values = fresh_local(expr, "__bl_sort_values", knowledge);
             let source = emit_expr_with(&args[0], program, knowledge);
             let compare = if name.starts_with("__bl_sort_point_") {
-                "blkit_core::temporal::compare_checked(left, right, __bl_temporal_clock.clone())"
+                "::blkit_core::temporal::compare_checked(left, right, __bl_clock!())"
             } else {
-                "Ok(left.cmp(right))"
+                "::std::result::Result::Ok(left.cmp(right))"
             };
             let (setup, priorities, descending) = match name.rsplit('_').next().unwrap() {
-                "natural" => (String::new(), "None".to_string(), "false".to_string()),
+                "natural" => (String::new(), "::std::option::Option::None".to_string(), "false".to_string()),
                 "direction" => (format!("let order = {};", emit_expr_with(&args[1], program, knowledge)),
-                    "None".to_string(),
-                    "match order.as_str() { \"asc\" => false, \"desc\" => true, _ => return Err(\"invalid sort order: expected asc or desc\".into()) }".to_string()),
+                    "::std::option::Option::None".to_string(),
+                    "match order.as_str() { \"asc\" => false, \"desc\" => true, _ => return ::std::result::Result::Err(\"invalid sort order: expected asc or desc\".into()) }".to_string()),
                 "priority" => (format!("let priority = {};", emit_expr_with(&args[1], program, knowledge)),
-                    "Some(priority.as_slice())".to_string(), "false".to_string()),
+                    "::std::option::Option::Some(priority.as_slice())".to_string(), "false".to_string()),
                 _ => unreachable!(),
             };
             format!(
-                "{{ let {values} = {source}; {setup} blkit_core::list_ops::sort_checked({values}, {priorities}, {descending}, |left, right| {compare})? }}"
+                "{{ let {values} = {source}; {setup} ::blkit_core::list_ops::sort_checked({values}, {priorities}, {descending}, |left, right| {compare})? }}"
             )
         }
         Expr::Call(name, args)
@@ -2903,7 +2867,7 @@ fn emit_expr_with(expr: &Expr, program: &Program, knowledge: &[Knowledge]) -> St
                             .collect::<Vec<_>>()
                     };
                     let combined = format!(
-                        "std::iter::empty(){}",
+                        "::std::iter::empty(){}",
                         sources
                             .iter()
                             .map(|source| format!(".chain({source})"))
@@ -2962,10 +2926,15 @@ fn emit_expr_with(expr: &Expr, program: &Program, knowledge: &[Knowledge]) -> St
                 }
                 "__bl_list_sublist" => {
                     let start = emit_expr_with(&args[1], program, knowledge);
-                    let length = args.get(2).map_or("None".into(), |arg| {
-                        format!("Some({})", emit_expr_with(arg, program, knowledge))
-                    });
-                    format!("blkit_core::list_ops::sublist(&({a}), {start}, {length})?")
+                    let length = args
+                        .get(2)
+                        .map_or("::std::option::Option::None".into(), |arg| {
+                            format!(
+                                "::std::option::Option::Some({})",
+                                emit_expr_with(arg, program, knowledge)
+                            )
+                        });
+                    format!("::blkit_core::list_ops::sublist(&({a}), {start}, {length})?")
                 }
                 "__bl_list_insertBefore_scalar"
                 | "__bl_list_insertBefore_spread"
@@ -3006,7 +2975,7 @@ fn emit_expr_with(expr: &Expr, program: &Program, knowledge: &[Knowledge]) -> St
                         ""
                     };
                     format!(
-                        "{{ let {mutable}{items} = {a}; let {index} = blkit_core::list_ops::position({items}.len(), {position})?; {edit} }}"
+                        "{{ let {mutable}{items} = {a}; let {index} = ::blkit_core::list_ops::position({items}.len(), {position})?; {edit} }}"
                     )
                 }
                 _ => unreachable!(),
@@ -3021,23 +2990,22 @@ fn emit_expr_with(expr: &Expr, program: &Program, knowledge: &[Knowledge]) -> St
             let base = emit_expr_with(&args[0], program, knowledge);
             let key = emit_expr_with(&args[1], program, knowledge);
             format!(
-                "{{ let {items} = {base}; let {position} = {key}; if {position}.fract() != Number::ZERO || {position} == Number::ZERO {{ return Err(String::from(\"invalid list position\")); }} let {length} = Number::from({items}.len()); let {offset} = if {position} > Number::ZERO {{ {position} - Number::ONE }} else {{ {length} + {position} }}; let {index} = rust_decimal::prelude::ToPrimitive::to_usize(&{offset}).ok_or_else(|| String::from(\"list position out of bounds\"))?; {items}.get({index}).cloned().ok_or_else(|| String::from(\"list position out of bounds\"))? }}"
+                "{{ let {items} = {base}; let {position} = {key}; if {position}.fract() != Number::ZERO || {position} == Number::ZERO {{ return ::std::result::Result::Err(String::from(\"invalid list position\")); }} let {length} = Number::from({items}.len()); let {offset} = if {position} > Number::ZERO {{ {position} - Number::ONE }} else {{ {length} + {position} }}; let {index} = rust_decimal::prelude::ToPrimitive::to_usize(&{offset}).ok_or_else(|| String::from(\"list position out of bounds\"))?; {items}.get({index}).cloned().ok_or_else(|| String::from(\"list position out of bounds\"))? }}"
             )
         }
         Expr::Call(name, args) if name == "__bl_list_filter" => {
             let result = fresh_local(expr, "__bl_filter_result", knowledge);
             let item = fresh_local(expr, "__bl_filter_item", knowledge);
             let base = emit_expr_with(&args[0], program, knowledge);
-            let mut key = args[1].clone();
-            bind_filter_item(&mut key, &item);
-            let predicate = emit_expr_with(&key, program, knowledge);
+            // Keep .item lexical even when a typed argument is emitted early.
+            let predicate = emit_expr_with(&args[1], program, knowledge);
             format!(
-                "{{ let mut {result} = Vec::new(); for {item} in {base} {{ if {predicate} {{ {result}.push({item}); }} }} {result} }}"
+                "{{ let mut {result} = Vec::new(); for {item} in {base} {{ #[allow(unused_macros)] macro_rules! __bl_filter_value {{ () => {{ {item}.clone() }} }} if {predicate} {{ {result}.push({item}); }} }} {result} }}"
             )
         }
         Expr::Call(name, args) if name == "__bl_index_named" => {
             format!(
-                "blkit_core::dictionary::get({}, &[{}])?",
+                "::blkit_core::dictionary::get({}, &[{}])?",
                 emit_expr_with(&args[0], program, knowledge),
                 emit_expr_with(&args[1], program, knowledge)
             )
@@ -3065,24 +3033,24 @@ fn emit_expr_with(expr: &Expr, program: &Program, knowledge: &[Knowledge]) -> St
                 .collect::<Vec<_>>();
             if matches!(name.as_str(), "financialYear" | "financialYearQuarter") {
                 format!(
-                    "blkit_core::temporal::financial::financial_year({}, {}, {})?",
+                    "::blkit_core::temporal::financial::financial_year({}, {}, {})?",
                     values[0],
                     values[1],
                     name == "financialYearQuarter"
                 )
             } else if values.len() == 2 {
                 format!(
-                    "blkit_core::temporal::financial::difference({}, {}, {name:?}, \"calendar\", false)?",
+                    "::blkit_core::temporal::financial::difference({}, {}, {name:?}, \"calendar\", false)?",
                     values[0], values[1]
                 )
             } else if values.len() == 3 {
                 format!(
-                    "blkit_core::temporal::financial::difference_three({}, {}, {name:?}, {})?",
+                    "::blkit_core::temporal::financial::difference_three({}, {}, {name:?}, {})?",
                     values[0], values[1], values[2]
                 )
             } else {
                 format!(
-                    "blkit_core::temporal::financial::difference({}, {}, {name:?}, &({}), {})?",
+                    "::blkit_core::temporal::financial::difference({}, {}, {name:?}, &({}), {})?",
                     values[0], values[1], values[2], values[3]
                 )
             }
@@ -3134,14 +3102,14 @@ fn emit_expr_with(expr: &Expr, program: &Program, knowledge: &[Knowledge]) -> St
             };
             let offset = if is_count { 2 } else { 1 };
             let first = if numeric > 0 {
-                format!("Some({})", values[offset])
+                format!("::std::option::Option::Some({})", values[offset])
             } else {
-                "None".into()
+                "::std::option::Option::None".into()
             };
             let second = if numeric > 1 {
-                format!("Some({})", values[offset + 1])
+                format!("::std::option::Option::Some({})", values[offset + 1])
             } else {
-                "None".into()
+                "::std::option::Option::None".into()
             };
             let calendar_index = offset + numeric;
             let calendar = if name == "isPublicHoliday"
@@ -3155,9 +3123,9 @@ fn emit_expr_with(expr: &Expr, program: &Program, knowledge: &[Knowledge]) -> St
                         | "businessDaysBetween"
                 ) && values.len() > calendar_index
             {
-                format!("Some(&({}))", values[calendar_index])
+                format!("::std::option::Option::Some(&({}))", values[calendar_index])
             } else {
-                "None".into()
+                "::std::option::Option::None".into()
             };
             let strict = if values.len() > calendar_index + 1 {
                 values[calendar_index + 1].clone()
@@ -3166,17 +3134,17 @@ fn emit_expr_with(expr: &Expr, program: &Program, knowledge: &[Knowledge]) -> St
             };
             if is_predicate {
                 format!(
-                    "blkit_core::temporal::business::predicate({}, {name:?}, {calendar})?",
+                    "::blkit_core::temporal::business::predicate({}, {name:?}, {calendar})?",
                     values[0]
                 )
             } else if is_count {
                 format!(
-                    "blkit_core::temporal::business::count_between({}, {}, {calendar}, {strict})?",
+                    "::blkit_core::temporal::business::count_between({}, {}, {calendar}, {strict})?",
                     values[0], values[1]
                 )
             } else {
                 format!(
-                    "blkit_core::temporal::business::operation({}, {name:?}, {first}, {second}, {calendar}, {strict})?",
+                    "::blkit_core::temporal::business::operation({}, {name:?}, {first}, {second}, {calendar}, {strict})?",
                     values[0]
                 )
             }
@@ -3199,13 +3167,15 @@ fn emit_expr_with(expr: &Expr, program: &Program, knowledge: &[Knowledge]) -> St
                     };
                     let emitted = emit_expr_with(value, program, knowledge);
                     if key == "dedupeBy" {
-                        options.push_str(&format!("{dedupe} = Some({emitted}); "));
+                        options.push_str(&format!(
+                            "{dedupe} = ::std::option::Option::Some({emitted}); "
+                        ));
                     } else {
                         options.push_str(&format!("{tiebreak} = {emitted}; "));
                     }
                 }
                 format!(
-                    "{{ let {calendar_binding} = {calendars}; let mut {dedupe}: ::std::option::Option<String> = None; let mut {tiebreak} = String::from(\"first\"); {options} blkit_core::temporal::Calendar::merge({calendar_binding}, {dedupe}.as_deref(), &{tiebreak})? }}"
+                    "{{ let {calendar_binding} = {calendars}; let mut {dedupe}: ::std::option::Option<String> = ::std::option::Option::None; let mut {tiebreak} = String::from(\"first\"); {options} ::blkit_core::temporal::Calendar::merge({calendar_binding}, {dedupe}.as_deref(), &{tiebreak})? }}"
                 )
             } else {
                 let calendar = emit_expr_with(&args[0], program, knowledge);
@@ -3241,7 +3211,7 @@ fn emit_expr_with(expr: &Expr, program: &Program, knowledge: &[Knowledge]) -> St
                 "validFrom" => format!("({a}).valid_from().clone()"),
                 "validTo" => format!("({a}).valid_to().clone()"),
                 "validRange" => format!("({a}).valid_range()"),
-                "entryName" => format!("blkit_core::temporal::entry_name(&({a}))?"),
+                "entryName" => format!("::blkit_core::temporal::entry_name(&({a}))?"),
                 "entryValue" => format!("({a}).value.clone()"),
                 "next" | "prev" => format!(
                     "({a}).adjacent({}, {}, {})?",
@@ -3260,9 +3230,9 @@ fn emit_expr_with(expr: &Expr, program: &Program, knowledge: &[Knowledge]) -> St
                     };
                     let range = b.unwrap();
                     let fields = if name.ends_with("_calendar") {
-                        "Some(r.start), Some(r.end), r.include_start, r.include_end"
+                        "::std::option::Option::Some(r.start), ::std::option::Option::Some(r.end), r.include_start, r.include_end"
                     } else {
-                        "r.lower.map(Into::into), r.upper.map(Into::into), r.include_lower, r.include_upper"
+                        "r.lower.map(::std::convert::Into::into), r.upper.map(::std::convert::Into::into), r.include_lower, r.include_upper"
                     };
                     format!("{{ let r = {range}; ({a}).{method}({fields})? }}")
                 }
@@ -3273,13 +3243,11 @@ fn emit_expr_with(expr: &Expr, program: &Program, knowledge: &[Knowledge]) -> St
             let field = name.rsplit('_').next().unwrap();
             let value = emit_expr_with(&args[0], program, knowledge);
             if field == "offset" {
-                format!(
-                    "blkit_core::temporal::offset_property(&({value}), __bl_temporal_clock.clone())?"
-                )
+                format!("::blkit_core::temporal::offset_property(&({value}), __bl_clock!())?")
             } else if name.starts_with("__bl_temporal_text_") {
-                format!("blkit_core::temporal::text_property(&({value}), {field:?})?")
+                format!("::blkit_core::temporal::text_property(&({value}), {field:?})?")
             } else {
-                format!("blkit_core::temporal::number_property(&({value}), {field:?})?")
+                format!("::blkit_core::temporal::number_property(&({value}), {field:?})?")
             }
         }
         Expr::Call(name, args) if name.starts_with("__bl_duration_op_") => {
@@ -3306,7 +3274,7 @@ fn emit_expr_with(expr: &Expr, program: &Program, knowledge: &[Knowledge]) -> St
                 _ => unreachable!(),
             };
             format!(
-                "blkit_core::temporal::{method}({}, {})?",
+                "::blkit_core::temporal::{method}({}, {})?",
                 emit_expr_with(&args[0], program, knowledge),
                 emit_expr_with(&args[1], program, knowledge)
             )
@@ -3331,38 +3299,6 @@ fn emit_expr_with(expr: &Expr, program: &Program, knowledge: &[Knowledge]) -> St
             "({}).normalize().to_string()",
             emit_expr_with(&args[0], program, knowledge)
         ),
-        Expr::Call(name, args)
-            if knowledge
-                .iter()
-                .any(|model| model.name == *name && model.braced) =>
-        {
-            let model = knowledge.iter().find(|model| model.name == *name).unwrap();
-            let arguments = args
-                .iter()
-                .zip(&model.params)
-                .enumerate()
-                .map(|(index, (arg, (_, ty)))| {
-                    format!(
-                        "let __bl_knowledge_arg_{index}: {} = {};",
-                        rust_type(ty),
-                        emit_expr_with(arg, program, knowledge)
-                    )
-                })
-                .collect::<Vec<_>>()
-                .join(" ");
-            let params = model
-                .params
-                .iter()
-                .enumerate()
-                .map(|(index, (param, _))| format!("let {param} = __bl_knowledge_arg_{index};"))
-                .collect::<Vec<_>>()
-                .join(" ");
-            let env = model.params.iter().cloned().collect();
-            format!(
-                "{{ {arguments} {params} {} }}",
-                emit_typed_expr(&model.body, program, knowledge, &env, Some(&model.output))
-            )
-        }
         Expr::Call(name, args)
             if name.starts_with("__bl_point_") || name.starts_with("__bl_range_") =>
         {
@@ -3396,21 +3332,21 @@ fn emit_expr_with(expr: &Expr, program: &Program, knowledge: &[Knowledge]) -> St
                 format!("*bound {operator} __bl_right")
             };
             format!(
-                "{{ let __bl_left = {a}; let __bl_right = {b}; {range}.{field}.as_ref().is_some_and(|bound| {comparison}) }}"
+                "{{ let (__bl_left, __bl_right) = ({a}, {b}); {range}.{field}.as_ref().is_some_and(|bound| {comparison}) }}"
             )
         }
         Expr::Call(name, args) if name == "__bl_with_offset_time" => format!(
-            "blkit_core::temporal::with_offset_time({}, {}, __bl_temporal_clock.clone())?",
+            "::blkit_core::temporal::with_offset_time({}, {}, __bl_clock!())?",
             emit_expr_with(&args[0], program, knowledge),
             emit_expr_with(&args[1], program, knowledge)
         ),
         Expr::Call(name, args) if name == "withOffset" => format!(
-            "blkit_core::temporal::with_offset_datetime({}, {})?",
+            "::blkit_core::temporal::with_offset_datetime({}, {})?",
             emit_expr_with(&args[0], program, knowledge),
             emit_expr_with(&args[1], program, knowledge)
         ),
         Expr::Call(name, args) if name == "withTimezone" => format!(
-            "blkit_core::temporal::with_timezone({}, &({}))?",
+            "::blkit_core::temporal::with_timezone({}, &({}))?",
             emit_expr_with(&args[0], program, knowledge),
             emit_expr_with(&args[1], program, knowledge)
         ),
@@ -3421,7 +3357,7 @@ fn emit_expr_with(expr: &Expr, program: &Program, knowledge: &[Knowledge]) -> St
             ) =>
         {
             format!(
-                "blkit_core::temporal::strip_zone({}, {name:?})",
+                "::blkit_core::temporal::strip_zone({}, {name:?})",
                 emit_expr_with(&args[0], program, knowledge)
             )
         }
@@ -3431,7 +3367,7 @@ fn emit_expr_with(expr: &Expr, program: &Program, knowledge: &[Knowledge]) -> St
                 .map(|arg| emit_expr_with(arg, program, knowledge))
                 .collect::<Vec<_>>();
             format!(
-                "blkit_core::temporal::date_from_parts({}, {}, {})?",
+                "::blkit_core::temporal::date_from_parts({}, {}, {})?",
                 a[0], a[1], a[2]
             )
         }
@@ -3442,31 +3378,31 @@ fn emit_expr_with(expr: &Expr, program: &Program, knowledge: &[Knowledge]) -> St
                 .collect::<Vec<_>>();
             let offset = a
                 .get(3)
-                .map_or("None".to_string(), |value| format!("Some({value})"));
+                .map_or("::std::option::Option::None".to_string(), |value| {
+                    format!("::std::option::Option::Some({value})")
+                });
             format!(
-                "blkit_core::temporal::time_from_parts({}, {}, {}, {offset})?",
+                "::blkit_core::temporal::time_from_parts({}, {}, {}, {offset})?",
                 a[0], a[1], a[2]
             )
         }
         Expr::Call(name, args) if name == "__bl_datetime_parts" => format!(
-            "blkit_core::temporal::combine({}, {})?",
+            "::blkit_core::temporal::combine({}, {})?",
             emit_expr_with(&args[0], program, knowledge),
             emit_expr_with(&args[1], program, knowledge)
         ),
         Expr::Call(name, args) if name == "__bl_extract_date" => format!(
-            "blkit_core::temporal::extract_date({})",
+            "::blkit_core::temporal::extract_date({})",
             emit_expr_with(&args[0], program, knowledge)
         ),
         Expr::Call(name, args) if name == "__bl_extract_time" => format!(
-            "blkit_core::temporal::extract_time({})",
+            "::blkit_core::temporal::extract_time({})",
             emit_expr_with(&args[0], program, knowledge)
         ),
         Expr::Call(name, _) if name == "today" => {
-            "blkit_core::temporal::today(__bl_temporal_clock.clone())".into()
+            "::blkit_core::temporal::today(__bl_clock!())".into()
         }
-        Expr::Call(name, _) if name == "now" => {
-            "blkit_core::temporal::now(__bl_temporal_clock.clone())".into()
-        }
+        Expr::Call(name, _) if name == "now" => "::blkit_core::temporal::now(__bl_clock!())".into(),
         Expr::Call(name, args)
             if matches!(name.as_str(), "dtDuration" | "ymDuration")
                 && !knowledge.iter().any(|item| item.name == *name) =>
@@ -3553,7 +3489,7 @@ fn emit_expr_with(expr: &Expr, program: &Program, knowledge: &[Knowledge]) -> St
             let scale = args.get(1).map_or("Number::ZERO".into(), |arg| {
                 emit_expr_with(arg, program, knowledge)
             });
-            format!("blkit_core::number_ops::round({value}, {scale}, {name:?})?")
+            format!("::blkit_core::number_ops::round({value}, {scale}, {name:?})?")
         }
         Expr::Call(name, args) if name.starts_with("__bl_aggregate_") => {
             let operation = name.strip_prefix("__bl_aggregate_").unwrap();
@@ -3561,25 +3497,25 @@ fn emit_expr_with(expr: &Expr, program: &Program, knowledge: &[Knowledge]) -> St
             let values = emit_expr_with(&args[0], program, knowledge);
             match (operation, kind) {
                 ("mode", "number") => format!(
-                    "{{ let mut modes = blkit_core::list_ops::modes(&({values}))?; modes.sort(); modes }}"
+                    "{{ let mut modes = ::blkit_core::list_ops::modes(&({values}))?; modes.sort(); modes }}"
                 ),
                 ("mode", "point") => format!(
-                    "blkit_core::list_ops::modes_checked(&({values}), |left, right| blkit_core::temporal::compare_checked(left, right, __bl_temporal_clock.clone()).map(|order| order.is_eq()))?"
+                    "::blkit_core::list_ops::modes_checked(&({values}), |left, right| ::blkit_core::temporal::compare_checked(left, right, __bl_clock!()).map(|order| order.is_eq()))?"
                 ),
-                ("mode", _) => format!("blkit_core::list_ops::modes(&({values}))?"),
+                ("mode", _) => format!("::blkit_core::list_ops::modes(&({values}))?"),
                 ("min" | "max", _) => {
                     let compare = if kind == "point" {
-                        "blkit_core::temporal::compare_checked(left, right, __bl_temporal_clock.clone())"
+                        "::blkit_core::temporal::compare_checked(left, right, __bl_clock!())"
                     } else {
-                        "Ok(left.cmp(right))"
+                        "::std::result::Result::Ok(left.cmp(right))"
                     };
                     format!(
-                        "blkit_core::list_ops::extreme(&({values}), {}, |left, right| {compare})?",
+                        "::blkit_core::list_ops::extreme(&({values}), {}, |left, right| {compare})?",
                         operation == "max"
                     )
                 }
                 ("sum" | "mean" | "median", "dt" | "ym") => format!(
-                    "blkit_core::temporal::{}({operation:?}, &({values}))?",
+                    "::blkit_core::temporal::{}({operation:?}, &({values}))?",
                     if kind == "dt" {
                         "aggregate_dt"
                     } else {
@@ -3589,15 +3525,15 @@ fn emit_expr_with(expr: &Expr, program: &Program, knowledge: &[Knowledge]) -> St
                 ("sum" | "mean", "nullableNumber") => format!(
                     "{{ let __bl_values = ({values}).into_iter().flatten().collect::<Vec<Number>>(); {} }}",
                     if operation == "sum" {
-                        "blkit_core::number_ops::aggregate(\"sum\", &__bl_values)?"
+                        "::blkit_core::number_ops::aggregate(\"sum\", &__bl_values)?"
                     } else {
-                        "if __bl_values.is_empty() { None } else { Some(blkit_core::number_ops::aggregate(\"mean\", &__bl_values)?) }"
+                        "if __bl_values.is_empty() { ::std::option::Option::None } else { ::std::option::Option::Some(::blkit_core::number_ops::aggregate(\"mean\", &__bl_values)?) }"
                     }
                 ),
                 ("mean", "number") => format!(
-                    "{{ let __bl_values = {values}; if __bl_values.is_empty() {{ None }} else {{ Some(blkit_core::number_ops::aggregate(\"mean\", &__bl_values)?) }} }}"
+                    "{{ let __bl_values = {values}; if __bl_values.is_empty() {{ ::std::option::Option::None }} else {{ ::std::option::Option::Some(::blkit_core::number_ops::aggregate(\"mean\", &__bl_values)?) }} }}"
                 ),
-                _ => format!("blkit_core::number_ops::aggregate({operation:?}, &({values}))?"),
+                _ => format!("::blkit_core::number_ops::aggregate({operation:?}, &({values}))?"),
             }
         }
         Expr::Call(name, args)
@@ -3607,11 +3543,11 @@ fn emit_expr_with(expr: &Expr, program: &Program, knowledge: &[Knowledge]) -> St
             let separators = if args.len() == 3 {
                 let group = emit_expr_with(&args[1], program, knowledge);
                 let decimal = emit_expr_with(&args[2], program, knowledge);
-                format!("Some((({group}).as_str(), ({decimal}).as_str()))")
+                format!("::std::option::Option::Some((({group}).as_str(), ({decimal}).as_str()))")
             } else {
-                "None".into()
+                "::std::option::Option::None".into()
             };
-            format!("blkit_core::number_ops::number(&({text}), {separators})?")
+            format!("::blkit_core::number_ops::number(&({text}), {separators})?")
         }
         Expr::Call(name, args)
             if matches!(
@@ -3639,12 +3575,12 @@ fn emit_expr_with(expr: &Expr, program: &Program, knowledge: &[Knowledge]) -> St
                 "odd" | "even" | "isPositive" | "isNegative" | "isZero"
             ) {
                 format!(
-                    "blkit_core::number_ops::predicate({name:?}, {})?",
+                    "::blkit_core::number_ops::predicate({name:?}, {})?",
                     values[0]
                 )
             } else {
                 format!(
-                    "blkit_core::number_ops::math({name:?}, &[{}])?",
+                    "::blkit_core::number_ops::math({name:?}, &[{}])?",
                     values.join(", ")
                 )
             }
@@ -3662,34 +3598,38 @@ fn emit_expr_with(expr: &Expr, program: &Program, knowledge: &[Knowledge]) -> St
             let flags = |index: usize| {
                 values
                     .get(index)
-                    .map_or("None".to_owned(), |flag| format!("Some(({flag}).as_str())"))
+                    .map_or("::std::option::Option::None".to_owned(), |flag| {
+                        format!("::std::option::Option::Some(({flag}).as_str())")
+                    })
             };
             match name.as_str() {
-                "string" => format!("blkit_core::string_ops::scalar(&({a}))?"),
+                "string" => format!("::blkit_core::string_ops::scalar(&({a}))?"),
                 "stringJoin" => format!(
-                    "blkit_core::string_ops::join_wrapped(&({a}), &({}), &({}), &({}))",
+                    "::blkit_core::string_ops::join_wrapped(&({a}), &({}), &({}), &({}))",
                     values.get(1).map_or("String::new()", String::as_str),
                     values.get(2).map_or("String::new()", String::as_str),
                     values.get(3).map_or("String::new()", String::as_str),
                 ),
                 "zipStringJoin" => format!(
-                    "blkit_core::string_ops::zip_join(&({a}), &({}), &({}), &({}))?",
+                    "::blkit_core::string_ops::zip_join(&({a}), &({}), &({}), &({}))?",
                     values.get(1).map_or("String::new()", String::as_str),
                     values.get(2).map_or("String::new()", String::as_str),
                     values.get(3).map_or("String::new()", String::as_str),
                 ),
-                "stringLength" => format!("blkit_core::string_ops::string_length(&({a}))"),
-                "indexOf" => format!("blkit_core::string_ops::index_of(&({a}), &({b}))"),
+                "stringLength" => format!("::blkit_core::string_ops::string_length(&({a}))"),
+                "indexOf" => format!("::blkit_core::string_ops::index_of(&({a}), &({b}))"),
                 "substring" => format!(
-                    "blkit_core::string_ops::substring(&({a}), {b}, {})?",
+                    "::blkit_core::string_ops::substring(&({a}), {b}, {})?",
                     values
                         .get(2)
-                        .map_or("None".to_owned(), |length| format!("Some({length})"))
+                        .map_or("::std::option::Option::None".to_owned(), |length| format!(
+                            "::std::option::Option::Some({length})"
+                        ))
                 ),
-                "charAt" => format!("blkit_core::string_ops::char_at(&({a}), {b})?"),
-                "reverse" => format!("blkit_core::string_ops::reverse(&({a}))"),
+                "charAt" => format!("::blkit_core::string_ops::char_at(&({a}), {b})?"),
+                "reverse" => format!("::blkit_core::string_ops::reverse(&({a}))"),
                 "padLeading" | "padTrailing" => format!(
-                    "blkit_core::string_ops::{}(&({a}), {b}, {})?",
+                    "::blkit_core::string_ops::{}(&({a}), {b}, {})?",
                     if name == "padLeading" {
                         "pad_leading"
                     } else {
@@ -3697,9 +3637,9 @@ fn emit_expr_with(expr: &Expr, program: &Program, knowledge: &[Knowledge]) -> St
                     },
                     flags(2)
                 ),
-                "repeat" => format!("blkit_core::string_ops::repeat(&({a}), {b})?"),
+                "repeat" => format!("::blkit_core::string_ops::repeat(&({a}), {b})?"),
                 "substringBefore" | "substringAfter" => format!(
-                    "blkit_core::string_ops::{}(&({a}), &({b})).to_owned()",
+                    "::blkit_core::string_ops::{}(&({a}), &({b})).to_owned()",
                     if name == "substringBefore" {
                         "before"
                     } else {
@@ -3724,19 +3664,19 @@ fn emit_expr_with(expr: &Expr, program: &Program, knowledge: &[Knowledge]) -> St
                         _ => "ends_with",
                     }
                 ),
-                "isBlank" => format!("blkit_core::string_ops::is_blank(&({a}))"),
+                "isBlank" => format!("::blkit_core::string_ops::is_blank(&({a}))"),
                 "isEmpty" => format!("({a}).is_empty()"),
-                "split" => format!("blkit_core::string_ops::split(&({a}), &({b}))?"),
+                "split" => format!("::blkit_core::string_ops::split(&({a}), &({b}))?"),
                 "matches" => format!(
-                    "blkit_core::string_ops::matches(&({a}), &({b}), {})?",
+                    "::blkit_core::string_ops::matches(&({a}), &({b}), {})?",
                     flags(2)
                 ),
                 "replace" => format!(
-                    "blkit_core::string_ops::replace(&({a}), &({b}), &({c}), {})?",
+                    "::blkit_core::string_ops::replace(&({a}), &({b}), &({c}), {})?",
                     flags(3)
                 ),
                 "extract" => format!(
-                    "blkit_core::string_ops::extract(&({a}), &({b}), {})?",
+                    "::blkit_core::string_ops::extract(&({a}), &({b}), {})?",
                     flags(2)
                 ),
                 _ => unreachable!(),
@@ -3772,14 +3712,18 @@ fn emit_expr_with(expr: &Expr, program: &Program, knowledge: &[Knowledge]) -> St
         }
         Expr::Range(lower, upper, include_lower, include_upper) => format!(
             "BlRange {{ lower: {}, upper: {}, include_lower: {include_lower}, include_upper: {include_upper} }}",
-            lower.as_ref().map_or("None".into(), |value| format!(
-                "Some({})",
-                emit_expr_with(value, program, knowledge)
-            )),
-            upper.as_ref().map_or("None".into(), |value| format!(
-                "Some({})",
-                emit_expr_with(value, program, knowledge)
-            ))
+            lower
+                .as_ref()
+                .map_or("::std::option::Option::None".into(), |value| format!(
+                    "::std::option::Option::Some({})",
+                    emit_expr_with(value, program, knowledge)
+                )),
+            upper
+                .as_ref()
+                .map_or("::std::option::Option::None".into(), |value| format!(
+                    "::std::option::Option::Some({})",
+                    emit_expr_with(value, program, knowledge)
+                ))
         ),
         Expr::List(elements) => format!(
             "vec![{}]",
@@ -3812,7 +3756,7 @@ fn emit_expr_with(expr: &Expr, program: &Program, knowledge: &[Knowledge]) -> St
                 let a = emit_expr_with(internal, program, knowledge);
                 let b = emit_expr_with(range, program, knowledge);
                 let result = format!(
-                    "{{ let r = {b}; ({a}).equals_range(r.lower.map(Into::into), r.upper.map(Into::into), r.include_lower, r.include_upper)? }}"
+                    "{{ let r = {b}; ({a}).equals_range(r.lower.map(::std::convert::Into::into), r.upper.map(::std::convert::Into::into), r.include_lower, r.include_upper)? }}"
                 );
                 return if rest.ends_with("!=") {
                     format!("!({result})")
@@ -3848,17 +3792,17 @@ fn emit_expr_with(expr: &Expr, program: &Program, knowledge: &[Knowledge]) -> St
                 let b = emit_expr_with(right, program, knowledge);
                 if op == "pointinlist" {
                     return format!(
-                        "{{ let value = {a}; ({b}).iter().try_fold(false, |found, item| if found {{ Ok(true) }} else {{ blkit_core::temporal::compare_checked(&value, item, __bl_temporal_clock.clone()).map(|order| order.is_eq()) }})? }}"
+                        "{{ let value = {a}; ({b}).iter().try_fold(false, |found, item| if found {{ ::std::result::Result::Ok(true) }} else {{ ::blkit_core::temporal::compare_checked(&value, item, __bl_clock!()).map(|order| order.is_eq()) }})? }}"
                     );
                 }
                 if let Some(kind) = op.strip_prefix("pointin_") {
                     let adjacent = if kind == "Date" {
-                        "lower.zone == upper.zone && lower.date.succ_opt() == Some(upper.date)"
+                        "lower.zone == upper.zone && lower.date.succ_opt() == ::std::option::Option::Some(upper.date)"
                     } else {
                         "false"
                     };
                     return format!(
-                        "{{ let value = {a}; let range = {b}; let empty = if let (Some(lower), Some(upper)) = (range.lower.as_ref(), range.upper.as_ref()) {{ let order = blkit_core::temporal::compare_checked(lower, upper, __bl_temporal_clock.clone())?; order.is_gt() || (order.is_eq() && !(range.include_lower && range.include_upper)) || (!range.include_lower && !range.include_upper && ({adjacent})) }} else {{ false }}; !empty && match range.lower.as_ref() {{ Some(bound) => {{ let order = blkit_core::temporal::compare_checked(&value, bound, __bl_temporal_clock.clone())?; if range.include_lower {{ order.is_ge() }} else {{ order.is_gt() }} }}, None => true }} && match range.upper.as_ref() {{ Some(bound) => {{ let order = blkit_core::temporal::compare_checked(&value, bound, __bl_temporal_clock.clone())?; if range.include_upper {{ order.is_le() }} else {{ order.is_lt() }} }}, None => true }} }}"
+                        "{{ let value = {a}; let range = {b}; let empty = if let (::std::option::Option::Some(lower), ::std::option::Option::Some(upper)) = (range.lower.as_ref(), range.upper.as_ref()) {{ let order = ::blkit_core::temporal::compare_checked(lower, upper, __bl_clock!())?; order.is_gt() || (order.is_eq() && !(range.include_lower && range.include_upper)) || (!range.include_lower && !range.include_upper && ({adjacent})) }} else {{ false }}; !empty && match range.lower.as_ref() {{ ::std::option::Option::Some(bound) => {{ let order = ::blkit_core::temporal::compare_checked(&value, bound, __bl_clock!())?; if range.include_lower {{ order.is_ge() }} else {{ order.is_gt() }} }}, ::std::option::Option::None => true }} && match range.upper.as_ref() {{ ::std::option::Option::Some(bound) => {{ let order = ::blkit_core::temporal::compare_checked(&value, bound, __bl_clock!())?; if range.include_upper {{ order.is_le() }} else {{ order.is_lt() }} }}, ::std::option::Option::None => true }} }}"
                     );
                 }
                 if let Some(operator) = op.strip_prefix("pointcmp") {
@@ -3872,7 +3816,7 @@ fn emit_expr_with(expr: &Expr, program: &Program, knowledge: &[Knowledge]) -> St
                         _ => unreachable!(),
                     };
                     return format!(
-                        "blkit_core::temporal::compare_checked(&({a}), &({b}), __bl_temporal_clock.clone())?.{condition}"
+                        "::blkit_core::temporal::compare_checked(&({a}), &({b}), __bl_clock!())?.{condition}"
                     );
                 }
                 if let Some(kind) = op.strip_prefix("pointdiff_") {
@@ -3881,7 +3825,7 @@ fn emit_expr_with(expr: &Expr, program: &Program, knowledge: &[Knowledge]) -> St
                     } else {
                         "subtract_datetimes"
                     };
-                    return format!("blkit_core::temporal::{method}({a}, {b})?");
+                    return format!("::blkit_core::temporal::{method}({a}, {b})?");
                 }
                 let (_, ty, dur, operator) = {
                     let mut parts = op.split('_');
@@ -3902,10 +3846,10 @@ fn emit_expr_with(expr: &Expr, program: &Program, knowledge: &[Knowledge]) -> St
                 };
                 return if operator == "-" {
                     format!(
-                        "blkit_core::temporal::{method}({a}, ({b}).checked_mul(-Number::ONE)?)?"
+                        "::blkit_core::temporal::{method}({a}, ({b}).checked_mul(-Number::ONE)?)?"
                     )
                 } else {
-                    format!("blkit_core::temporal::{method}({a}, {b})?")
+                    format!("::blkit_core::temporal::{method}({a}, {b})?")
                 };
             }
             if op.starts_with("duration") {
@@ -3930,7 +3874,7 @@ fn emit_expr_with(expr: &Expr, program: &Program, knowledge: &[Knowledge]) -> St
             }
             if op == "mod" {
                 return format!(
-                    "blkit_core::number_ops::math(\"modulo\", &[{}, {}])?",
+                    "::blkit_core::number_ops::math(\"modulo\", &[{}, {}])?",
                     emit_expr_with(left, program, knowledge),
                     emit_expr_with(right, program, knowledge)
                 );
@@ -3938,7 +3882,7 @@ fn emit_expr_with(expr: &Expr, program: &Program, knowledge: &[Knowledge]) -> St
             if matches!(op.as_str(), "num+" | "-" | "*" | "/" | "%" | "**") {
                 let operator = if op == "num+" { "+" } else { op };
                 return format!(
-                    "blkit_core::number_ops::arithmetic({operator:?}, {}, {})?",
+                    "::blkit_core::number_ops::arithmetic({operator:?}, {}, {})?",
                     emit_expr_with(left, program, knowledge),
                     emit_expr_with(right, program, knowledge)
                 );
@@ -3961,7 +3905,11 @@ fn emit_stmt(stmt: &Stmt, program: &Program, out: &mut String, fallible: bool) {
     match stmt {
         Stmt::Return(value) => out.push_str(&format!(
             "return {}{}{};\n",
-            if fallible { "Ok(" } else { "" },
+            if fallible {
+                "::std::result::Result::Ok("
+            } else {
+                ""
+            },
             emit_expr(value, program),
             if fallible { ")" } else { "" }
         )),
@@ -4008,17 +3956,17 @@ fn rust_record_field(program: &Program, shape: &str, field: &str) -> String {
 fn rust_type(ty: &Type) -> String {
     match ty {
         Type::Named(name) => match name.as_str() {
-            "Bool" => "bool".into(),
+            "Bool" => "::std::primitive::bool".into(),
             "String" => "String".into(),
-            "Dictionary" => "std::collections::BTreeMap<String, serde_json::Value>".into(),
-            "Value" => "serde_json::Value".into(),
-            "Table" => "blkit_core::Table".into(),
+            "Dictionary" => "::std::collections::BTreeMap<String, ::serde_json::Value>".into(),
+            "Value" => "::serde_json::Value".into(),
+            "Table" => "::blkit_core::Table".into(),
             _ => name.clone(),
         },
         Type::Generic(kind, inner) => match kind.as_str() {
             "Nullable" => format!("::std::option::Option<{}>", rust_type(inner)),
-            "Table" => "blkit_core::Table".into(),
-            "Dictionary" => format!("std::collections::BTreeMap<String, {}>", rust_type(inner)),
+            "Table" => "::blkit_core::Table".into(),
+            "Dictionary" => format!("::std::collections::BTreeMap<String, {}>", rust_type(inner)),
             "DictionaryEntry" => format!("DictionaryEntry<{}>", rust_type(inner)),
             _ => format!("Vec<{}>", rust_type(inner)),
         },
@@ -4030,7 +3978,7 @@ mod graph;
 
 pub fn generate(program: &Program) -> Result<String, String> {
     let mut out = format!(
-        "pub type Number = rust_decimal::Decimal;\n#[allow(unused_imports)] pub use blkit_core::Table;\n#[allow(unused_imports)] pub use blkit_core::temporal::{{Date, Time, DateTime, DTDuration, YMDuration, Calendar, CalendarEntry}};\npub const NAMESPACE: &str = {:?};\npub const VERSION: &str = {:?};\n",
+        "pub type Number = rust_decimal::Decimal;\n#[allow(unused_imports)] pub use ::blkit_core::Table;\n#[allow(unused_imports)] pub use ::blkit_core::temporal::{{Date, Time, DateTime, DTDuration, YMDuration, Calendar, CalendarEntry}};\npub const NAMESPACE: &::std::primitive::str = {:?};\npub const VERSION: &::std::primitive::str = {:?};\n",
         program.namespace, program.version,
     );
     for model in &program.decisions {
@@ -4040,9 +3988,9 @@ pub fn generate(program: &Program) -> Result<String, String> {
         .processes
         .iter()
         .any(|item| item.named_graph.is_some() || item.source_graph.is_some());
-    let serde = ", serde::Serialize, serde::Deserialize";
-    out.push_str("#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]\n#[serde(deny_unknown_fields)]\npub struct DictionaryEntry<T> { pub key: String, pub value: T }\n");
-    out.push_str("#[allow(dead_code)] fn __bl_required_nullable<'de, D: serde::Deserializer<'de>, T: serde::Deserialize<'de>>(deserializer: D) -> Result<::std::option::Option<T>, D::Error> { <::std::option::Option<T> as serde::Deserialize>::deserialize(deserializer) }\n");
+    let serde = ", ::serde::Serialize, ::serde::Deserialize";
+    out.push_str("#[derive(Debug, Clone, PartialEq, ::serde::Serialize, ::serde::Deserialize)]\n#[serde(deny_unknown_fields)]\npub struct DictionaryEntry<T> { pub key: String, pub value: T }\n");
+    out.push_str("#[allow(dead_code)] fn __bl_required_nullable<'de, D: ::serde::Deserializer<'de>, T: ::serde::Deserialize<'de>>(deserializer: D) -> ::std::result::Result<::std::option::Option<T>, D::Error> { <::std::option::Option<T> as ::serde::Deserialize>::deserialize(deserializer) }\n");
     for record in &program.records {
         out.push_str(&format!(
             "#[derive(Debug, Clone, PartialEq{serde})]\n#[serde(deny_unknown_fields)]\npub struct {} {{\n",
@@ -4076,7 +4024,21 @@ pub fn generate(program: &Program) -> Result<String, String> {
             })
             .collect::<Vec<_>>()
             .join(", ");
-        out.push_str(&format!("#[allow(dead_code, unused_variables, non_snake_case)] fn __bl_into_cell_{}(value: {}) -> Result<blkit_core::Cell, String> {{ Ok(blkit_core::Cell::Dictionary(std::collections::BTreeMap::from([{fields}]))) }}\n", record.name, record.name));
+        out.push_str(&format!("impl {} {{ #[allow(dead_code, unused_variables, non_snake_case)] fn __bl_into_cell(value: {}) -> ::std::result::Result<::blkit_core::Cell, String> {{ ::std::result::Result::Ok(::blkit_core::Cell::Dictionary(::std::collections::BTreeMap::from([{fields}]))) }} }}\n", record.name, record.name));
+    }
+    // Recurse through the finite value, never through its possibly recursive type.
+    for record in &program.records {
+        let fields = record
+            .fields
+            .iter()
+            .map(|(field, ty)| {
+                let member = format!("object.{}", rust_record_field(program, &record.name, field));
+                let value = emit_dynamic_value(&member, ty, program);
+                format!("({field:?}.to_owned(), {value})")
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        out.push_str(&format!("impl {} {{ #[allow(dead_code, unused_variables)] fn __bl_dynamic_value(object: Self) -> ::serde_json::Value {{ ::serde_json::Value::Object([{}].into_iter().collect()) }} }}\n", record.name, fields));
     }
     for record in &program.records {
         let fields = record
@@ -4093,7 +4055,7 @@ pub fn generate(program: &Program) -> Result<String, String> {
             })
             .collect::<Vec<_>>()
             .join(", ");
-        out.push_str(&format!("#[allow(dead_code, unused_mut, non_snake_case)] fn __bl_from_cell_{}(value: serde_json::Value) -> Result<{}, String> {{ let mut __bl_fields: std::collections::BTreeMap<String, serde_json::Value> = serde_json::from_value(value).map_err(|error| error.to_string())?; if __bl_fields.len() != {} {{ return Err(\"invalid table record fields\".into()); }} Ok({} {{ {fields} }}) }}\n", record.name, record.name, record.fields.len(), record.name));
+        out.push_str(&format!("impl {} {{ #[allow(dead_code, unused_mut, non_snake_case)] fn __bl_from_cell(value: ::serde_json::Value) -> ::std::result::Result<{}, String> {{ let mut __bl_fields: ::std::collections::BTreeMap<String, ::serde_json::Value> = ::serde_json::from_value(value).map_err(|error| error.to_string())?; if __bl_fields.len() != {} {{ return ::std::result::Result::Err(\"invalid table record fields\".into()); }} ::std::result::Result::Ok({} {{ {fields} }}) }} }}\n", record.name, record.name, record.fields.len(), record.name));
     }
     for record in &program.records {
         let decoding = record
@@ -4112,7 +4074,7 @@ pub fn generate(program: &Program) -> Result<String, String> {
             })
             .collect::<Vec<_>>()
             .join("\n");
-        out.push_str(&format!("#[allow(dead_code, unused_variables, non_snake_case)] fn __bl_decode_input_{}(value: &mut {}, reject_untyped_nulls: bool) -> Result<(), String> {{ {decoding} Ok(()) }}\n", record.name, record.name));
+        out.push_str(&format!("impl {} {{ #[allow(dead_code, unused_variables, non_snake_case)] fn __bl_decode_input(value: &mut {}, reject_untyped_nulls: ::std::primitive::bool) -> ::std::result::Result<(), String> {{ {decoding} ::std::result::Result::Ok(()) }} }}\n", record.name, record.name));
     }
     for record in &program.records {
         for boundary in ["input", "output"] {
@@ -4130,7 +4092,7 @@ pub fn generate(program: &Program) -> Result<String, String> {
                 })
                 .collect::<Vec<_>>()
                 .join("\n");
-            out.push_str(&format!("#[allow(dead_code, unused_variables, non_snake_case)] fn __bl_check_{boundary}_{}(value: &{}) -> Result<(), String> {{ {checks} Ok(()) }}\n", record.name, record.name));
+            out.push_str(&format!("impl {} {{ #[allow(dead_code, unused_variables, non_snake_case)] fn __bl_check_{boundary}(value: &{}) -> ::std::result::Result<(), String> {{ {checks} ::std::result::Result::Ok(()) }} }}\n", record.name, record.name));
         }
     }
     for record in &program.records {
@@ -4141,8 +4103,8 @@ pub fn generate(program: &Program) -> Result<String, String> {
             )],
             program,
         );
-        out.push_str(&format!("#[allow(dead_code)] fn __bl_check_table_{}(value: &blkit_core::Table) -> Result<(), String> {{ {schema}.validate_response(&serde_json::json!({{\"value\": value}})) }}\n", record.name));
-        out.push_str(&format!("#[allow(dead_code)] fn __bl_decode_table_{}(value: &blkit_core::Table) -> Result<blkit_core::Table, String> {{ {schema}.decode_table_port(value, \"value\") }}\n", record.name));
+        out.push_str(&format!("impl {} {{ #[allow(dead_code)] fn __bl_check_table(value: &::blkit_core::Table) -> ::std::result::Result<(), String> {{ {schema}.validate_response(&::serde_json::json!({{\"value\": value}})) }} }}\n", record.name));
+        out.push_str(&format!("impl {} {{ #[allow(dead_code)] fn __bl_decode_table(value: &::blkit_core::Table) -> ::std::result::Result<::blkit_core::Table, String> {{ {schema}.decode_table_port(value, \"value\") }} }}\n", record.name));
     }
     for item in &program.enums {
         out.push_str(&format!("#[allow(non_camel_case_types)]\n#[derive(Debug, Clone, PartialEq, Eq{serde})]\npub enum {} {{\n", item.name));
@@ -4167,7 +4129,10 @@ pub fn generate(program: &Program) -> Result<String, String> {
             process.input,
             rust_type(&process.input_type),
             if fallible {
-                format!("Result<{}, String>", rust_type(&process.output))
+                format!(
+                    "::std::result::Result<{}, String>",
+                    rust_type(&process.output)
+                )
             } else {
                 rust_type(&process.output)
             },
@@ -4200,70 +4165,70 @@ pub fn generate(program: &Program) -> Result<String, String> {
             }
         }
         out.push_str(r#"
-trait BlRangeValue: PartialOrd + Clone {
-    fn adjacent(&self, _next: &Self) -> bool { false }
+trait BlRangeValue: ::std::cmp::PartialOrd + ::std::clone::Clone {
+    fn adjacent(&self, _next: &Self) -> ::std::primitive::bool { false }
 }
 impl BlRangeValue for Number {}
 impl BlRangeValue for DateTime {}
 #[derive(Debug, Clone)]
-struct BlRange<T> { lower: ::std::option::Option<T>, upper: ::std::option::Option<T>, include_lower: bool, include_upper: bool }
+struct BlRange<T> { lower: ::std::option::Option<T>, upper: ::std::option::Option<T>, include_lower: ::std::primitive::bool, include_upper: ::std::primitive::bool }
 impl<T: BlRangeValue> BlRange<T> {
-    fn empty(&self) -> bool {
+    fn empty(&self) -> ::std::primitive::bool {
         self.lower.as_ref().zip(self.upper.as_ref()).is_some_and(|(a, b)|
             a > b || (a == b && !(self.include_lower && self.include_upper))
                 || (!self.include_lower && !self.include_upper && a.adjacent(b)))
     }
-    fn contains(&self, value: &T) -> bool {
+    fn contains(&self, value: &T) -> ::std::primitive::bool {
         !self.empty() && self.lower.as_ref().is_none_or(|a| if self.include_lower { value >= a } else { value > a })
             && self.upper.as_ref().is_none_or(|b| if self.include_upper { value <= b } else { value < b })
     }
-    fn starts(&self, value: &T) -> bool {
-        !self.empty() && self.include_lower && self.lower.as_ref() == Some(value)
+    fn starts(&self, value: &T) -> ::std::primitive::bool {
+        !self.empty() && self.include_lower && self.lower.as_ref() == ::std::option::Option::Some(value)
     }
-    fn finishes(&self, value: &T) -> bool {
-        !self.empty() && self.include_upper && self.upper.as_ref() == Some(value)
+    fn finishes(&self, value: &T) -> ::std::primitive::bool {
+        !self.empty() && self.include_upper && self.upper.as_ref() == ::std::option::Option::Some(value)
     }
-    fn before(&self, other: &Self) -> bool {
+    fn before(&self, other: &Self) -> ::std::primitive::bool {
         !self.empty() && !other.empty() && self.upper.as_ref().zip(other.lower.as_ref()).is_some_and(|(a, b)| a < b)
     }
-    fn meets(&self, other: &Self) -> bool {
+    fn meets(&self, other: &Self) -> ::std::primitive::bool {
         !self.empty() && !other.empty() && self.upper.as_ref().zip(other.lower.as_ref()).is_some_and(|(a, b)| a == b)
     }
-    fn overlapsBefore(&self, other: &Self) -> bool {
+    fn overlapsBefore(&self, other: &Self) -> ::std::primitive::bool {
         !self.empty() && !other.empty()
             && lower_cmp(self.lower.as_ref(), other.lower.as_ref()).is_lt()
             && self.upper.as_ref().is_some_and(|end| other.lower.as_ref().is_none_or(|start| start < end))
             && upper_cmp(self.upper.as_ref(), other.upper.as_ref()).is_lt()
     }
-    fn overlaps(&self, other: &Self) -> bool {
+    fn overlaps(&self, other: &Self) -> ::std::primitive::bool {
         if self.empty() || other.empty() { return false; }
         let (lower, include_lower) = match (self.lower.as_ref(), other.lower.as_ref()) {
-            (None, None) => (None, false),
-            (Some(a), None) => (Some(a.clone()), self.include_lower),
-            (None, Some(b)) => (Some(b.clone()), other.include_lower),
-            (Some(a), Some(b)) if a > b => (Some(a.clone()), self.include_lower),
-            (Some(a), Some(b)) if b > a => (Some(b.clone()), other.include_lower),
-            (Some(a), Some(_)) => (Some(a.clone()), self.include_lower && other.include_lower),
+            (::std::option::Option::None, ::std::option::Option::None) => (::std::option::Option::None, false),
+            (::std::option::Option::Some(a), ::std::option::Option::None) => (::std::option::Option::Some(a.clone()), self.include_lower),
+            (::std::option::Option::None, ::std::option::Option::Some(b)) => (::std::option::Option::Some(b.clone()), other.include_lower),
+            (::std::option::Option::Some(a), ::std::option::Option::Some(b)) if a > b => (::std::option::Option::Some(a.clone()), self.include_lower),
+            (::std::option::Option::Some(a), ::std::option::Option::Some(b)) if b > a => (::std::option::Option::Some(b.clone()), other.include_lower),
+            (::std::option::Option::Some(a), ::std::option::Option::Some(_)) => (::std::option::Option::Some(a.clone()), self.include_lower && other.include_lower),
         };
         let (upper, include_upper) = match (self.upper.as_ref(), other.upper.as_ref()) {
-            (None, None) => (None, false),
-            (Some(a), None) => (Some(a.clone()), self.include_upper),
-            (None, Some(b)) => (Some(b.clone()), other.include_upper),
-            (Some(a), Some(b)) if a < b => (Some(a.clone()), self.include_upper),
-            (Some(a), Some(b)) if b < a => (Some(b.clone()), other.include_upper),
-            (Some(a), Some(_)) => (Some(a.clone()), self.include_upper && other.include_upper),
+            (::std::option::Option::None, ::std::option::Option::None) => (::std::option::Option::None, false),
+            (::std::option::Option::Some(a), ::std::option::Option::None) => (::std::option::Option::Some(a.clone()), self.include_upper),
+            (::std::option::Option::None, ::std::option::Option::Some(b)) => (::std::option::Option::Some(b.clone()), other.include_upper),
+            (::std::option::Option::Some(a), ::std::option::Option::Some(b)) if a < b => (::std::option::Option::Some(a.clone()), self.include_upper),
+            (::std::option::Option::Some(a), ::std::option::Option::Some(b)) if b < a => (::std::option::Option::Some(b.clone()), other.include_upper),
+            (::std::option::Option::Some(a), ::std::option::Option::Some(_)) => (::std::option::Option::Some(a.clone()), self.include_upper && other.include_upper),
         };
         !Self { lower, upper, include_lower, include_upper }.empty()
     }
 }
-fn lower_cmp<T: PartialOrd>(a: ::std::option::Option<&T>, b: ::std::option::Option<&T>) -> std::cmp::Ordering {
-    match (a, b) { (None, None) => std::cmp::Ordering::Equal, (None, _) => std::cmp::Ordering::Less, (_, None) => std::cmp::Ordering::Greater, (Some(a), Some(b)) => a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal) }
+fn lower_cmp<T: ::std::cmp::PartialOrd>(a: ::std::option::Option<&T>, b: ::std::option::Option<&T>) -> ::std::cmp::Ordering {
+    match (a, b) { (::std::option::Option::None, ::std::option::Option::None) => ::std::cmp::Ordering::Equal, (::std::option::Option::None, _) => ::std::cmp::Ordering::Less, (_, ::std::option::Option::None) => ::std::cmp::Ordering::Greater, (::std::option::Option::Some(a), ::std::option::Option::Some(b)) => a.partial_cmp(b).unwrap_or(::std::cmp::Ordering::Equal) }
 }
-fn upper_cmp<T: PartialOrd>(a: ::std::option::Option<&T>, b: ::std::option::Option<&T>) -> std::cmp::Ordering {
-    match (a, b) { (None, None) => std::cmp::Ordering::Equal, (None, _) => std::cmp::Ordering::Greater, (_, None) => std::cmp::Ordering::Less, (Some(a), Some(b)) => a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal) }
+fn upper_cmp<T: ::std::cmp::PartialOrd>(a: ::std::option::Option<&T>, b: ::std::option::Option<&T>) -> ::std::cmp::Ordering {
+    match (a, b) { (::std::option::Option::None, ::std::option::Option::None) => ::std::cmp::Ordering::Equal, (::std::option::Option::None, _) => ::std::cmp::Ordering::Greater, (_, ::std::option::Option::None) => ::std::cmp::Ordering::Less, (::std::option::Option::Some(a), ::std::option::Option::Some(b)) => a.partial_cmp(b).unwrap_or(::std::cmp::Ordering::Equal) }
 }
-impl<T: BlRangeValue> PartialEq for BlRange<T> {
-    fn eq(&self, other: &Self) -> bool {
+impl<T: BlRangeValue> ::std::cmp::PartialEq for BlRange<T> {
+    fn eq(&self, other: &Self) -> ::std::primitive::bool {
         self.lower == other.lower && self.upper == other.upper
             && (self.lower.is_none() || self.include_lower == other.include_lower)
             && (self.upper.is_none() || self.include_upper == other.include_upper)
@@ -4272,7 +4237,7 @@ impl<T: BlRangeValue> PartialEq for BlRange<T> {
 "#);
     }
     if out.contains("struct BlRange<T>") {
-        out.push_str("impl BlRangeValue for Date { fn adjacent(&self, next: &Self) -> bool { self.zone() == next.zone() && self.date().succ_opt() == Some(next.date()) } }\nimpl BlRangeValue for Time {}\n");
+        out.push_str("impl BlRangeValue for Date { fn adjacent(&self, next: &Self) -> ::std::primitive::bool { self.zone() == next.zone() && self.date().succ_opt() == ::std::option::Option::Some(next.date()) } }\nimpl BlRangeValue for Time {}\n");
     }
     Ok(out)
 }

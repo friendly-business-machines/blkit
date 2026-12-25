@@ -39,13 +39,13 @@ fn submit(graph: bool, source: &str, assertion: &str) {
     let source = format!(
         r#"{generated}
 mod checks {{
-    use blkit_core as blkit;
+    use ::blkit_core as blkit;
     use super::*;
     {modifier} fn __blkit_assertions() {{ {assertion} }}
     #[{attribute}]
     {modifier} fn behavior() {{
         __blkit_assertions(){wait};
-        std::fs::write(file!().to_owned() + ".ok", []).unwrap();
+        ::std::fs::write(file!().to_owned() + ".ok", []).unwrap();
     }}
 }}"#
     );

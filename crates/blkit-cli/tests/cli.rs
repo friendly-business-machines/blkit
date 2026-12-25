@@ -591,3 +591,105 @@ fn clicolor_zero_disables_interactive_styling_and_progress() {
     assert!(text.contains(&*directory.to_string_lossy()));
     assert!(!text.contains('\u{1b}'), "{text:?}");
 }
+
+fn bounded_transpile(source: &str) -> (std::process::Output, bool) {
+    use std::time::{Duration, Instant};
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("input.bl");
+    let output = dir.path().join("output.rs");
+    fs::write(&input, source).unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_blkit"))
+        .arg(&input)
+        .arg(&output)
+        .current_dir(dir.path())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let limit = Instant::now() + Duration::from_secs(10);
+    while child.try_wait().unwrap().is_none() {
+        if Instant::now() >= limit {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("compiler did not terminate for {source}");
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let result = child.wait_with_output().unwrap();
+    (result, output.exists())
+}
+
+#[test]
+fn knowledge_cycles_in_table_outputs_are_diagnosed_before_emission() {
+    for (body, other) in [
+        ("rows.withColumn(rate = fee().nRows)", ""),
+        (
+            "rows.groupBy(region).agg(rate = other().nRows)",
+            "knowledge other { output result: Table<Row>; expression fee(); }",
+        ),
+        ("rows.withColumn(rate = 1)", ""),
+    ] {
+        let (result, emitted) = bounded_transpile(&format!(
+            r#"namespace test; version "1";
+Row = {{region: String, rate: Number}};
+decision_task calculate {{
+ input rows: Table<Row>;
+ output result: Table<Row> = value;
+ knowledge fee {{ output result: Table<Row>; expression {body}; }}
+ {other}
+ literal_expression value {{ output result: Table<Row>; expression fee(); }}
+}}"#
+        ));
+        let stderr = String::from_utf8_lossy(&result.stderr);
+        if body.contains("nRows") {
+            assert!(
+                result.status.code().is_some()
+                    && !result.status.success()
+                    && stderr.contains("knowledge cycle"),
+                "{body}: {stderr}"
+            );
+            assert!(!emitted);
+        } else {
+            assert!(result.status.success() && emitted, "{stderr}");
+        }
+    }
+}
+
+#[test]
+fn recursive_captures_and_var_calls_terminate_before_emission() {
+    let (result, emitted) = bounded_transpile(
+        r#"namespace test; version "1";
+decision_task calculate {
+ input amount: Number;
+ output result: Number = value;
+ knowledge var { output result: Number; expression var(); }
+ literal_expression value { output result: Number; expression var(); }
+}"#,
+    );
+    let stderr = String::from_utf8_lossy(&result.stderr);
+    assert!(
+        result.status.code().is_some()
+            && !result.status.success()
+            && stderr.contains("knowledge cycle")
+            && !emitted,
+        "{stderr}"
+    );
+}
+
+#[test]
+fn converting_a_recursive_record_does_not_expand_its_type_forever() {
+    let (result, emitted) = bounded_transpile(
+        r#"namespace test; version "1";
+Node = {amount: Number, children: List<Node>};
+decision_task extend {
+ input source: Node;
+ output result: Dictionary = value;
+ knowledge addNote { output result: Dictionary; expression dictionaryPut(source, "note", "ok"); }
+ literal_expression value { output result: Dictionary; expression addNote(); }
+}"#,
+    );
+    assert!(
+        result.status.success() && emitted,
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+}

@@ -16,7 +16,7 @@ pub(super) fn record_cycle(
     for (_, ty) in &program.records[index].fields {
         let mut ty = ty;
         while let Type::Generic(kind, inner) = ty {
-            if kind != "Nullable" {
+            if !matches!(kind.as_str(), "Nullable" | "DictionaryEntry") {
                 break;
             }
             ty = inner;
@@ -4246,7 +4246,10 @@ pub(super) fn resolve(ty: &Type, names: &HashSet<&str>, program: &Program) -> Re
         Type::Named(name) if name == "Table" => {
             Err("Table ports require a named row schema: Table<Row>".into())
         }
-        Type::Named(name) if names.contains(name.as_str()) && name != "List" => Ok(()),
+        Type::Named(name) if matches!(name.as_str(), "List" | "DictionaryEntry") => {
+            Err(format!("{name} requires a type argument"))
+        }
+        Type::Named(name) if names.contains(name.as_str()) => Ok(()),
         Type::Generic(name, inner)
             if name == "Table"
                 && matches!(inner.as_ref(), Type::Named(row) if program.records.iter().any(|record| record.name == *row)) =>

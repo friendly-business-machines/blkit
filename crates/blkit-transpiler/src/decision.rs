@@ -340,12 +340,10 @@ fn sort_context_entries(entries: &mut Vec<(String, Type, Expr)>) -> Result<(), S
     Ok(())
 }
 
-fn expr_calls<'a>(expr: &'a Expr, found: &mut Vec<&'a str>) {
+pub(crate) fn expr_calls<'a>(expr: &'a Expr, found: &mut Vec<&'a str>) {
     match expr {
         Expr::Call(name, args) => {
-            if name != "var" {
-                found.push(name);
-            }
+            found.push(name);
             for arg in args {
                 expr_calls(arg, found);
             }
@@ -371,10 +369,14 @@ fn expr_calls<'a>(expr: &'a Expr, found: &mut Vec<&'a str>) {
             expr_calls(left, found);
             expr_calls(right, found);
         }
-        Expr::TableSelect { base, rows, .. } => {
+        Expr::TableSelect {
+            base,
+            rows,
+            columns,
+        } => {
             expr_calls(base, found);
-            if let Some(rows) = rows {
-                expr_calls(rows, found);
+            for selector in rows.iter().chain(columns.iter()) {
+                expr_calls(selector, found);
             }
         }
         Expr::TableJoin(args) => {
@@ -413,11 +415,22 @@ fn expr_calls<'a>(expr: &'a Expr, found: &mut Vec<&'a str>) {
                 expr_calls(bound, found);
             }
         }
-        _ => {}
+        Expr::Number(_)
+        | Expr::String(_)
+        | Expr::Bool(_)
+        | Expr::Name(_)
+        | Expr::FilterItem
+        | Expr::Column(_)
+        | Expr::OuterVar(_)
+        | Expr::Rename(..)
+        | Expr::TableSortKey {
+            order: crate::expr::TableSortOrder::Asc | crate::expr::TableSortOrder::Desc,
+            ..
+        } => {}
     }
 }
 
-fn node_expressions(node: &DecisionNode) -> Vec<&Expr> {
+pub(crate) fn node_expressions(node: &DecisionNode) -> Vec<&Expr> {
     match &node.kind {
         DecisionKind::Literal(expr) => vec![expr],
         DecisionKind::Context { entries, result } => entries
@@ -705,7 +718,12 @@ fn finish_braced(
         .collect();
     let mut captures = Vec::new();
     for model in &mut knowledge {
-        infer_dependencies(&mut model.body, &model.name, &references, &mut captures)?;
+        let visible = references
+            .iter()
+            .filter(|(name, _)| !model.params.iter().any(|(param, _)| param == name))
+            .cloned()
+            .collect::<Vec<_>>();
+        infer_dependencies(&mut model.body, &model.name, &visible, &mut captures)?;
     }
     let mut links = Vec::new();
     for node in &mut nodes {

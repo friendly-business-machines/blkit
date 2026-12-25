@@ -49,6 +49,22 @@ Start inputs are **always** JSON objects keyed by output port, even with one por
 
 The `blkit` CLI accepts `blkit init [PROJECT_DIR] [--no-vcs]` to scaffold a standalone project, `blkit SOURCE.bl OUTPUT.rs` for one file, `blkit transpile [PROJECT_DIR]` to generate a Rust Cargo project, and `blkit update [PROJECT_DIR]` to refresh its lockfile. Project commands default to the current directory. `blkit build` is no longer supported: compile the generated project yourself with Cargo. Run `blkit --help`, `blkit init --help`, or `blkit transpile --help` for usage, `blkit --version` for the CLI version, or `blkit --completions bash` to print shell completion (also supports `elvish`, `fish`, `powershell`, and `zsh`). From this checkout, replace `blkit` with `cargo run -p blkit-cli --` in these examples. Build only the distributable CLI with `cargo build -p blkit-cli --release --bin blkit` (or `cargo build --release` using the workspace default); this does not compile the development graph or binaries. Project `transpile` and `update` show a temporary spinner on an interactive stderr terminal; errors include the file or project path on stderr. Redirected stderr, `NO_COLOR`, and `CLICOLOR=0` disable styling and animation, so scripts receive plain diagnostics. Completion scripts go to stdout without progress output.
 
+### Domain types and names
+
+Declare records and enums in the same namespace and version as their users.
+Only domain types and built-in types can appear in a port or field.
+A process named `f64` does not declare a numeric type. Use `Number`.
+Both `DictionaryEntry<T>` and `List<T>` need an element type.
+A nullable field or dictionary entry still stores its value inline.
+Use a list or dictionary to break a recursive layout.
+
+```bl
+Result = {"display name": String, __bl_field_0: Bool, children: List<DictionaryEntry<Result>>};
+```
+
+Here a leaf has an empty `children` list. The generated record retains the
+JSON key `"display name"` and can be used alongside Rust's `std::result::Result`.
+
 ### Compiler diagnostics
 
 Invalid `.bl` sources report an explanation on stderr, with the source path, an excerpt and a one-based line/column label when the error can be located. Plain redirected or `NO_COLOR` stderr uses readable `snippet line` and `label at line` text without terminal styling; errors without a reliable location have no invented label. Compilation exits nonzero, writes nothing to stdout and does not create the Rust output.
@@ -86,6 +102,38 @@ process route { flow start -> done; bind start.missing -> done.result; }
 [`examples/pricing.bl`](../examples/pricing.bl) compiles with `cargo run -p blkit-cli -- examples/pricing.bl /tmp/pricing.rs`. Its `decision_task price` declares typed input/output ports and a `decision_table tier` with `policy FIRST;`, typed input/output columns, ordered `rule ... -> ...;` statements, and `default 2;`. The `context quoted` node contains a typed `entry offer: Number = tier.result;` and `result offer;`. The reference to `tier.result` establishes the dependency automatically—there is no decision `link`. The task's `output result: Number = quoted;` uses sole-output shorthand for `quoted.result`; when qualifying a node output, use `node.port`. Braced `knowledge` definitions use `input`, `output`, and `expression` statements and may be called from decision expressions and contexts. All statements end with semicolons.
 
 The `quote` process accepts `{"amount":"120"}` and returns `"5"`; `{"amount":"10"}` returns `"2"`. The `Number` JSON values are strings. A table with multiple output columns declares a record-valued result port (or `List<Record>` for multi-result policies); its column names are not separate decision-node ports.
+
+### Knowledge capture
+
+A knowledge definition reads task inputs and decision outputs in its defining scope.
+Parameters shadow those names inside the definition. Arguments are evaluated once
+in the caller. Nested calls retain their own captures and the task evaluates any
+decision they depend on first. Recursive knowledge calls are rejected.
+
+```bl
+namespace demo;
+version "1";
+decision_task capture {
+  input amount: Number;
+  output result: List<Number> = answer;
+  knowledge original { output result: Number; expression amount; }
+  literal_expression answer {
+    output result: List<Number>;
+    expression for amount in [1] return original();
+  }
+}
+start_event start { output amount: Number; }
+end_event done { input result: List<Number>; }
+process example {
+  flow start -> capture;
+  flow capture -> done;
+  bind start.amount -> capture.amount;
+  bind capture.result -> done.result;
+}
+```
+
+With input `{"amount":"7"}`, the process returns `["7"]`. Replacing
+`original()` in the loop with `amount` returns `["1"]`.
 
 ## Build a blkit project
 

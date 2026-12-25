@@ -22,33 +22,8 @@ use graph::{check_named_graph, check_source_graph};
 pub(crate) use types::*;
 pub(crate) use types::{builtin, infer_with};
 
-fn resolve_request_type<'a>(
-    ty: &Type,
-    program: &'a Program,
-    names: &HashSet<&str>,
-    checked: &mut HashSet<&'a str>,
-) -> Result<(), String> {
-    resolve(ty, names, program)?;
-    match ty {
-        Type::Named(name) if name == "DictionaryEntry" => {
-            return Err("DictionaryEntry requires a type argument in input_request output".into());
-        }
-        Type::Named(name) => {
-            if let Some(record) = program.records.iter().find(|record| record.name == *name)
-                && checked.insert(&record.name)
-            {
-                for (_, field_type) in &record.fields {
-                    resolve_request_type(field_type, program, names, checked)?;
-                }
-            }
-        }
-        Type::Generic(_, inner) => resolve_request_type(inner, program, names, checked)?,
-    }
-    Ok(())
-}
-
 pub fn validate(program: &Program) -> Result<(), String> {
-    let mut names: HashSet<&str> = [
+    let mut types: HashSet<&str> = [
         "Bool",
         "String",
         "Number",
@@ -67,7 +42,7 @@ pub fn validate(program: &Program) -> Result<(), String> {
     ]
     .into_iter()
     .collect();
-    let mut request_types = names.clone();
+    let mut names = types.clone();
     let has_graph = program
         .processes
         .iter()
@@ -117,11 +92,11 @@ pub fn validate(program: &Program) -> Result<(), String> {
             return Err(format!("duplicate declaration: {name}"));
         }
     }
-    request_types.extend(program.records.iter().map(|record| record.name.as_str()));
-    request_types.extend(program.enums.iter().map(|item| item.name.as_str()));
+    types.extend(program.records.iter().map(|record| record.name.as_str()));
+    types.extend(program.enums.iter().map(|item| item.name.as_str()));
     for (task, definition) in &program.external_tasks {
-        resolve(&definition.input, &names, program).map_err(|e| format!("{task}: {e}"))?;
-        resolve(&definition.output, &names, program).map_err(|e| format!("{task}: {e}"))?;
+        resolve(&definition.input, &types, program).map_err(|e| format!("{task}: {e}"))?;
+        resolve(&definition.output, &types, program).map_err(|e| format!("{task}: {e}"))?;
     }
     for record in &program.records {
         let mut fields = HashSet::new();
@@ -132,7 +107,7 @@ pub fn validate(program: &Program) -> Result<(), String> {
             if !fields.insert(name) {
                 return Err(format!("duplicate field: {name}"));
             }
-            resolve(ty, &names, program)?;
+            resolve(ty, &types, program)?;
         }
     }
     let mut visited = HashSet::new();
@@ -193,18 +168,13 @@ pub fn validate(program: &Program) -> Result<(), String> {
                 inputs, outputs, ..
             } => (inputs.as_slice(), outputs.as_slice()),
         };
-        let mut checked_records = HashSet::new();
         for (name, ty) in inputs.iter().chain(outputs) {
             check_name(name)?;
-            if matches!(peer.kind, PeerKind::InputRequest { .. }) {
-                resolve_request_type(ty, program, &request_types, &mut checked_records)?;
-            } else {
-                resolve(ty, &names, program)?;
-            }
+            resolve(ty, &types, program)?;
         }
     }
     for model in &program.decisions {
-        check_decision(model, program, &names)?;
+        check_decision(model, program, &types)?;
     }
     for process in program.tasks.iter().chain(&program.processes) {
         if let Some(retry) = &process.retry {
@@ -220,8 +190,8 @@ pub fn validate(program: &Program) -> Result<(), String> {
             continue;
         }
         check_name(&process.input)?;
-        resolve(&process.input_type, &names, program)?;
-        resolve(&process.output, &names, program)?;
+        resolve(&process.input_type, &types, program)?;
+        resolve(&process.output, &types, program)?;
         if let Some(graph) = &process.named_graph {
             check_named_graph(graph, process.deadline.is_some())?;
             named_scopes(graph, process, program)?;

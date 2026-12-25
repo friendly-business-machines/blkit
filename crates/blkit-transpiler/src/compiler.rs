@@ -161,10 +161,16 @@ pub(crate) fn validation_error<'a>(
             .filter(|(token, _)| !matches!(token, Token::Newline | Token::Indent))
             .collect();
         let part = |index: usize| -> &str { &source[tokens[index].1.clone()] };
-        if let Some(unknown) = message.strip_prefix("unknown type: ") {
+        if let Some(unknown) = message
+            .strip_prefix("unknown type: ")
+            .or_else(|| message.strip_suffix(" requires a type argument"))
+        {
             for index in 1..tokens.len() {
                 if tokens[index].0 == Token::Identifier
                     && part(index) == unknown
+                    && !tokens
+                        .get(index + 1)
+                        .is_some_and(|token| token.0 == Token::Less)
                     && matches!(tokens[index - 1].0, Token::Colon | Token::Less)
                 {
                     matches.push((name, tokens[index].1.clone()));

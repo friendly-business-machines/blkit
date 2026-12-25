@@ -2461,15 +2461,16 @@ fn documented_subprocess_example_routes_success_and_each_child_outcome() {
 
 #[test]
 fn generated_deadline_policy_is_preserved() {
-    let generated = transpile(r#"namespace timing;
+    compile_and_test_graph(
+        r#"namespace timing;
 version "1";
 start_event start { output input: Number; }
 end_event done { input result: Number; }
 pause_for wait { duration "1m"; }
-process later { deadline queued "10m"; flow start -> wait; flow wait -> done; bind start.input -> done.result; }"#).unwrap();
-    assert!(
-        generated
-            .contains("origin: \"queued\", duration: std::time::Duration::from_millis(600000)")
+process later { deadline queued "10m"; flow start -> wait; flow wait -> done; bind start.input -> done.result; }"#,
+        r#"let deadline = named_graph_definitions().remove(0).deadline.unwrap();
+assert_eq!(deadline.origin, "queued");
+assert_eq!(deadline.duration, std::time::Duration::from_millis(600_000));"#,
     );
 }
 
@@ -5123,7 +5124,7 @@ for bad in [serde_json::json!({"nested":{"price":null}}), serde_json::json!({"ne
 }
 for bad in [serde_json::json!({"columns":["id","price"],"rows":[{"id":null,"price":7}]}), serde_json::json!({"columns":["id","price"],"rows":[{"id":1,"price":"wrong"}]}), serde_json::json!({"columns":["price","id"],"rows":[{"id":1,"price":7}]})] {
     let bad: Table = serde_json::from_value(bad).unwrap();
-    assert!(__bl_check_output_Envelope(&Envelope {data: bad.clone(), payload: std::collections::BTreeMap::new()}).is_err(), "named output must retain nested table shape/type checks");
+    assert!(Envelope::__bl_check_output(&Envelope {data: bad.clone(), payload: std::collections::BTreeMap::new()}).is_err(), "named output must retain nested table shape/type checks");
     assert!(rows(bad).is_err(), "declared table input checks must remain");
 }"#,
     );
@@ -5376,7 +5377,7 @@ decision_task sorted { input data: DictionaryEntry<Table<Event>>; output result:
  let bad: Table = serde_json::from_value(serde_json::json!({"columns":["id"],"rows":[{"id":id}]})).unwrap();
  assert!(constant(DictionaryEntry { key: "x".into(), value: bad.clone() }).is_err(), "unused entry input must reject malformed cells");
  assert!(wrapped(Wrapper { entry: DictionaryEntry { key: "x".into(), value: bad.clone() } }).is_err());
- let entry = DictionaryEntry { key: "x".into(), value: bad }; assert!(__bl_check_output_Wrapper(&Wrapper { entry }).is_err(), "declared table output in entry must be checked");
+ let entry = DictionaryEntry { key: "x".into(), value: bad }; assert!(Wrapper::__bl_check_output(&Wrapper { entry }).is_err(), "declared table output in entry must be checked");
 }
 let data = serde_json::from_value(serde_json::json!({"key":"x","value":{"columns":["when"],"rows":[{"when":"2026-01-01T09:30:00Z"},{"when":"2026-01-01T10:00:00+02:00"}]}})).unwrap();
 let result = sorted(data).unwrap(); assert!(matches!(result.rows()[0][0], Some(blkit_core::Cell::DateTime(_)))); assert_eq!(serde_json::to_value(result).unwrap()["rows"][0]["when"], "2026-01-01T10:00:00+02:00");"#,
@@ -5579,4 +5580,218 @@ let invalid = || serde_json::from_value::<Table>(invalid.clone()).unwrap();
 assert!(direct(Holder { events: invalid() }).is_err()); assert!(entry(DictionaryEntry { key: "x".into(), value: invalid() }).is_err());"#,
     );
 }
+}
+
+#[test]
+fn type_resolution_recursive_entries_and_support_names_round_trip() {
+    compile_and_test(
+        r#"namespace types; version "1";
+Result = {"display name": String, __bl_field_0: Bool, children: List<DictionaryEntry<Result>>};
+decision_task __bl_decode_input_Result {
+  input record: Result;
+  output result: Result = echo;
+  literal_expression echo { output result: Result; expression record; }
+}"#,
+        r#"let data = serde_json::json!({"display name":"parent","__bl_field_0":true,"children":[{"key":"k","value":{"display name":"child","__bl_field_0":false,"children":[]}}]});
+let record: super::Result = serde_json::from_value(data.clone()).unwrap();
+let output = __bl_decode_input_Result(record).unwrap();
+assert_eq!(serde_json::to_value(output).unwrap(),data);"#,
+    );
+}
+
+#[test]
+fn knowledge_definition_scope_and_shadowing() {
+    let example = REFERENCE
+        .split("### Knowledge capture")
+        .nth(1)
+        .unwrap()
+        .split("```bl\n")
+        .nth(1)
+        .unwrap()
+        .split("```")
+        .next()
+        .unwrap();
+    compile_and_test_graph(
+        example,
+        r#"
+        let graph = named_graph_definitions().remove(0);
+        let input = serde_json::json!({"amount":"7"});
+        let mut state = graph.checkpoint(&input).unwrap();
+        assert_eq!(graph.run(&input, &mut state).unwrap(), serde_json::json!(["7"]));
+        assert_eq!(capture(7.into()).unwrap(), vec![Number::from(7)]);
+    "#,
+    );
+    compile_and_test(
+        &example
+            .split("start_event")
+            .next()
+            .unwrap()
+            .replace("for amount", "for other"),
+        "assert_eq!(capture(7.into()).unwrap(), vec![Number::from(7)]);",
+    );
+}
+
+#[test]
+fn knowledge_definition_types_nested_calls_and_arguments() {
+    compile_and_test(
+        r#"namespace demo; version "1";
+decision_task inspect {
+  input amount: Number;
+  output result: List<Number> = answer;
+  knowledge increment { output result: Number; expression amount + 1; }
+  knowledge read { output result: Number; expression base.result; }
+  knowledge outer { input amount: Bool; output result: Number; expression read() + increment(); }
+  knowledge combine { input amount: Number; input right: Number; output result: Number; expression amount + right; }
+  context answer {
+    output result: List<Number>;
+    entry subtotal: Number = combine(1, amount);
+    result [increment(), subtotal, (for base in [true] return outer(base))[1], (for amount in [1] return combine(amount, increment()))[1]];
+  }
+  literal_expression base { output result: Number; expression amount; }
+}"#,
+        "assert_eq!(inspect(7.into()).unwrap(), [8,8,15,9].map(Number::from));",
+    );
+}
+
+#[test]
+fn support_crates_primitives_and_variants_do_not_shadow_authored_names() {
+    compile_and_test(
+        r#"namespace types; version "1";
+serde = {n: Number};
+serde_json = {b: Bool};
+std = {e: Dictionary};
+blkit_core = {d: Date};
+bool = {n: Number};
+Option = {o: Number};
+Box = {v: Table<Row>};
+Row = {key: String};
+decision_task Ok {
+  input i: Bool;
+  output result: Bool = value;
+  literal_expression value { output result: Bool; expression i; }
+}"#,
+        r##"assert!(super::Ok(true).unwrap());
+let data = ::serde_json::json!({"n":"7"});
+let record: super::bool = ::serde_json::from_value(data).unwrap();
+assert_eq!(record.n, Number::from(7));
+let nested: super::serde_json = ::serde_json::from_str(r#"{"b":true}"#).unwrap();
+assert!(nested.b);"##,
+    );
+}
+
+#[test]
+fn lexical_knowledge_and_compiler_operations_are_distinct() {
+    compile_and_test(
+        r#"namespace test; version "1";
+Row = {n: Number};
+decision_task calculate {
+ input amount: Number;
+ output result: List<Number> = value;
+ knowledge var { output result: Number; expression amount; }
+ knowledge __bl_number_string { output result: Number; expression var() + 1; }
+ knowledge __bl_as_value { input x: Row; output result: Number; expression x.n; }
+ literal_expression value { output result: List<Number>; expression [__bl_number_string(), __bl_as_value({n: amount})]; }
+}"#,
+        "assert_eq!(calculate(7.into()).unwrap(), [8,7].map(Number::from));",
+    );
+}
+
+#[test]
+fn lexical_knowledge_receives_typed_record_literals_in_filters() {
+    compile_and_test(
+        r#"namespace test; version "1";
+Row = {n: Number};
+decision_task choose {
+ input amount: Number;
+ output result: List<Number> = value;
+ knowledge large { input x: Row; output result: Bool; expression x.n > amount; }
+ literal_expression value { output result: List<Number>; expression [1, 9][large({n: .item})]; }
+}"#,
+        "assert_eq!(choose(7.into()).unwrap(), vec![Number::from(9)]);",
+    );
+}
+
+#[test]
+fn lexical_nullable_operands_keep_their_original_bindings() {
+    compile_and_test(
+        r#"namespace test; version "1";
+decision_task add {
+ input amount: Number?;
+ input __bl_left: Number?;
+ output result: Number? = value;
+ knowledge sumValues { output result: Number?; expression amount + __bl_left; }
+ literal_expression value { output result: Number?; expression sumValues(); }
+}
+decision_task both {
+ input a: Bool?;
+ input __bl_left: Bool?;
+ output result: Bool? = value;
+ literal_expression value { output result: Bool?; expression a and __bl_left; }
+}
+decision_task either {
+ input a: Bool?;
+ input __bl_left: Bool?;
+ output result: Bool? = value;
+ literal_expression value { output result: Bool?; expression a or __bl_left; }
+}"#,
+        "assert_eq!(add(Some(7.into()),Some(2.into())).unwrap(), Some(9.into()));
+assert_eq!(both(Some(true),Some(false)).unwrap(), Some(false));
+assert_eq!(either(Some(false),Some(true)).unwrap(), Some(true));",
+    );
+}
+
+#[test]
+fn lexical_table_and_clock_locals_preserve_user_inputs() {
+    compile_and_test(
+        r#"namespace test; version "1";
+decision_task price {
+ input __bl_temporal_clock: Number;
+ output result: Number = value;
+ knowledge original { output result: Number; expression __bl_temporal_clock; }
+ decision_table value {
+  output result: Number;
+  policy FIRST;
+  input __bl_matches: Number = original();
+  output price: Number;
+  rule __bl_matches > 100 -> 5;
+  default 2;
+ }
+}"#,
+        "assert_eq!(price(110.into()).unwrap(), Number::from(5));",
+    );
+}
+
+#[test]
+fn lexical_payload_is_the_declared_record_on_restore() {
+    compile_and_test_graph(
+        r#"namespace test; version "1";
+Payload = {n: Number};
+start_event start { output item: Payload; }
+end_event done { input result: Payload; }
+process echo { flow start -> done; bind start.item -> done.result; }"#,
+        r#"let graph = named_graph_definitions().remove(0);
+let input = serde_json::json!({"item":{"n":"7"}});
+let state = graph.checkpoint(&input).unwrap();
+let mut restored = graph.restore(&state.snapshot().unwrap()).unwrap();
+assert_eq!(graph.run(&input, &mut restored).unwrap(), input["item"]);"#,
+    );
+}
+
+#[test]
+fn lexical_recursive_dynamic_conversion_preserves_nested_numbers() {
+    compile_and_test(
+        r#"namespace test; version "1";
+Node = {amount: Number, children: List<Node>};
+decision_task extend {
+ input source: Node;
+ output result: Dictionary = value;
+ knowledge addNote { output result: Dictionary; expression dictionaryPut(source, "note", "ok"); }
+ literal_expression value { output result: Dictionary; expression addNote(); }
+}"#,
+        r#"let source = Node { amount: 7.into(), children: vec![Node { amount: 3.into(), children: vec![] }] };
+let result = extend(source).unwrap();
+assert_eq!(result["amount"], serde_json::json!(7));
+assert_eq!(result["children"][0]["amount"], serde_json::json!(3));
+assert_eq!(result["note"], "ok");"#,
+    );
 }

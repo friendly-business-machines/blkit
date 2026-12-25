@@ -43,6 +43,14 @@ fn table_item(
     }
 }
 
+fn fresh_binding(env: &HashMap<String, Type>, base: &str) -> String {
+    let mut name = base.to_owned();
+    while env.contains_key(&name) {
+        name.push('_');
+    }
+    name
+}
+
 fn emit_table(
     table: &DecisionTable,
     result: &Type,
@@ -60,6 +68,9 @@ fn emit_table(
         ));
         env.insert(name.clone(), ty.clone());
     }
+    let matches = fresh_binding(&env, "__bl_matches");
+    let priorities = fresh_binding(&env, "__bl_priorities");
+    let ranked = fresh_binding(&env, "__bl_ranked");
     let item_type = if matches!(
         table.policy.as_str(),
         "RULE_ORDER" | "OUTPUT_ORDER" | "COLLECT"
@@ -76,11 +87,11 @@ fn emit_table(
         rust_type(result)
     };
     code.push_str(&format!(
-        "let mut __bl_matches: Vec<{item_type}> = Vec::new();\n"
+        "let mut {matches}: Vec<{item_type}> = Vec::new();\n"
     ));
     for (condition, values) in &table.rules {
         code.push_str(&format!(
-            "if {} {{ __bl_matches.push({}); }}\n",
+            "if {} {{ {matches}.push({}); }}\n",
             emit_typed_expr(
                 condition,
                 program,
@@ -100,17 +111,19 @@ fn emit_table(
         .as_ref()
         .map(|values| table_item(table, values, result, program, knowledge, &env));
     let absent = fallback
-        .map(|value| format!("Ok({value})"))
-        .unwrap_or_else(|| "Err(String::from(\"no matching decision rule\"))".into());
+        .map(|value| format!("::std::result::Result::Ok({value})"))
+        .unwrap_or_else(|| {
+            "::std::result::Result::Err(String::from(\"no matching decision rule\"))".into()
+        });
     let result_expr = match (table.policy.as_str(), table.aggregation.as_deref()) {
         ("UNIQUE", _) => format!(
-            "if __bl_matches.len() > 1 {{ Err(String::from(\"UNIQUE policy violation\")) }} else {{ __bl_matches.pop().map(Ok).unwrap_or_else(|| {absent}) }}"
+            "if {matches}.len() > 1 {{ ::std::result::Result::Err(String::from(\"UNIQUE policy violation\")) }} else {{ {matches}.pop().map(::std::result::Result::Ok).unwrap_or_else(|| {absent}) }}"
         ),
         ("ANY", _) => format!(
-            "if __bl_matches.windows(2).any(|pair| pair[0] != pair[1]) {{ Err(String::from(\"ANY policy violation\")) }} else {{ __bl_matches.pop().map(Ok).unwrap_or_else(|| {absent}) }}"
+            "if {matches}.windows(2).any(|pair| pair[0] != pair[1]) {{ ::std::result::Result::Err(String::from(\"ANY policy violation\")) }} else {{ {matches}.pop().map(::std::result::Result::Ok).unwrap_or_else(|| {absent}) }}"
         ),
         ("FIRST", _) => format!(
-            "if __bl_matches.is_empty() {{ {absent} }} else {{ Ok(__bl_matches.remove(0)) }}"
+            "if {matches}.is_empty() {{ {absent} }} else {{ ::std::result::Result::Ok({matches}.remove(0)) }}"
         ),
         ("PRIORITY" | "OUTPUT_ORDER", _) => {
             let priority = table
@@ -120,10 +133,10 @@ fn emit_table(
                 .collect::<Vec<_>>()
                 .join(", ");
             let mut expression = format!(
-                "let __bl_priorities = vec![{priority}]; let mut __bl_ranked = __bl_matches.into_iter().enumerate().map(|(position, value)| __bl_priorities.iter().position(|ranked| *ranked == value).map(|rank| (rank, position, value)).ok_or_else(|| String::from(\"unranked decision output\"))).collect::<Result<Vec<_>, String>>()?; __bl_ranked.sort_by_key(|(rank, position, _)| (*rank, *position));"
+                "let {priorities} = vec![{priority}]; let mut {ranked} = {matches}.into_iter().enumerate().map(|(position, value)| {priorities}.iter().position(|ranked| *ranked == value).map(|rank| (rank, position, value)).ok_or_else(|| String::from(\"unranked decision output\"))).collect::<::std::result::Result<Vec<_>, String>>()?; {ranked}.sort_by_key(|(rank, position, _)| (*rank, *position));"
             );
             if table.policy == "PRIORITY" {
-                expression.push_str(&format!(" if __bl_ranked.is_empty() {{ {absent} }} else {{ Ok(__bl_ranked.remove(0).2) }}"));
+                expression.push_str(&format!(" if {ranked}.is_empty() {{ {absent} }} else {{ ::std::result::Result::Ok({ranked}.remove(0).2) }}"));
             } else {
                 let absent = table
                     .default
@@ -135,7 +148,7 @@ fn emit_table(
                         )
                     })
                     .unwrap_or_else(|| "vec![]".into());
-                expression.push_str(&format!(" if __bl_ranked.is_empty() {{ Ok({absent}) }} else {{ Ok(__bl_ranked.into_iter().map(|(_, _, value)| value).collect()) }}"));
+                expression.push_str(&format!(" if {ranked}.is_empty() {{ ::std::result::Result::Ok({absent}) }} else {{ ::std::result::Result::Ok({ranked}.into_iter().map(|(_, _, value)| value).collect()) }}"));
             }
             expression
         }
@@ -150,7 +163,9 @@ fn emit_table(
                     )
                 })
                 .unwrap_or_else(|| "vec![]".into());
-            format!("if __bl_matches.is_empty() {{ Ok({absent}) }} else {{ Ok(__bl_matches) }}")
+            format!(
+                "if {matches}.is_empty() {{ ::std::result::Result::Ok({absent}) }} else {{ ::std::result::Result::Ok({matches}) }}"
+            )
         }
         ("COLLECT", Some("COUNT")) => {
             let absent = table
@@ -167,19 +182,19 @@ fn emit_table(
                 })
                 .unwrap_or_else(|| "Number::ZERO".into());
             format!(
-                "if __bl_matches.is_empty() {{ Ok({absent}) }} else {{ Ok(Number::from(__bl_matches.len() as u64)) }}"
+                "if {matches}.is_empty() {{ ::std::result::Result::Ok({absent}) }} else {{ ::std::result::Result::Ok(Number::from({matches}.len() as ::std::primitive::u64)) }}"
             )
         }
         ("COLLECT", Some("SUM" | "MIN" | "MAX")) => {
             let operation = match table.aggregation.as_deref().unwrap() {
                 "SUM" => {
-                    "try_fold(Number::ZERO, |sum, value| blkit_core::number_ops::arithmetic(\"+\", sum, value))?"
+                    "try_fold(Number::ZERO, |sum, value| ::blkit_core::number_ops::arithmetic(\"+\", sum, value))?"
                 }
                 "MIN" => "min().unwrap()",
                 _ => "max().unwrap()",
             };
             format!(
-                "if __bl_matches.is_empty() {{ {absent} }} else {{ Ok(__bl_matches.into_iter().{operation}) }}"
+                "if {matches}.is_empty() {{ {absent} }} else {{ ::std::result::Result::Ok({matches}.into_iter().{operation}) }}"
             )
         }
         _ => unreachable!(),
@@ -206,7 +221,7 @@ fn validate_boundary_value(
     match ty {
         Type::Generic(kind, inner) if kind == "Nullable" => {
             format!(
-                "if let Some(__bl_item) = &{value} {{ {} }}",
+                "if let ::std::option::Option::Some(__bl_item) = &{value} {{ {} }}",
                 validate_boundary_value("__bl_item", inner, program, reject_untyped_nulls)
             )
         }
@@ -214,7 +229,7 @@ fn validate_boundary_value(
             let Type::Named(row) = inner.as_ref() else {
                 unreachable!("validated table row type")
             };
-            format!("__bl_check_table_{row}(&{value})?;")
+            format!("{row}::__bl_check_table(&{value})?;")
         }
         Type::Generic(kind, inner) if kind == "List" || kind == "Dictionary" => {
             let iter = if kind == "List" {
@@ -239,12 +254,12 @@ fn validate_boundary_value(
             } else {
                 "output"
             };
-            format!("__bl_check_{boundary}_{name}(&{value})?;")
+            format!("{name}::__bl_check_{boundary}(&{value})?;")
         }
         Type::Named(name)
             if reject_untyped_nulls && matches!(name.as_str(), "Dictionary" | "Value") =>
         {
-            format!("blkit_core::dictionary::reject_null(&{value})?;")
+            format!("::blkit_core::dictionary::reject_null(&{value})?;")
         }
         _ => String::new(),
     }
@@ -262,7 +277,7 @@ pub(super) fn decode_input_value(
             let Type::Named(row) = inner.as_ref() else {
                 unreachable!("validated table row type")
             };
-            format!("*{value} = __bl_decode_table_{row}({value})?;")
+            format!("*{value} = {row}::__bl_decode_table({value})?;")
         }
         Type::Generic(kind, inner) if kind == "DictionaryEntry" => {
             format!(
@@ -278,17 +293,19 @@ pub(super) fn decode_input_value(
                 return String::new();
             }
             match kind.as_str() {
-                "Nullable" => format!("if let Some(__bl_item) = {value}.as_mut() {{ {body} }}"),
+                "Nullable" => format!(
+                    "if let ::std::option::Option::Some(__bl_item) = {value}.as_mut() {{ {body} }}"
+                ),
                 "List" => format!("for __bl_item in {value}.iter_mut() {{ {body} }}"),
                 _ => format!("for __bl_item in {value}.values_mut() {{ {body} }}"),
             }
         }
         Type::Named(name) if program.records.iter().any(|record| record.name == *name) => {
-            format!("__bl_decode_input_{name}({value}, {reject_untyped_nulls})?;")
+            format!("{name}::__bl_decode_input({value}, {reject_untyped_nulls})?;")
         }
         Type::Named(name) if matches!(name.as_str(), "Dictionary" | "Value") => {
             format!(
-                "if {reject_untyped_nulls} {{ blkit_core::dictionary::reject_null(&*{value})?; }}"
+                "if {reject_untyped_nulls} {{ ::blkit_core::dictionary::reject_null(&*{value})?; }}"
             )
         }
         _ => String::new(),
@@ -317,6 +334,50 @@ pub(super) fn decode_input(
     format!("let mut {value} = {value}; {{ let __bl_input = &mut {value}; {body} }}")
 }
 
+// Rust macro hygiene keeps the definition's bindings separate from names at
+// the call site. Introduce each definition after its dependencies, before the
+// first calling node. The tuple evaluates arguments once in the caller.
+fn emit_knowledge<'a>(
+    name: &'a str,
+    knowledge: &'a [Knowledge],
+    emitted: &mut std::collections::HashSet<&'a str>,
+    program: &Program,
+    env: &HashMap<String, Type>,
+    out: &mut String,
+) {
+    let Some(item) = knowledge
+        .iter()
+        .find(|item| item.braced && item.name == name)
+    else {
+        return;
+    };
+    if !emitted.insert(name) {
+        return;
+    }
+    let mut dependencies = Vec::new();
+    crate::decision::expr_calls(&item.body, &mut dependencies);
+    for dependency in dependencies {
+        emit_knowledge(dependency, knowledge, emitted, program, env, out);
+    }
+    let mut local = env.clone();
+    local.extend(item.params.iter().cloned());
+    let body = emit_typed_expr(&item.body, program, knowledge, &local, Some(&item.output));
+    let params = item
+        .params
+        .iter()
+        .map(|(name, _)| format!("{name},"))
+        .collect::<String>();
+    let types = item
+        .params
+        .iter()
+        .map(|(_, ty)| format!("{},", rust_type(ty)))
+        .collect::<String>();
+    out.push_str(&format!(
+        "macro_rules! __bl_call_{name} {{ ($args:expr) => {{{{ let ({params}): ({types}) = $args; let __bl_result: {} = {body}; __bl_result }}}} }}\n",
+        rust_type(&item.output)
+    ));
+}
+
 pub(super) fn emit_decision(model: &DecisionModel, program: &Program, out: &mut String) {
     let inputs = if model.braced {
         model
@@ -341,7 +402,7 @@ pub(super) fn emit_decision(model: &DecisionModel, program: &Program, out: &mut 
         rust_type(&model.output)
     };
     out.push_str(&format!(
-        "pub fn {}({inputs}) -> Result<{output}, String> {{\n",
+        "pub fn {}({inputs}) -> ::std::result::Result<{output}, String> {{\n",
         model.name
     ));
     let body_start = out.len();
@@ -355,12 +416,13 @@ pub(super) fn emit_decision(model: &DecisionModel, program: &Program, out: &mut 
             .iter()
             .map(|node| (node.name.clone(), node.output.clone())),
     );
-    let knowledge = model.knowledge.clone();
-    for item in &knowledge {
+    let knowledge = &model.knowledge;
+    let mut definitions = std::collections::HashSet::new();
+    for item in knowledge {
         if item.braced {
             continue;
         }
-        let fallible = expr_fallible(&item.body, &knowledge);
+        let fallible = expr_fallible(&item.body, knowledge);
         out.push_str(&format!(
             "fn {}({}) -> {} {{ {}{}{} }}\n",
             item.name,
@@ -370,15 +432,19 @@ pub(super) fn emit_decision(model: &DecisionModel, program: &Program, out: &mut 
                 .collect::<Vec<_>>()
                 .join(", "),
             if fallible {
-                format!("Result<{}, String>", rust_type(&item.output))
+                format!("::std::result::Result<{}, String>", rust_type(&item.output))
             } else {
                 rust_type(&item.output)
             },
-            if fallible { "Ok(" } else { "" },
+            if fallible {
+                "::std::result::Result::Ok("
+            } else {
+                ""
+            },
             emit_typed_expr(
                 &item.body,
                 program,
-                &knowledge,
+                knowledge,
                 &item.params.iter().cloned().collect(),
                 Some(&item.output)
             ),
@@ -396,9 +462,16 @@ pub(super) fn emit_decision(model: &DecisionModel, program: &Program, out: &mut 
             {
                 continue;
             }
+            let mut calls = Vec::new();
+            for expression in crate::decision::node_expressions(node) {
+                crate::decision::expr_calls(expression, &mut calls);
+            }
+            for call in calls {
+                emit_knowledge(call, knowledge, &mut definitions, program, &env, out);
+            }
             let value = match &node.kind {
                 DecisionKind::Literal(expr) => {
-                    emit_typed_expr(expr, program, &knowledge, &env, Some(&node.output))
+                    emit_typed_expr(expr, program, knowledge, &env, Some(&node.output))
                 }
                 DecisionKind::Context { entries, result } => {
                     let mut local_env = env.clone();
@@ -407,26 +480,20 @@ pub(super) fn emit_decision(model: &DecisionModel, program: &Program, out: &mut 
                         declarations.push(format!(
                             "let {name}: {} = {};",
                             rust_type(ty),
-                            emit_typed_expr(expr, program, &knowledge, &local_env, Some(ty))
+                            emit_typed_expr(expr, program, knowledge, &local_env, Some(ty))
                         ));
                         local_env.insert(name.clone(), ty.clone());
                     }
                     format!(
                         "{{ {} {} }}",
                         declarations.join(" "),
-                        emit_typed_expr(
-                            result,
-                            program,
-                            &knowledge,
-                            &local_env,
-                            Some(&node.output)
-                        )
+                        emit_typed_expr(result, program, knowledge, &local_env, Some(&node.output))
                     )
                 }
                 DecisionKind::Table(table) => format!(
-                    "(|| -> Result<{}, String> {{ {} }})()?",
+                    "(|| -> ::std::result::Result<{}, String> {{ {} }})()?",
                     rust_type(&node.output),
-                    emit_table(table, &node.output, program, &knowledge, &env)
+                    emit_table(table, &node.output, program, knowledge, &env)
                 ),
             };
             out.push_str(&format!(
@@ -446,15 +513,23 @@ pub(super) fn emit_decision(model: &DecisionModel, program: &Program, out: &mut 
             })
             .collect::<Vec<_>>()
             .join(", ");
-        out.push_str(&format!("Ok({output} {{{fields}}})\n}}\n"));
+        out.push_str(&format!(
+            "::std::result::Result::Ok({output} {{{fields}}})\n}}\n"
+        ));
     } else {
         let validation = validate_output(&model.output_node, &model.output, program);
-        out.push_str(&format!("{validation}Ok({})\n}}\n", model.output_node));
+        out.push_str(&format!(
+            "{validation}::std::result::Result::Ok({})\n}}\n",
+            model.output_node
+        ));
     }
-    if out[body_start..].contains("__bl_temporal_clock") {
+    if out[body_start..].contains("__bl_clock!()") {
+        // The macro keeps the decision's clock visible even inside a loop
+        // or a knowledge body that binds the same local name.
+        let clock = fresh_binding(&env, "__bl_temporal_clock");
         out.insert_str(
             body_start,
-            "let __bl_temporal_clock = chrono::Local::now();\n",
+            &format!("let {clock} = ::chrono::Local::now();\nmacro_rules! __bl_clock {{ () => {{ {clock}.clone() }} }}\n"),
         );
     }
 }

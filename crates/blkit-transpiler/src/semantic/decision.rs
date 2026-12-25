@@ -1,4 +1,5 @@
 use super::*;
+use crate::decision::expr_calls;
 
 pub(super) fn check_decision(
     model: &DecisionModel,
@@ -81,100 +82,8 @@ pub(super) fn check_decision(
         .iter()
         .map(|item| item.name.as_str())
         .collect();
-    fn calls<'a>(expr: &'a Expr, found: &mut Vec<&'a str>) {
-        match expr {
-            Expr::Call(name, args) => {
-                if name != "var" {
-                    found.push(name);
-                }
-                for arg in args {
-                    calls(arg, found);
-                }
-            }
-            Expr::Field(base, _)
-            | Expr::Not(base)
-            | Expr::InlinePredicate { body: base, .. }
-            | Expr::NamedArgument(_, base) => calls(base, found),
-            Expr::Binary(left, _, right)
-            | Expr::TableEqual(left, right)
-            | Expr::TableRange(left, right)
-            | Expr::Index(left, right)
-            | Expr::Sequence(left, right) => {
-                calls(left, found);
-                calls(right, found);
-            }
-            Expr::TableSelect { base, rows, .. } => {
-                calls(base, found);
-                if let Some(rows) = rows {
-                    calls(rows, found);
-                }
-            }
-            Expr::TableJoin(args) => {
-                for arg in args {
-                    calls(arg, found);
-                }
-            }
-            Expr::TableSortKey {
-                order: crate::expr::TableSortOrder::InOrder(expr),
-                ..
-            } => {
-                calls(expr, found);
-            }
-            Expr::TableMethod { base, args, .. } => {
-                calls(base, found);
-                for arg in args {
-                    calls(arg, found);
-                }
-            }
-            Expr::List(items) => {
-                for item in items {
-                    calls(item, found);
-                }
-            }
-            Expr::Dictionary(entries) => {
-                for (_, value) in entries {
-                    calls(value, found);
-                }
-            }
-            Expr::Iteration { source, body, .. } => {
-                calls(source, found);
-                calls(body, found);
-            }
-            Expr::Some {
-                bindings,
-                predicate,
-            } => {
-                for (_, source) in bindings {
-                    calls(source, found);
-                }
-                calls(predicate, found);
-            }
-            Expr::Range(lower, upper, _, _) => {
-                for bound in lower.iter().chain(upper.iter()) {
-                    calls(bound, found);
-                }
-            }
-            _ => {}
-        }
-    }
     for item in &model.knowledge {
-        let mut found = vec![];
-        calls(&item.body, &mut found);
-        for name in found {
-            if name == "dateTime" {
-                return Err("dateTime(...) was renamed to datetime(...)".into());
-            }
-            if !knowledge_names.contains(name)
-                && !range_relation(name)
-                && !builtin(name)
-                && !matches!(
-                    name,
-                    "date" | "time" | "datetime" | "today" | "now" | "dtDuration" | "ymDuration"
-                )
-            {
-                return Err(format!("unknown knowledge model: {name}"));
-            }
-        }
+        check_call_names(&item.body, &knowledge_names)?;
     }
     fn visit_knowledge<'a>(
         name: &'a str,
@@ -194,7 +103,7 @@ pub(super) fn check_decision(
             .find(|item| item.name == name)
             .ok_or("unknown knowledge model")?;
         let mut deps = vec![];
-        calls(&item.body, &mut deps);
+        expr_calls(&item.body, &mut deps);
         for dep in deps {
             if model.knowledge.iter().any(|item| item.name == dep) {
                 visit_knowledge(dep, model, active, done)?;
@@ -239,29 +148,7 @@ pub(super) fn check_decision(
                      expected: &Type,
                      env: &HashMap<String, Type>|
          -> Result<(), String> {
-            let mut called = vec![];
-            calls(expression, &mut called);
-            for name in called {
-                if name == "dateTime" {
-                    return Err("dateTime(...) was renamed to datetime(...)".into());
-                }
-                if !knowledge_names.contains(name)
-                    && !range_relation(name)
-                    && !builtin(name)
-                    && !matches!(
-                        name,
-                        "date"
-                            | "time"
-                            | "datetime"
-                            | "today"
-                            | "now"
-                            | "dtDuration"
-                            | "ymDuration"
-                    )
-                {
-                    return Err(format!("unknown knowledge model: {name}"));
-                }
-            }
+            check_call_names(expression, knowledge_names)?;
             let actual = infer_with(expression, Some(expected), env, program, &model.knowledge)?;
             if actual != *expected {
                 return Err(format!(
@@ -442,6 +329,31 @@ pub(super) fn check_table(
             }
         } else {
             row(values, "default")?;
+        }
+    }
+    Ok(())
+}
+
+fn check_call_names(expr: &Expr, knowledge: &HashSet<&str>) -> Result<(), String> {
+    let mut calls = Vec::new();
+    expr_calls(expr, &mut calls);
+    for name in calls {
+        if name == "dateTime" {
+            return Err("dateTime(...) was renamed to datetime(...)".into());
+        }
+        // A single bracket selector remains an Index until inference knows
+        // the base type. Only then can var(x) be resolved as a table lookup
+        // or a knowledge call. Keep both visible to the dependency walk.
+        if name != "var"
+            && !knowledge.contains(name)
+            && !range_relation(name)
+            && !builtin(name)
+            && !matches!(
+                name,
+                "date" | "time" | "datetime" | "today" | "now" | "dtDuration" | "ymDuration"
+            )
+        {
+            return Err(format!("unknown knowledge model: {name}"));
         }
     }
     Ok(())

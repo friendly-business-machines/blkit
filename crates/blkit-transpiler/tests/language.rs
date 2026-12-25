@@ -3728,3 +3728,72 @@ fn cyclic_inline_table_schemas_are_rejected_without_stack_exhaustion() {
     ))
     .unwrap();
 }
+
+#[test]
+fn type_positions_exclude_non_types_and_require_arguments() {
+    let peers = "start_event start {} end_event done {} process f64 { flow start -> done; } decision_task rate { input n: Number; output result: Number = out; literal_expression out { output result: Number; expression n; } }";
+    for (ty, name) in [
+        ("f64", "f64"),
+        ("List<f64>", "f64"),
+        ("Dictionary<rate>", "rate"),
+        ("start", "start"),
+        ("List<DictionaryEntry>", "DictionaryEntry"),
+    ] {
+        let source = format!("{HEADER}{peers}\nHolder = {{item: {ty}}};");
+        let error = blkit::transpile_diagnostic(&source, "bad.bl").unwrap_err();
+        let pos = source.rfind(name).unwrap();
+        assert_eq!(error.span, Some(pos..pos + name.len()), "{error}");
+        assert!(
+            error.to_string().contains(if name == "DictionaryEntry" {
+                "requires a type argument"
+            } else {
+                "unknown type"
+            }),
+            "{error}"
+        );
+    }
+    let mut program = parse(&format!("{HEADER}{peers}\nHolder = {{item: f64}};")).unwrap();
+    program.tasks.append(&mut program.processes);
+    assert_eq!(validate(&program).unwrap_err(), "unknown type: f64");
+}
+
+#[test]
+fn type_positions_resolve_across_project_files() {
+    use std::fs;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fs::write(
+        root.join("blkit.toml"),
+        format!(
+            "[project]\nname = \"demo\"\nblkit = \"{}\"\nbuild_target = \"crate\"",
+            env!("CARGO_PKG_VERSION")
+        ),
+    )
+    .unwrap();
+    fs::write(root.join("a.bl"),format!("{HEADER}Order = {{id: Number}}; start_event start {{}} end_event done {{}} process f64 {{ flow start -> done; }}")).unwrap();
+    for ty in ["f64", "DictionaryEntry", "Order"] {
+        let source = format!("{HEADER}start_event input {{ output data: List<{ty}>; }}");
+        fs::write(root.join("b.bl"), &source).unwrap();
+        let project = blkit::project::Project::load(root).unwrap();
+        let result = project.transpile_diagnostic();
+        if ty == "Order" {
+            result.unwrap();
+        } else {
+            let error = result.unwrap_err();
+            assert!(error.source_name.ends_with("b.bl"), "{error}");
+            assert_eq!(error.span.unwrap().start, source.find(ty).unwrap());
+            assert!(!root.join(".blkit/src/lib.rs").exists());
+        }
+    }
+}
+
+#[test]
+fn layout_rejects_by_value_entry_cycles() {
+    for records in [
+        "Node = {child: DictionaryEntry<Node>};",
+        "Node = {child: DictionaryEntry<Branch?>?}; Branch = {parent: Node?};",
+    ] {
+        let error = transpile(&format!("{HEADER}{records}")).unwrap_err();
+        assert!(error.contains("recursive by-value record"), "{error}");
+    }
+}
