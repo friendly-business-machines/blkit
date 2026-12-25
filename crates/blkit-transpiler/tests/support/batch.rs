@@ -109,7 +109,7 @@ fn run(tests: &[Test]) -> Failures {
     failures
 }
 
-fn compile(graph: bool, cases: &[(&'static str, String)]) -> Failures {
+fn project(graph: bool) -> tempfile::TempDir {
     let name = format!(
         "blkit_generated_{}_{}",
         std::process::id(),
@@ -153,6 +153,33 @@ serde_json = "1"
         ),
     )
     .unwrap();
+    temp
+}
+
+pub(super) fn rejected_consumer(source: &str, body: &str) -> String {
+    let temp = project(false);
+    let manifest = temp.path().join("Cargo.toml");
+    fs::write(
+        temp.path().join("src/lib.rs"),
+        format!(
+            "{}\nfn wrong_argument() {{ {body} }}",
+            transpile(source).unwrap()
+        ),
+    )
+    .unwrap();
+    let result = test_cargo::disposable()
+        .args(["test", "--lib", "--offline", "--manifest-path"])
+        .arg(manifest)
+        .output()
+        .unwrap();
+    assert!(!result.status.success(), "Rust accepted {body}");
+    String::from_utf8(result.stderr).unwrap()
+}
+
+fn compile(graph: bool, cases: &[(&'static str, String)]) -> Failures {
+    let temp = project(graph);
+    let manifest = temp.path().join("Cargo.toml");
+    let src = temp.path().join("src");
     let mut lib = String::new();
     let mut receipts = Vec::new();
     for (index, (test, source)) in cases.iter().enumerate() {

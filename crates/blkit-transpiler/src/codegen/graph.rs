@@ -137,8 +137,9 @@ fn emit_source_graph(
                     let start = child_start(child, program)?;
                     let fields = bound_fields(graph, name, inputs, program)?;
                     let check = check_record_fields(inputs, program, "true");
+                    let mutable = if check.is_empty() { "" } else { "mut " };
                     format!(
-                        "::blkit_core::compiled_graph::GraphNodeKind::Subprocess {{ process: {child:?}, input: ::std::sync::Arc::new(|source: &__BlValue, values: &__BlFields| {{ let mut value = __BlStart_{start} {{ {fields} }}; {check} ::std::result::Result::Ok(__BlValue::Start_{start}(value)) }}) }}"
+                        "::blkit_core::compiled_graph::GraphNodeKind::Subprocess {{ process: {child:?}, input: ::std::sync::Arc::new(|source: &__BlValue, values: &__BlFields| {{ let {mutable}value = __BlStart_{start} {{ {fields} }}; {check} ::std::result::Result::Ok(__BlValue::Start_{start}(value)) }}) }}"
                     )
                 }
                 PeerKind::InputRequest { prompt, outputs } => {

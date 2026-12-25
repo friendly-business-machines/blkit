@@ -275,6 +275,21 @@ decision_task echo {
 
 This task accepts `{"columns":["id","price"],"rows":[{"id":1,"price":null}]}` but rejects a row missing `price` or containing null `id`. A separate `List<Dictionary>` remains a list; it is never implicitly converted to a table. `table(["rate"], [5.99])` still infers the non-null cell type without a column declaration.
 
+Rust callers pass `blkit_core::TypedTable<Order>` to `echo`. A different named row has a distinct Rust type even when its fields match. Deserialization checks the full row schema and restores native enum and temporal values. Use `try_from` to check a dynamic `blkit_core::Table` built from native cells. Read-only operations expose the ordered columns and rows. Native cells must match the declared variants, including dates and named enums. Even a dynamic `Value` column requires `Value?` to admit a null cell. A transformation that changes the columns returns a dynamic table to check against its target row.
+
+```rust
+let raw = blkit_core::Table::from_optional(
+    vec!["id".into(), "price".into()],
+    vec![vec![Some(blkit_core::Cell::Number(Number::ONE)), None]],
+)?;
+let orders = blkit_core::TypedTable::<Order>::try_from(raw)?;
+let result: blkit_core::TypedTable<Order> = echo(orders)?;
+assert_eq!(result.columns(), &["id", "price"]);
+assert_eq!(result.rows()[0][1], None);
+```
+
+Processes keep the declared row type when they bind a table to another task, pass it to a child or return it through a join. Start and reply payloads use the same `columns` and `rows` representation shown above. On restart, a worker checks the stored tables before dispatching more work. A malformed cell or incompatible stored schema stops recovery and leaves the original local checkpoint intact.
+
 #### Table selection and row operations
 
 With `Rate = {region: String, rate: Number?};`, `OnlyRate = {rate: Number?};`, `data: Table<Rate>`, and `minimum: Number`, `data[rate > var(minimum), rate]` yields a `Table<OnlyRate>`: bare `rate` reads the row, while `var(minimum)` explicitly reads the outer input. A missing column is a transpilation error, not an outer-variable lookup. `data[1, rate]` is **still a table** containing one cell; `data[1, rate].toValue()` explicitly extracts its `Number?`. `data.rate` or `data[, rate].toList()` yields `List<Number?>`; `data[1].toDict()` yields a `Dictionary`, while a multi-column `data.toList()` yields `List<Dictionary>`. Bad row indices and conversions with the wrong number of rows/columns fail evaluation.

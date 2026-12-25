@@ -57,7 +57,7 @@ pub use store::Attachment;
 pub mod string_ops;
 pub mod table;
 pub mod temporal;
-pub use table::{Cell, CellType, Table};
+pub use table::{Cell, CellType, Table, TableRow, TypedTable};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RetryPolicy {

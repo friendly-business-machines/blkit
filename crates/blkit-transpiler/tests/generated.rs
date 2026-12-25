@@ -173,7 +173,7 @@ fn declared_table_ports_check_column_references_at_transpilation() {
     let source = "namespace tables; version \"1\"; Order = {id: Number, price: Number?}; decision_task check { input data: Table<Order>; output result: List<Number?> = value; literal_expression value { output result: List<Number?>; expression data.price; } }";
     compile_and_test(
         source,
-        r#"let data: Table = serde_json::from_value(serde_json::json!({"columns":["id","price"],"rows":[{"id":1,"price":2},{"id":3,"price":null}]})).unwrap(); assert_eq!(check(data).unwrap(), vec![Some(Number::from(2)),None]);"#,
+        r#"let data: blkit_core::TypedTable<Order> = serde_json::from_value(serde_json::json!({"columns":["id","price"],"rows":[{"id":1,"price":2},{"id":3,"price":null}]})).unwrap(); assert_eq!(check(data).unwrap(), vec![Some(Number::from(2)),None]);"#,
     );
     assert!(
         transpile(&source.replace("data.price", "data.missing"))
@@ -207,7 +207,7 @@ fn declared_table_selectors_keep_shape_and_reject_unknown_columns() {
     let source = "namespace tables; version \"1\"; Order = {id: Number, price: Number?}; Price = {price: Number?}; decision_task select_price { input data: Table<Order>; output result: Table<Price> = value; literal_expression value { output result: Table<Price>; expression data[, price]; } }";
     compile_and_test(
         source,
-        r#"let data: Table = serde_json::from_value(serde_json::json!({"columns":["id","price"],"rows":[{"id":1,"price":null}]})).unwrap(); assert_eq!(serde_json::to_value(select_price(data).unwrap()).unwrap(), serde_json::json!({"columns":["price"],"rows":[{"price":null}]}));"#,
+        r#"let data: blkit_core::TypedTable<Order> = serde_json::from_value(serde_json::json!({"columns":["id","price"],"rows":[{"id":1,"price":null}]})).unwrap(); assert_eq!(serde_json::to_value(select_price(data).unwrap()).unwrap(), serde_json::json!({"columns":["price"],"rows":[{"price":null}]}));"#,
     );
     assert!(
         transpile(&source.replace("data[, price]", "data[, missing]"))
@@ -225,9 +225,9 @@ fn declared_table_selectors_keep_shape_and_reject_unknown_columns() {
 fn declared_table_ports_validate_rows_and_preserve_empty_column_order() {
     compile_and_test(
         "namespace tables; version \"1\"; Order = {id: Number, price: Number?}; decision_task echo { input data: Table<Order>; output result: Table<Order> = value; literal_expression value { output result: Table<Order>; expression data; } }",
-        r###"let valid = serde_json::json!({"columns":["id","price"],"rows":[{"id":1,"price":null},{"id":2,"price":0.1234567890123456789012345678}]}); let input: Table = serde_json::from_value(valid.clone()).unwrap(); assert_eq!(serde_json::to_value(echo(input).unwrap()).unwrap(), valid);
-let empty: Table = serde_json::from_value(serde_json::json!({"columns":["id","price"],"rows":[]})).unwrap(); assert_eq!(echo(empty).unwrap().columns(), &["id", "price"]);
-for bad in [serde_json::json!({"columns":["id","price"],"rows":[{"id":null,"price":1}]}),serde_json::json!({"columns":["id","price"],"rows":[{"id":1}]}),serde_json::json!({"columns":["id","price"],"rows":[{"id":1,"price":"wrong"}]}),serde_json::json!({"columns":["price","id"],"rows":[]}),serde_json::json!({"columns":["id","price","extra"],"rows":[]})] { if let Ok(input) = serde_json::from_value::<Table>(bad) { assert!(echo(input).is_err()); } }"###,
+        r###"let valid = serde_json::json!({"columns":["id","price"],"rows":[{"id":1,"price":null},{"id":2,"price":0.1234567890123456789012345678}]}); let input: blkit_core::TypedTable<Order> = serde_json::from_value(valid.clone()).unwrap(); assert_eq!(serde_json::to_value(echo(input).unwrap()).unwrap(), valid);
+let empty: blkit_core::TypedTable<Order> = serde_json::from_value(serde_json::json!({"columns":["id","price"],"rows":[]})).unwrap(); assert_eq!(echo(empty).unwrap().columns(), &["id", "price"]);
+for bad in [serde_json::json!({"columns":["id","price"],"rows":[{"id":null,"price":1}]}),serde_json::json!({"columns":["id","price"],"rows":[{"id":1}]}),serde_json::json!({"columns":["id","price"],"rows":[{"id":1,"price":"wrong"}]}),serde_json::json!({"columns":["price","id"],"rows":[]}),serde_json::json!({"columns":["id","price","extra"],"rows":[]})] { assert!(serde_json::from_value::<blkit_core::TypedTable<Order>>(bad).is_err()); }"###,
     );
 }
 
@@ -235,9 +235,9 @@ for bad in [serde_json::json!({"columns":["id","price"],"rows":[{"id":null,"pric
 fn table_ports_round_trip_order_empty_schemas_and_exact_decimals() {
     compile_and_test(
         "namespace tables; version \"1\"; RegionRate = {region: String, rate: Number}; Rate = {rate: Number}; Empty = {}; decision_task echo_rr { input data: Table<RegionRate>; output result: Table<RegionRate> = value; literal_expression value { output result: Table<RegionRate>; expression data; } } decision_task echo_rate { input data: Table<Rate>; output result: Table<Rate> = value; literal_expression value { output result: Table<Rate>; expression data; } } decision_task echo_empty { input data: Table<Empty>; output result: Table<Empty> = value; literal_expression value { output result: Table<Empty>; expression data; } }",
-        r###"let json = r#"{"columns":["region","rate"],"rows":[{"rate":0.1234567890123456789012345678,"region":"eu"}]}"#; let input: Table = serde_json::from_str(json).unwrap(); assert_eq!(serde_json::to_string(&echo_rr(input).unwrap()).unwrap(), json);
-let json = r#"{"columns":["rate"],"rows":[]}"#; let input: Table = serde_json::from_str(json).unwrap(); assert_eq!(serde_json::to_string(&echo_rate(input).unwrap()).unwrap(), json);
-let json = r#"{"columns":[],"rows":[{}]}"#; let input: Table = serde_json::from_str(json).unwrap(); assert_eq!(serde_json::to_string(&echo_empty(input).unwrap()).unwrap(), json);"###,
+        r###"let json = r#"{"columns":["region","rate"],"rows":[{"rate":0.1234567890123456789012345678,"region":"eu"}]}"#; let input: blkit_core::TypedTable<RegionRate> = serde_json::from_str(json).unwrap(); assert_eq!(serde_json::to_string(&echo_rr(input).unwrap()).unwrap(), json);
+let json = r#"{"columns":["rate"],"rows":[]}"#; let input: blkit_core::TypedTable<Rate> = serde_json::from_str(json).unwrap(); assert_eq!(serde_json::to_string(&echo_rate(input).unwrap()).unwrap(), json);
+let json = r#"{"columns":[],"rows":[{}]}"#; let input: blkit_core::TypedTable<Empty> = serde_json::from_str(json).unwrap(); assert_eq!(serde_json::to_string(&echo_empty(input).unwrap()).unwrap(), json);"###,
     );
 }
 
@@ -245,7 +245,7 @@ let json = r#"{"columns":[],"rows":[{}]}"#; let input: Table = serde_json::from_
 fn table_ports_reject_malformed_shapes_and_null_cells_without_coercing_lists() {
     compile_and_test(
         "namespace tables; version \"1\"; A = {a: Number}; decision_task echo { input data: Table<A>; output result: Table<A> = value; literal_expression value { output result: Table<A>; expression data; } } decision_task list_echo { input data: List<Dictionary>; output result: List<Dictionary> = value; literal_expression value { output result: List<Dictionary>; expression data; } }",
-        r###"for json in [r#"{}"#, r#"{"columns":[],"rows":[{"extra":1}]}"#, r#"{"columns":["a","a"],"rows":[]}"#, r#"{"columns":["a","a"],"rows":[{"a":1,"b":2}]}"#, r#"{"columns":["a"],"rows":[{}]}"#, r#"{"columns":["a"],"rows":[{"a":1},{"a":"wrong"}]}"#, r#"{"columns":["a"],"rows":[{"a":null}]}"#, r#"{"columns":["a"],"rows":[],"extra":true}"#, r#"[{"a":1}]"#] { if let Ok(input) = serde_json::from_str::<Table>(json) { assert!(echo(input).is_err(), "{json}"); } } let list = serde_json::json!([{"a":1}]); assert_eq!(serde_json::to_value(list_echo(serde_json::from_value(list.clone()).unwrap()).unwrap()).unwrap(), list);"###,
+        r###"for json in [r#"{}"#, r#"{"columns":[],"rows":[{"extra":1}]}"#, r#"{"columns":["a","a"],"rows":[]}"#, r#"{"columns":["a","a"],"rows":[{"a":1,"b":2}]}"#, r#"{"columns":["a"],"rows":[{}]}"#, r#"{"columns":["a"],"rows":[{"a":1},{"a":"wrong"}]}"#, r#"{"columns":["a"],"rows":[{"a":null}]}"#, r#"{"columns":["a"],"rows":[],"extra":true}"#, r#"[{"a":1}]"#] { assert!(serde_json::from_str::<blkit_core::TypedTable<A>>(json).is_err(), "{json}"); } let list = serde_json::json!([{"a":1}]); assert_eq!(serde_json::to_value(list_echo(serde_json::from_value(list.clone()).unwrap()).unwrap()).unwrap(), list);"###,
     );
 }
 
@@ -253,11 +253,11 @@ fn table_ports_reject_malformed_shapes_and_null_cells_without_coercing_lists() {
 fn declared_table_input_preserves_temporal_and_enum_cell_types() {
     compile_and_test(
         "namespace tables; version \"1\"; enum State:\n  ready;\nEvent = {day: Date, state: State}; decision_task echo { input data: Table<Event>; output result: Table<Event> = value; literal_expression value { output result: Table<Event>; expression data; } }",
-        r#"let data: Table = serde_json::from_value(serde_json::json!({"columns":["day","state"],"rows":[{"day":"2026-10-02","state":"ready"}]})).unwrap(); let result = echo(data).unwrap(); assert!(matches!(result.rows()[0][0], Some(blkit_core::Cell::Date(_)))); assert_eq!(result.column_types(), &[Some(blkit_core::CellType::Date),Some(blkit_core::CellType::Enum("State".into()))]); let native = Table::new(vec!["day".into(),"state".into()],vec![vec![serde_json::from_str::<blkit_core::temporal::Date>("\"2026-10-02\"").unwrap().into(),blkit_core::Cell::Enum {kind:"State".into(),variant:"ready".into()}]]).unwrap(); assert_eq!(echo(native).unwrap().column_types()[1], Some(blkit_core::CellType::Enum("State".into())));"#,
+        r#"let data: blkit_core::TypedTable<Event> = serde_json::from_value(serde_json::json!({"columns":["day","state"],"rows":[{"day":"2026-10-02","state":"ready"}]})).unwrap(); let result = echo(data).unwrap(); assert!(matches!(result.rows()[0][0], Some(blkit_core::Cell::Date(_)))); assert_eq!(result.column_types(), &[Some(blkit_core::CellType::Date),Some(blkit_core::CellType::Enum("State".into()))]); let native = Table::new(vec!["day".into(),"state".into()],vec![vec![serde_json::from_str::<blkit_core::temporal::Date>("\"2026-10-02\"").unwrap().into(),blkit_core::Cell::Enum {kind:"State".into(),variant:"ready".into()}]]).unwrap(); assert_eq!(echo(native.try_into().unwrap()).unwrap().column_types()[1], Some(blkit_core::CellType::Enum("State".into())));"#,
     );
     compile_and_test(
         "namespace tables; version \"1\"; Detail = {day: Date, amount: Number?}; Row = {detail: Detail}; decision_task echo { input data: Table<Row>; output result: Table<Row> = value; literal_expression value { output result: Table<Row>; expression data; } }",
-        r#"let data: Table = serde_json::from_value(serde_json::json!({"columns":["detail"],"rows":[{"detail":{"day":"2026-10-02","amount":null}}]})).unwrap(); let result = echo(data).unwrap(); let Some(blkit_core::Cell::Dictionary(ref detail)) = result.rows()[0][0] else { panic!("missing dictionary"); }; assert!(matches!(detail.get("day"), Some(blkit_core::Cell::Date(_)))); assert_eq!(detail.get("amount"), Some(&blkit_core::Cell::Null));"#,
+        r#"let data: blkit_core::TypedTable<Row> = serde_json::from_value(serde_json::json!({"columns":["detail"],"rows":[{"detail":{"day":"2026-10-02","amount":null}}]})).unwrap(); let result = echo(data).unwrap(); let Some(blkit_core::Cell::Dictionary(ref detail)) = result.rows()[0][0] else { panic!("missing dictionary"); }; assert!(matches!(detail.get("day"), Some(blkit_core::Cell::Date(_)))); assert_eq!(detail.get("amount"), Some(&blkit_core::Cell::Null));"#,
     );
 }
 
@@ -4514,7 +4514,7 @@ decision_task row { input data: Table<Row>; output result: Dictionary = value; l
 decision_task rows { input data: Table<Row>; output result: List<Dictionary> = value; literal_expression value { output result: List<Dictionary>; expression data.toList(); } }
 decision_task names { input data: Table<Row>; output result: List<String> = value; literal_expression value { output result: List<String>; expression data.colNames; } }
 "#,
-        r#"let t = blkit_core::Table::new(vec!["region".into(),"rate".into()], vec![vec!["a".into(),Number::from(1).into()],vec!["b".into(),Number::from(2).into()],vec!["c".into(),Number::from(3).into()]]).unwrap();
+        r#"let t: blkit_core::TypedTable<Row> = blkit_core::Table::new(vec!["region".into(),"rate".into()], vec![vec!["a".into(),Number::from(1).into()],vec!["b".into(),Number::from(2).into()],vec!["c".into(),Number::from(3).into()]]).unwrap().try_into().unwrap();
 assert_eq!(serde_json::to_value(selected(t.clone()).unwrap()).unwrap(), serde_json::json!({"columns":["rate"],"rows":[{"rate":3},{"rate":1}]}));
 assert_eq!(serde_json::to_value(predicate(t.clone(), Number::from(1)).unwrap()).unwrap(), serde_json::json!({"columns":["rate"],"rows":[{"rate":2},{"rate":3}]}));
 assert_eq!(projected(t.clone()).unwrap(), vec![Number::from(1),Number::from(2),Number::from(3)]);
@@ -4522,9 +4522,9 @@ assert_eq!(cell(t.clone()).unwrap(), Number::ONE);
 assert_eq!(serde_json::to_value(row(t.clone()).unwrap()).unwrap(), serde_json::json!({"rate":1,"region":"a"}));
 assert_eq!(rows(t.clone()).unwrap().len(),3);
 assert_eq!(names(t.clone()).unwrap(), vec!["rate", "region"]);
-assert!(cell(blkit_core::Table::new(vec!["rate".into()],vec![]).unwrap()).is_err());
+assert!(blkit_core::TypedTable::<Row>::try_from(blkit_core::Table::new(vec!["rate".into()],vec![]).unwrap()).is_err());
 assert!(row(t.clone()).is_err() == false);
-assert!(selected(blkit_core::Table::new(vec!["other".into()],vec![vec![Number::ONE.into()]]).unwrap()).is_err());"#,
+assert!(blkit_core::TypedTable::<Row>::try_from(blkit_core::Table::new(vec!["other".into()],vec![vec![Number::ONE.into()]]).unwrap()).is_err());"#,
     );
 }
 
@@ -4543,12 +4543,12 @@ decision_task some_rate { input data: Table<Rate>; output result: Bool = value; 
 decision_task every_rate { input data: Table<Rate>; output result: Bool = value; literal_expression value { output result: Bool; expression every r in data satisfies r.rate > 0; } }
 decision_task contains { input data: Table<Rate>; input row: Dictionary; output result: Bool = value; literal_expression value { output result: Bool; expression some r in data satisfies r = row; } }
 "#,
-        r#"let t = blkit_core::Table::new(vec!["rate".into()],vec![vec![Number::ONE.into()],vec![Number::from(3).into()]]).unwrap();
-let rev = blkit_core::Table::new(vec!["rate".into()],vec![vec![Number::from(3).into()],vec![Number::ONE.into()]]).unwrap();
+        r#"let t: blkit_core::TypedTable<Rate> = blkit_core::Table::new(vec!["rate".into()],vec![vec![Number::ONE.into()],vec![Number::from(3).into()]]).unwrap().try_into().unwrap();
+let rev: blkit_core::TypedTable<Rate> = blkit_core::Table::new(vec!["rate".into()],vec![vec![Number::from(3).into()],vec![Number::ONE.into()]]).unwrap().try_into().unwrap();
 assert!(equal(t.clone(),t.clone()).unwrap()); assert!(unequal(t.clone(),rev).unwrap()); assert_eq!(shape(t.clone()).unwrap(),Number::from(3)); assert!(has(t.clone()).unwrap()); assert!(!empty(t.clone()).unwrap());
 assert_eq!(rates(t.clone()).unwrap(),vec![Number::ONE,Number::from(3)]); assert!(some_rate(t.clone()).unwrap()); assert!(every_rate(t.clone()).unwrap());
 assert!(contains(t.clone(),std::collections::BTreeMap::from([("rate".into(),serde_json::json!(3))])).unwrap());
-let e = blkit_core::Table::new(vec!["rate".into()],vec![]).unwrap(); assert!(empty(e.clone()).unwrap()); assert!(!some_rate(e.clone()).unwrap()); assert!(every_rate(e).unwrap());"#,
+let e: blkit_core::TypedTable<Rate> = blkit_core::Table::new(vec!["rate".into()],vec![]).unwrap().try_into().unwrap(); assert!(empty(e.clone()).unwrap()); assert!(!some_rate(e.clone()).unwrap()); assert!(every_rate(e).unwrap());"#,
     );
 }
 
@@ -4564,7 +4564,7 @@ decision_task whole_column { input data: Table<Rate>; output result: List<Number
 decision_task bad_row { input data: Table<Rate>; output result: Table<Rate> = value; literal_expression value { output result: Table<Rate>; expression data[5]; } }
 decision_task bad_range { input data: Table<Rate>; output result: Table<Rate> = value; literal_expression value { output result: Table<Rate>; expression data[1:1000001, rate]; } }
 "#,
-        r#"let t = blkit_core::Table::new(vec!["rate".into()],vec![vec![Number::from(2).into()],vec![Number::from(3).into()]]).unwrap();
+        r#"let t: blkit_core::TypedTable<Rate> = blkit_core::Table::new(vec!["rate".into()],vec![vec![Number::from(2).into()],vec![Number::from(3).into()]]).unwrap().try_into().unwrap();
 assert_eq!(first(t.clone()).unwrap(),Number::from(2)); assert_eq!(total(t.clone()).unwrap(),Number::from(5)); assert_eq!(values(t.clone()).unwrap(),vec![Number::from(2),Number::from(3)]);
 assert_eq!(whole_column(t.clone()).unwrap(),vec![Number::from(2),Number::from(3)]);
 assert!(bad_row(t.clone()).is_err()); assert!(bad_range(t).is_err());"#,
@@ -4639,7 +4639,7 @@ decision_task optional_mean { input data: List<Number?>; output result: Number? 
 "#;
     compile_and_test(
         source,
-        r#"let mixed: Table = serde_json::from_value(serde_json::json!({"columns":["price"],"rows":[{"price":20},{"price":null}]})).unwrap(); assert_eq!(total(mixed.clone()).unwrap(),Number::from(20)); assert_eq!(average(mixed.clone()).unwrap(),Some(Number::from(20))); assert_eq!(safe_average(mixed).unwrap(),Number::from(20)); for json in [serde_json::json!({"columns":["price"],"rows":[{"price":null}]}),serde_json::json!({"columns":["price"],"rows":[]})] { let data: Table = serde_json::from_value(json).unwrap(); assert_eq!(total(data.clone()).unwrap(),Number::ZERO); assert_eq!(average(data.clone()).unwrap(),None); assert_eq!(safe_average(data).unwrap(),Number::ZERO); } assert_eq!(empty_mean(Vec::new()).unwrap(),None); assert_eq!(literal_empty_mean(Number::ZERO).unwrap(),None); assert_eq!(empty_fallback(Number::ZERO).unwrap(),Number::ZERO); assert_eq!(empty_mean(vec![Number::from(2),Number::from(4)]).unwrap(),Some(Number::from(3))); assert_eq!(optional_sum(vec![Some(Number::from(20)), None]).unwrap(),Number::from(20)); assert_eq!(optional_mean(vec![Some(Number::from(20)), None]).unwrap(),Some(Number::from(20))); assert_eq!(optional_mean(vec![None]).unwrap(),None);"#,
+        r#"let mixed: blkit_core::TypedTable<Rate> = serde_json::from_value(serde_json::json!({"columns":["price"],"rows":[{"price":20},{"price":null}]})).unwrap(); assert_eq!(total(mixed.clone()).unwrap(),Number::from(20)); assert_eq!(average(mixed.clone()).unwrap(),Some(Number::from(20))); assert_eq!(safe_average(mixed).unwrap(),Number::from(20)); for json in [serde_json::json!({"columns":["price"],"rows":[{"price":null}]}),serde_json::json!({"columns":["price"],"rows":[]})] { let data: blkit_core::TypedTable<Rate> = serde_json::from_value(json).unwrap(); assert_eq!(total(data.clone()).unwrap(),Number::ZERO); assert_eq!(average(data.clone()).unwrap(),None); assert_eq!(safe_average(data).unwrap(),Number::ZERO); } assert_eq!(empty_mean(Vec::new()).unwrap(),None); assert_eq!(literal_empty_mean(Number::ZERO).unwrap(),None); assert_eq!(empty_fallback(Number::ZERO).unwrap(),Number::ZERO); assert_eq!(empty_mean(vec![Number::from(2),Number::from(4)]).unwrap(),Some(Number::from(3))); assert_eq!(optional_sum(vec![Some(Number::from(20)), None]).unwrap(),Number::from(20)); assert_eq!(optional_mean(vec![Some(Number::from(20)), None]).unwrap(),Some(Number::from(20))); assert_eq!(optional_mean(vec![None]).unwrap(),None);"#,
     );
     assert!(
         transpile(&source.replace(
@@ -4701,7 +4701,7 @@ literal_expression value { output result: Table<Summary>; expression source.grou
 literal_expression source { output result: Table<Rate>; expression data; }
 literal_expression adjustment { output result: Number; expression 2; }
 }"#,
-        r#"let input: Table = serde_json::from_value(serde_json::json!({"columns":["region","rate"],"rows":[{"region":"eu","rate":10}]})).unwrap(); let result = summary(input).unwrap(); assert_eq!(serde_json::to_value(result).unwrap(),serde_json::json!({"columns":["region","total"],"rows":[{"region":"eu","total":12}]}));"#,
+        r#"let input: blkit_core::TypedTable<Rate> = serde_json::from_value(serde_json::json!({"columns":["region","rate"],"rows":[{"region":"eu","rate":10}]})).unwrap(); let result = summary(input).unwrap(); assert_eq!(serde_json::to_value(result).unwrap(),serde_json::json!({"columns":["region","total"],"rows":[{"region":"eu","total":12}]}));"#,
     );
 }
 
@@ -4714,7 +4714,7 @@ decision_task summary { input data: Table<Rate>; output result: Table<Summary> =
 "#;
     compile_and_test(
         source,
-        r#"let data: Table = serde_json::from_value(serde_json::json!({"columns":["region","rate"],"rows":[{"region":"us","rate":null},{"region":"eu","rate":20},{"region":"eu","rate":null},{"region":"us","rate":null}]})).unwrap(); let result = summary(data.clone()).unwrap(); assert_eq!(serde_json::to_value(result).unwrap(),serde_json::json!({"columns":["region","total","average","n"],"rows":[{"region":"us","total":0,"average":null,"n":2},{"region":"eu","total":20,"average":20,"n":2}]})); assert_eq!(data.rows().len(),4); let empty: Table = serde_json::from_value(serde_json::json!({"columns":["region","rate"],"rows":[]})).unwrap(); assert_eq!(summary(empty).unwrap().columns(), &["region","total","average","n"]);"#,
+        r#"let data: blkit_core::TypedTable<Rate> = serde_json::from_value(serde_json::json!({"columns":["region","rate"],"rows":[{"region":"us","rate":null},{"region":"eu","rate":20},{"region":"eu","rate":null},{"region":"us","rate":null}]})).unwrap(); let result = summary(data.clone()).unwrap(); assert_eq!(serde_json::to_value(result).unwrap(),serde_json::json!({"columns":["region","total","average","n"],"rows":[{"region":"us","total":0,"average":null,"n":2},{"region":"eu","total":20,"average":20,"n":2}]})); assert_eq!(data.rows().len(),4); let empty: blkit_core::TypedTable<Rate> = serde_json::from_value(serde_json::json!({"columns":["region","rate"],"rows":[]})).unwrap(); assert_eq!(summary(empty).unwrap().columns(), &["region","total","average","n"]);"#,
     );
     assert!(transpile(&source.replace("average: Number?", "average: Number")).is_err());
     assert!(transpile(&source.replace("sum(rate)", "sum(region)")).is_err());
@@ -4737,7 +4737,7 @@ decision_task cross { input left: Table<Single>; input right: Table<Label>; outp
 "#;
     compile_and_test(
         source,
-        r#"let left: Table = serde_json::from_value(serde_json::json!({"columns":["id","region","amount"],"rows":[{"id":1,"region":"eu","amount":10},{"id":1,"region":"eu","amount":20},{"id":2,"region":"us","amount":30}]})).unwrap(); let right: Table = serde_json::from_value(serde_json::json!({"columns":["region","id","fee"],"rows":[{"region":"eu","id":1,"fee":1},{"region":"eu","id":1,"fee":2},{"region":"other","id":3,"fee":3}]})).unwrap(); let result = outer(left.clone(),right.clone()).unwrap(); assert_eq!(result.columns(), &["region","id","amount","fee"]); assert_eq!(result.rows().len(),6); assert_eq!(result.rows()[4][3],None); assert_eq!(result.rows()[5][2],None); assert_eq!(inner(left.clone(),right.clone()).unwrap().rows().len(),4); assert_eq!(fees(left,right).unwrap().len(),6); let one: Table = serde_json::from_value(serde_json::json!({"columns":["id"],"rows":[{"id":1},{"id":2}]})).unwrap(); let labels: Table = serde_json::from_value(serde_json::json!({"columns":["label"],"rows":[{"label":"a"},{"label":"b"},{"label":"c"}]})).unwrap(); assert_eq!(cross(one,labels).unwrap().rows().len(),6);"#,
+        r#"let left: blkit_core::TypedTable<LeftRow> = serde_json::from_value(serde_json::json!({"columns":["id","region","amount"],"rows":[{"id":1,"region":"eu","amount":10},{"id":1,"region":"eu","amount":20},{"id":2,"region":"us","amount":30}]})).unwrap(); let right: blkit_core::TypedTable<RightRow> = serde_json::from_value(serde_json::json!({"columns":["region","id","fee"],"rows":[{"region":"eu","id":1,"fee":1},{"region":"eu","id":1,"fee":2},{"region":"other","id":3,"fee":3}]})).unwrap(); let result = outer(left.clone(),right.clone()).unwrap(); assert_eq!(result.columns(), &["region","id","amount","fee"]); assert_eq!(result.rows().len(),6); assert_eq!(result.rows()[4][3],None); assert_eq!(result.rows()[5][2],None); assert_eq!(inner(left.clone(),right.clone()).unwrap().rows().len(),4); assert_eq!(fees(left,right).unwrap().len(),6); let one: blkit_core::TypedTable<Single> = serde_json::from_value(serde_json::json!({"columns":["id"],"rows":[{"id":1},{"id":2}]})).unwrap(); let labels: blkit_core::TypedTable<Label> = serde_json::from_value(serde_json::json!({"columns":["label"],"rows":[{"label":"a"},{"label":"b"},{"label":"c"}]})).unwrap(); assert_eq!(cross(one,labels).unwrap().rows().len(),6);"#,
     );
     assert!(
         transpile(&source.replace("[region, id], \"outer\"", "[region, missing], \"outer\""))
@@ -4778,7 +4778,7 @@ decision_task common_rows { input left: Table<LeftRow>; input right: Table<Right
 "#;
     compile_and_test(
         source,
-        r#"let left: Table = serde_json::from_value(serde_json::json!({"columns":["id","price"],"rows":[{"id":1,"price":20}]})).unwrap(); let right: Table = serde_json::from_value(serde_json::json!({"columns":["id","region"],"rows":[{"id":2,"region":"eu"}]})).unwrap(); assert_eq!(combined(left.clone()).unwrap().rows().len(),2); assert_eq!(combined_method(left.clone()).unwrap().rows().len(),1); assert_eq!(serde_json::to_value(all_rows(left.clone(),right.clone()).unwrap()).unwrap(),serde_json::json!({"columns":["id","price","region"],"rows":[{"id":1,"price":20,"region":null},{"id":2,"price":null,"region":"eu"}]})); assert_eq!(common_rows(left,right).unwrap().columns(), &["id"]);"#,
+        r#"let left: blkit_core::TypedTable<LeftRow> = serde_json::from_value(serde_json::json!({"columns":["id","price"],"rows":[{"id":1,"price":20}]})).unwrap(); let right: blkit_core::TypedTable<RightRow> = serde_json::from_value(serde_json::json!({"columns":["id","region"],"rows":[{"id":2,"region":"eu"}]})).unwrap(); assert_eq!(combined(left.clone()).unwrap().rows().len(),2); assert_eq!(combined_method(left.clone()).unwrap().rows().len(),1); assert_eq!(serde_json::to_value(all_rows(left.clone(),right.clone()).unwrap()).unwrap(),serde_json::json!({"columns":["id","price","region"],"rows":[{"id":1,"price":20,"region":null},{"id":2,"price":null,"region":"eu"}]})); assert_eq!(common_rows(left,right).unwrap().columns(), &["id"]);"#,
     );
     assert!(
         transpile(&source.replace("union(left, right, \"all\")", "union(left, right)")).is_err()
@@ -4817,7 +4817,7 @@ decision_task null_rank { input data: Table<Nullable>; input order: List<Number?
 "#;
     compile_and_test(
         source,
-        r#"let data: Table = serde_json::from_value(serde_json::json!({"columns":["region","rate"],"rows":[{"region":"b","rate":1},{"region":"a","rate":2},{"region":"b","rate":3},{"region":"a","rate":1}]})).unwrap(); let sorted = sorted(data.clone()).unwrap(); assert_eq!(serde_json::to_value(sorted).unwrap(), serde_json::json!({"columns":["region","rate"],"rows":[{"region":"a","rate":2},{"region":"a","rate":1},{"region":"b","rate":3},{"region":"b","rate":1}]})); let ranked = ranked(data).unwrap(); assert_eq!(ranked.rows()[0][0], Some(blkit_core::Cell::from("b"))); let optional: Table = serde_json::from_value(serde_json::json!({"columns":["price"],"rows":[{"price":10},{"price":null},{"price":20}]})).unwrap(); let ranked = null_rank(optional,vec![None,Some(Number::from(20))]).unwrap(); assert_eq!(ranked.rows()[0][0],None); assert_eq!(ranked.rows()[1][0],Some(blkit_core::Cell::from(Number::from(20))));"#,
+        r#"let data: blkit_core::TypedTable<Rate> = serde_json::from_value(serde_json::json!({"columns":["region","rate"],"rows":[{"region":"b","rate":1},{"region":"a","rate":2},{"region":"b","rate":3},{"region":"a","rate":1}]})).unwrap(); let sorted = sorted(data.clone()).unwrap(); assert_eq!(serde_json::to_value(sorted).unwrap(), serde_json::json!({"columns":["region","rate"],"rows":[{"region":"a","rate":2},{"region":"a","rate":1},{"region":"b","rate":3},{"region":"b","rate":1}]})); let ranked = ranked(data).unwrap(); assert_eq!(ranked.rows()[0][0], Some(blkit_core::Cell::from("b"))); let optional: blkit_core::TypedTable<Nullable> = serde_json::from_value(serde_json::json!({"columns":["price"],"rows":[{"price":10},{"price":null},{"price":20}]})).unwrap(); let ranked = null_rank(optional,vec![None,Some(Number::from(20))]).unwrap(); assert_eq!(ranked.rows()[0][0],None); assert_eq!(ranked.rows()[1][0],Some(blkit_core::Cell::from(Number::from(20))));"#,
     );
     for invalid in [
         "data.sort()",
@@ -4845,7 +4845,7 @@ decision_task replaced { input data: Table<Rate>; output result: Table<Rate> = v
 "#;
     compile_and_test(
         source,
-        r#"let data: Table = serde_json::from_value(serde_json::json!({"columns":["region","rate"],"rows":[{"region":"eu","rate":null},{"region":"us","rate":10}]})).unwrap(); let changed = transformed(data.clone()).unwrap(); assert_eq!(serde_json::to_value(changed).unwrap(),serde_json::json!({"columns":["region","price","with_tax"],"rows":[{"region":"eu","price":null,"with_tax":null},{"region":"us","price":10,"with_tax":12.0}]})); assert_eq!(swapped(data.clone()).unwrap().columns(), &["rate","region"]); assert_eq!(replaced(data.clone()).unwrap().rows()[0][1],Some(blkit_core::Cell::from(Number::ZERO))); assert_eq!(data.columns(), &["region","rate"]);"#,
+        r#"let data: blkit_core::TypedTable<Rate> = serde_json::from_value(serde_json::json!({"columns":["region","rate"],"rows":[{"region":"eu","rate":null},{"region":"us","rate":10}]})).unwrap(); let changed = transformed(data.clone()).unwrap(); assert_eq!(serde_json::to_value(changed).unwrap(),serde_json::json!({"columns":["region","price","with_tax"],"rows":[{"region":"eu","price":null,"with_tax":null},{"region":"us","price":10,"with_tax":12.0}]})); assert_eq!(swapped(data.clone()).unwrap().columns(), &["rate","region"]); assert_eq!(replaced(data.clone()).unwrap().rows()[0][1],Some(blkit_core::Cell::from(Number::ZERO))); assert_eq!(data.columns(), &["region","rate"]);"#,
     );
     for invalid in [
         "data.rename(rate -> region)",
@@ -4882,7 +4882,7 @@ decision_task prices { input data: Table<Rate>; output result: Table<Price> = va
 decision_task first_two { input data: Table<Rate>; output result: Table<Rate> = value; literal_expression value { output result: Table<Rate>; expression data.slice(1:2); } }
 decision_task unique { input data: Table<Rate>; output result: Table<Rate> = value; literal_expression value { output result: Table<Rate>; expression data.distinct(); } }
 "#,
-        r#"let data: Table = serde_json::from_value(serde_json::json!({"columns":["id","price"],"rows":[{"id":1,"price":null},{"id":2,"price":20},{"id":2,"price":20},{"id":3,"price":5}]})).unwrap(); assert_eq!(matching(data.clone()).unwrap().rows().len(),2); assert_eq!(inverse(data.clone()).unwrap().rows().len(),1); assert_eq!(prices(data.clone()).unwrap().columns(), &["price"]); assert_eq!(first_two(data.clone()).unwrap().rows().len(),2); assert_eq!(unique(data).unwrap().rows().len(),3);"#,
+        r#"let data: blkit_core::TypedTable<Rate> = serde_json::from_value(serde_json::json!({"columns":["id","price"],"rows":[{"id":1,"price":null},{"id":2,"price":20},{"id":2,"price":20},{"id":3,"price":5}]})).unwrap(); assert_eq!(matching(data.clone()).unwrap().rows().len(),2); assert_eq!(inverse(data.clone()).unwrap().rows().len(),1); assert_eq!(prices(data.clone()).unwrap().columns(), &["price"]); assert_eq!(first_two(data.clone()).unwrap().rows().len(),2); assert_eq!(unique(data).unwrap().rows().len(),3);"#,
     );
 }
 
@@ -4895,7 +4895,7 @@ decision_task projected { input data: Table<Rate>; output result: List<Number?> 
 decision_task values { input data: Table<Rate>; output result: List<Number?> = value; literal_expression value { output result: List<Number?>; expression data[, price].toList(); } }
 decision_task cell { input data: Table<Rate>; output result: Number? = value; literal_expression value { output result: Number?; expression data[1, price].toValue(); } }
 "#,
-        r#"let data: Table = serde_json::from_value(serde_json::json!({"columns":["price"],"rows":[{"price":null},{"price":20}]})).unwrap(); assert_eq!(projected(data.clone()).unwrap(),vec![None,Some(Number::from(20))]); assert_eq!(values(data.clone()).unwrap(),vec![None,Some(Number::from(20))]); assert_eq!(cell(data).unwrap(),None);"#,
+        r#"let data: blkit_core::TypedTable<Rate> = serde_json::from_value(serde_json::json!({"columns":["price"],"rows":[{"price":null},{"price":20}]})).unwrap(); assert_eq!(projected(data.clone()).unwrap(),vec![None,Some(Number::from(20))]); assert_eq!(values(data.clone()).unwrap(),vec![None,Some(Number::from(20))]); assert_eq!(cell(data).unwrap(),None);"#,
     );
 }
 
@@ -4908,7 +4908,7 @@ decision_task prices { input data: Table<Rate>; output result: List<Number?> = v
 decision_task any_high { input data: Table<Rate>; output result: Bool = value; literal_expression value { output result: Bool; expression some r in data satisfies coalesce(r.price, 0) > 10; } }
 decision_task all_positive { input data: Table<Rate>; output result: Bool = value; literal_expression value { output result: Bool; expression every r in data satisfies coalesce(r.price, 0) > 0; } }
 "#,
-        r#"let data: Table = serde_json::from_value(serde_json::json!({"columns":["price"],"rows":[{"price":null},{"price":20}]})).unwrap(); assert_eq!(prices(data.clone()).unwrap(), vec![None, Some(Number::from(20))]); assert!(any_high(data.clone()).unwrap()); assert!(!all_positive(data).unwrap());"#,
+        r#"let data: blkit_core::TypedTable<Rate> = serde_json::from_value(serde_json::json!({"columns":["price"],"rows":[{"price":null},{"price":20}]})).unwrap(); assert_eq!(prices(data.clone()).unwrap(), vec![None, Some(Number::from(20))]); assert!(any_high(data.clone()).unwrap()); assert!(!all_positive(data).unwrap());"#,
     );
 }
 
@@ -4920,7 +4920,7 @@ Rate = {id: Number, price: Number?};
 decision_task filtered { input data: Table<Rate>; output result: Table<Rate> = result; literal_expression result { output result: Table<Rate>; expression data[price > 10]; } }
 decision_task negative { input data: Table<Rate>; output result: Table<Rate> = result; literal_expression result { output result: Table<Rate>; expression data[not(price > 10)]; } }
 "#,
-        r#"let data: Table = serde_json::from_value(serde_json::json!({"columns":["id","price"],"rows":[{"id":1,"price":20},{"id":2,"price":null},{"id":3,"price":5}]})).unwrap(); assert_eq!(serde_json::to_value(filtered(data.clone()).unwrap()).unwrap(),serde_json::json!({"columns":["id","price"],"rows":[{"id":1,"price":20}]})); assert_eq!(serde_json::to_value(negative(data).unwrap()).unwrap(),serde_json::json!({"columns":["id","price"],"rows":[{"id":3,"price":5}]}));"#,
+        r#"let data: blkit_core::TypedTable<Rate> = serde_json::from_value(serde_json::json!({"columns":["id","price"],"rows":[{"id":1,"price":20},{"id":2,"price":null},{"id":3,"price":5}]})).unwrap(); assert_eq!(serde_json::to_value(filtered(data.clone()).unwrap()).unwrap(),serde_json::json!({"columns":["id","price"],"rows":[{"id":1,"price":20}]})); assert_eq!(serde_json::to_value(negative(data).unwrap()).unwrap(),serde_json::json!({"columns":["id","price"],"rows":[{"id":3,"price":5}]}));"#,
     );
 }
 
@@ -5084,7 +5084,7 @@ Row = {lookup: Dictionary<Table<Price>?>, payload: Bundle, tables: List<Table<Pr
 decision_task positional { input bundle: Bundle; input tables: List<Table<Price>>; input lookup: Dictionary<Table<Price>?>; output result: Table<Row> = value; literal_expression value { output result: Table<Row>; expression table(["lookup", "payload", "tables"], [lookup, bundle, tables]); } }
 decision_task dictionaries { input bundle: Bundle; input tables: List<Table<Price>>; input lookup: Dictionary<Table<Price>?>; output result: Table<Row> = value; literal_expression value { output result: Table<Row>; expression tableFromDicts([{payload: bundle, tables: tables, lookup: lookup}]); } }
 "#,
-        r#"let nested: Table = serde_json::from_value(serde_json::json!({"columns":["price"],"rows":[{"price":null},{"price":7}]})).unwrap();
+        r#"let nested: blkit_core::TypedTable<Price> = serde_json::from_value(serde_json::json!({"columns":["price"],"rows":[{"price":null},{"price":7}]})).unwrap();
 for present in [false, true] {
     let bundle = Bundle {nested: nested.clone(), nullable_table: present.then(|| nested.clone()), records: vec![Price {price: None}, Price {price: Some(Number::from(7))}], lookup: std::collections::BTreeMap::from([("missing".into(), None), ("known".into(), Some(Number::from(7)))]), maybe: present.then_some(Price {price: None}), prices: vec![None, Some(Number::from(7))], optional_lookup: present.then_some(std::collections::BTreeMap::from([("price".into(), None)]))};
     let tables = vec![nested.clone()];
@@ -5126,9 +5126,9 @@ decision_task input_value { input data: Value; output result: Value = value; lit
 decision_task input_record { input data: Envelope; output result: Envelope = value; literal_expression value { output result: Envelope; expression data; } }
 decision_task introduced { input unused: Number; output result: List<Dictionary> = value; literal_expression value { output result: List<Dictionary>; expression table(["id"], [1]).union(table(["price"], [7]), "all").toList(); } }
 "#,
-        r#"let data: Table = serde_json::from_value(serde_json::json!({"columns":["id","price"],"rows":[{"id":1,"price":null},{"id":2,"price":7}]})).unwrap();
+        r#"let data: blkit_core::TypedTable<Row> = serde_json::from_value(serde_json::json!({"columns":["id","price"],"rows":[{"id":1,"price":null},{"id":2,"price":7}]})).unwrap();
 assert_eq!(serde_json::to_value(rows(data.clone()).unwrap()).unwrap(), serde_json::json!([{"id":1,"price":null},{"id":2,"price":7}]));
-let single = data.select(&[0], &["id".into(), "price".into()]).unwrap();
+let single: blkit_core::TypedTable<Row> = data.select(&[0], &["id".into(), "price".into()]).unwrap().try_into().unwrap();
 assert_eq!(serde_json::to_value(row(single.clone()).unwrap()).unwrap(), serde_json::json!({"id":1,"price":null}));
 let envelope = wrapped(single.clone()).unwrap();
 assert_eq!(envelope.payload["price"], serde_json::Value::Null);
@@ -5141,9 +5141,9 @@ for bad in [serde_json::json!({"nested":{"price":null}}), serde_json::json!({"ne
     assert!(input_value(bad).is_err());
 }
 for bad in [serde_json::json!({"columns":["id","price"],"rows":[{"id":null,"price":7}]}), serde_json::json!({"columns":["id","price"],"rows":[{"id":1,"price":"wrong"}]}), serde_json::json!({"columns":["price","id"],"rows":[{"id":1,"price":7}]})] {
-    let bad: Table = serde_json::from_value(bad).unwrap();
-    assert!(Envelope::__bl_check_output(&Envelope {data: bad.clone(), payload: std::collections::BTreeMap::new()}).is_err(), "named output must retain nested table shape/type checks");
-    assert!(rows(bad).is_err(), "declared table input checks must remain");
+    let wrapped = serde_json::json!({"data":bad,"payload":{}});
+    assert!(serde_json::from_value::<Envelope>(wrapped).is_err(), "named output must retain nested table shape/type checks");
+    assert!(serde_json::from_value::<blkit_core::TypedTable<Row>>(bad).is_err(), "declared table input checks must remain");
 }"#,
     );
 }
@@ -5189,7 +5189,7 @@ decision_task ordered {{ input data: Table<Row>; output result: Table<Row> = val
     );
     compile_and_test(
         &source,
-        r#"let data = Table::new(vec!["id".into()], (1..=10_000).map(|id| vec![blkit_core::Cell::Number(Number::from(id))]).collect()).unwrap();
+        r#"let data: blkit_core::TypedTable<Row> = Table::new(vec!["id".into()], (1..=10_000).map(|id| vec![blkit_core::Cell::Number(Number::from(id))]).collect()).unwrap().try_into().unwrap();
 for result in [ranges_over(data.clone()), index_over(data.clone()), mixed_over(data.clone())] {
     assert!(result.expect_err("cumulative selector expansion must be bounded").contains("resource limit"));
 }
@@ -5208,7 +5208,7 @@ fn generated_table_dictionary_with_column_lowers_nested_row_expressions() {
 Rate = {rate: Number}; Payload = {rate: Number, payload: Dictionary};
 decision_task check { input data: Table<Rate>; input adjustment: Number; output result: Table<Payload> = value;
 literal_expression value { output result: Table<Payload>; expression data.withColumn(payload = {amount: rate, nested: {adjusted: rate + var(adjustment)}, values: [rate]}); } }"#,
-        r#"let data: Table = serde_json::from_value(serde_json::json!({"columns":["rate"],"rows":[{"rate":2},{"rate":7}]})).unwrap();
+        r#"let data: blkit_core::TypedTable<Rate> = serde_json::from_value(serde_json::json!({"columns":["rate"],"rows":[{"rate":2},{"rate":7}]})).unwrap();
 assert_eq!(serde_json::to_value(check(data, Number::from(3)).unwrap()).unwrap(), serde_json::json!({"columns":["rate","payload"],"rows":[{"rate":2,"payload":{"amount":2,"nested":{"adjusted":5},"values":[2]}},{"rate":7,"payload":{"amount":7,"nested":{"adjusted":10},"values":[7]}}]}));"#,
     );
 }
@@ -5221,11 +5221,11 @@ Rate = {rate: Number};
 decision_task plus { input data: Table<Rate>; output result: Number = value; literal_expression value { output result: Number; expression data[1, rate].toValue() + 1; } }
 decision_task whole { input data: Table<Rate>; output result: Number = value; literal_expression value { output result: Number; expression data.toValue() + 1; } }
 "#,
-        r#"let data: Table = serde_json::from_value(serde_json::json!({"columns":["rate"],"rows":[{"rate":2.5}]})).unwrap();
+        r#"let data: blkit_core::TypedTable<Rate> = serde_json::from_value(serde_json::json!({"columns":["rate"],"rows":[{"rate":2.5}]})).unwrap();
 assert_eq!(plus(data.clone()).unwrap(), Number::new(35, 1));
 assert_eq!(whole(data.clone()).unwrap(), Number::new(35, 1));
-assert!(whole(data.union(&[data.clone()], "error").unwrap()).unwrap_err().contains("toValue"));
-assert!(whole(Table::new(vec!["rate".into()], vec![]).unwrap()).is_err());"#,
+assert!(whole(data.union(&[Table::from(data.clone())], "error").unwrap().try_into().unwrap()).unwrap_err().contains("toValue"));
+assert!(whole(Table::new(vec!["rate".into()], vec![]).unwrap().try_into().unwrap()).is_err());"#,
     );
 }
 
@@ -5239,11 +5239,11 @@ decision_task coalesced { input data: Table<Rate>; output result: Number = value
 decision_task whole { input data: Table<Rate>; output result: Number? = value; literal_expression value { output result: Number?; expression data.toValue() + 1; } }
 "#,
         r#"for (rate, expected) in [(serde_json::json!(2.5), Some(Number::new(35, 1))), (serde_json::Value::Null, None)] {
-    let data: Table = serde_json::from_value(serde_json::json!({"columns":["rate"],"rows":[{"rate":rate}]})).unwrap();
+    let data: blkit_core::TypedTable<Rate> = serde_json::from_value(serde_json::json!({"columns":["rate"],"rows":[{"rate":rate}]})).unwrap();
     assert_eq!(plus(data.clone()).unwrap(), expected);
     assert_eq!(whole(data.clone()).unwrap(), expected);
     assert_eq!(coalesced(data.clone()).unwrap(), expected.unwrap_or(Number::ZERO));
-    assert!(whole(data.union(&[data.clone()], "error").unwrap()).unwrap_err().contains("toValue"));
+    assert!(whole(data.union(&[Table::from(data.clone())], "error").unwrap().try_into().unwrap()).unwrap_err().contains("toValue"));
 }"#,
     );
 }
@@ -5260,19 +5260,20 @@ decision_task fallback { input data: Table<MaybeRate>; output result: Number = v
 decision_task maybe_total { input data: Table<MaybeRate>; output result: Number = value; literal_expression value { output result: Number; expression sum(data.toList()) + 1; } }
 decision_task average { input data: Table<MaybeRate>; output result: Number = value; literal_expression value { output result: Number; expression coalesce(mean(data.toList()), 0) + 1; } }
 "#,
-        r#"let data: Table = serde_json::from_value(serde_json::json!({"columns":["rate"],"rows":[{"rate":2.5},{"rate":3.5}]})).unwrap();
+        r#"let data: blkit_core::TypedTable<Rate> = serde_json::from_value(serde_json::json!({"columns":["rate"],"rows":[{"rate":2.5},{"rate":3.5}]})).unwrap();
 assert_eq!(first(data.clone()).unwrap(), Number::new(35, 1));
 assert_eq!(total(data.clone()).unwrap(), Number::from(7));
+let data = blkit_core::TypedTable::<MaybeRate>::try_from(Table::from(data)).unwrap();
 assert_eq!(maybe_first(data.clone()).unwrap(), Some(Number::new(35, 1)));
 assert_eq!(fallback(data).unwrap(), Number::new(35, 1));
 for (rows, total, expected_average) in [(serde_json::json!([{"rate":null},{"rate":2.5},{"rate":3.5}]), 7, 4), (serde_json::json!([{"rate":null}]), 1, 1)] {
-    let data: Table = serde_json::from_value(serde_json::json!({"columns":["rate"],"rows":rows})).unwrap();
+    let data: blkit_core::TypedTable<MaybeRate> = serde_json::from_value(serde_json::json!({"columns":["rate"],"rows":rows})).unwrap();
     assert_eq!(maybe_first(data.clone()).unwrap(), None);
     assert_eq!(fallback(data.clone()).unwrap(), Number::ONE);
     assert_eq!(maybe_total(data.clone()).unwrap(), Number::from(total));
     assert_eq!(average(data).unwrap(), Number::from(expected_average));
 }
-let empty = Table::new(vec!["rate".into()], vec![]).unwrap();
+let empty: blkit_core::TypedTable<MaybeRate> = Table::new(vec!["rate".into()], vec![]).unwrap().try_into().unwrap();
 assert_eq!(maybe_total(empty.clone()).unwrap(), Number::ONE);
 assert_eq!(average(empty).unwrap(), Number::ONE);"#,
     );
@@ -5328,7 +5329,12 @@ fn generated_table_projection_index_arithmetic_keeps_inferred_number() {
 Rate = {rate: Number}; Maybe = {rate: Number?};
 decision_task plus { input data: Table<Rate>; output result: Number = value; literal_expression value { output result: Number; expression data.rate[1] + 1; } }
 decision_task maybe { input data: Table<Maybe>; output result: Number? = value; literal_expression value { output result: Number?; expression data.rate[1] + 1; } }"#,
-        r#"let table = |value| serde_json::from_value(serde_json::json!({"columns":["rate"],"rows":[{"rate":value}]})).unwrap(); assert_eq!(plus(table(serde_json::json!(2.5))).unwrap(), Number::new(35,1)); assert_eq!(maybe(table(serde_json::json!(2.5))).unwrap(), Some(Number::new(35,1))); assert_eq!(maybe(table(serde_json::Value::Null)).unwrap(), None);"#,
+        r#"fn table<Row: blkit_core::TableRow>(value: serde_json::Value) -> blkit_core::TypedTable<Row> {
+    serde_json::from_value(serde_json::json!({"columns":["rate"],"rows":[{"rate":value}]})).unwrap()
+}
+assert_eq!(plus(table(serde_json::json!(2.5))).unwrap(), Number::new(35,1));
+assert_eq!(maybe(table(serde_json::json!(2.5))).unwrap(), Some(Number::new(35,1)));
+assert_eq!(maybe(table(serde_json::Value::Null)).unwrap(), None);"#,
     );
 }
 
@@ -5344,7 +5350,7 @@ decision_task named { input data: Envelope; output result: Table<Event> = value;
 decision_task by_day { input data: Envelope; output result: Table<Event> = value; literal_expression events { output result: Table<Event>; expression data.events; } literal_expression value { output result: Table<Event>; expression events.sort(day); } }
 decision_task by_clock { input data: Envelope; output result: Table<Event> = value; literal_expression events { output result: Table<Event>; expression data.events; } literal_expression value { output result: Table<Event>; expression events.sort(clock); } }"#,
         r#"let raw = serde_json::json!({"columns":["day","clock","when"],"rows":[{"day":"2026-01-01","clock":"09:30:00","when":"2026-01-01T09:30:00Z"},{"day":"2026-01-02","clock":"10:00:00","when":"2026-01-01T10:00:00+02:00"}]});
-let table = || serde_json::from_value::<Table>(raw.clone()).unwrap();
+let table = || serde_json::from_value::<blkit_core::TypedTable<Event>>(raw.clone()).unwrap();
 let envelope = || Envelope { events: table(), children: vec![Envelope { events: table(), children: vec![] }] };
 for result in [listed(vec![table()]).unwrap().remove(0), mapped([("a".into(),table())].into()).unwrap().remove(0), named(envelope()).unwrap()] {
  assert!(matches!(&result.rows()[0][2], Some(blkit_core::Cell::DateTime(value)) if value.to_string() == "2026-01-01T10:00:00+02:00"), "{result:?}");
@@ -5353,11 +5359,11 @@ for result in [listed(vec![table()]).unwrap().remove(0), mapped([("a".into(),tab
 assert!(matches!(optional(Some(table())).unwrap().unwrap().rows()[0][2], Some(blkit_core::Cell::DateTime(_)))); assert!(optional(None).unwrap().is_none());
 for (field, naive) in [("when","2026-01-01T10:00:00"), ("day","2026-01-01Z"), ("clock","10:00:00Z")] {
  let mut bad = raw.clone(); bad["rows"][1][field] = serde_json::json!(naive);
- let bad: Table = serde_json::from_value(bad).unwrap();
+ let bad: blkit_core::TypedTable<Event> = serde_json::from_value(bad).unwrap();
  let result = match field { "when" => named(Envelope { events: bad, children: vec![] }), "day" => by_day(Envelope { events: bad, children: vec![] }), _ => by_clock(Envelope { events: bad, children: vec![] }) }; assert!(result.is_err(), "mixed zones in {field} must fail");
 }
 let mut bad = raw.clone(); bad["rows"][0]["when"] = serde_json::Value::Null;
-let mut data = envelope(); data.children[0].events = serde_json::from_value(bad).unwrap(); assert!(named(data).is_err(), "recursive named input must be checked even when unused");"#,
+let mut data = serde_json::to_value(envelope()).unwrap(); data["children"][0]["events"] = bad; assert!(serde_json::from_value::<Envelope>(data).is_err(), "recursive named input must be checked even when unused");"#,
     );
 }
 
@@ -5392,10 +5398,11 @@ decision_task constant { input data: DictionaryEntry<Table<Row>>; output result:
 decision_task sorted { input data: DictionaryEntry<Table<Event>>; output result: Table<Event> = value; literal_expression events { output result: Table<Event>; expression data.value; } literal_expression value { output result: Table<Event>; expression events.sort(when); } }
 "#,
         r#"for id in [serde_json::Value::Null, serde_json::json!(false), serde_json::json!("wrong")] {
- let bad: Table = serde_json::from_value(serde_json::json!({"columns":["id"],"rows":[{"id":id}]})).unwrap();
- assert!(constant(DictionaryEntry { key: "x".into(), value: bad.clone() }).is_err(), "unused entry input must reject malformed cells");
- assert!(wrapped(Wrapper { entry: DictionaryEntry { key: "x".into(), value: bad.clone() } }).is_err());
- let entry = DictionaryEntry { key: "x".into(), value: bad }; assert!(Wrapper::__bl_check_output(&Wrapper { entry }).is_err(), "declared table output in entry must be checked");
+ let bad = serde_json::json!({"columns":["id"],"rows":[{"id":id}]});
+ let entry = serde_json::json!({"key":"x", "value":bad});
+ assert!(serde_json::from_value::<DictionaryEntry<blkit_core::TypedTable<Row>>>(entry.clone()).is_err(), "unused entry input must reject malformed cells");
+ assert!(serde_json::from_value::<Wrapper>(serde_json::json!({"entry":entry})).is_err());
+ assert!(blkit_core::TypedTable::<Row>::try_from(serde_json::from_value::<Table>(bad).unwrap()).is_err(), "declared table output in entry must be checked");
 }
 let data = serde_json::from_value(serde_json::json!({"key":"x","value":{"columns":["when"],"rows":[{"when":"2026-01-01T09:30:00Z"},{"when":"2026-01-01T10:00:00+02:00"}]}})).unwrap();
 let result = sorted(data).unwrap(); assert!(matches!(result.rows()[0][0], Some(blkit_core::Cell::DateTime(_)))); assert_eq!(serde_json::to_value(result).unwrap()["rows"][0]["when"], "2026-01-01T10:00:00+02:00");"#,
@@ -5424,7 +5431,7 @@ decision_task rebuild {{ input payload: Payload; output result: Table<Row> = val
         &format!(
             r####"
 let raw: serde_json::Value = serde_json::from_str(r###"{{"columns":["payload"],"rows":[{{"payload":{{"xs":[123456789012345678.123456789,2],"lookup":{{"a":3.125,"n":null}},"maybe":[4.25],"children":[{{"xs":[5.5],"lookup":{{}},"maybe":null,"children":[],"day":"2026-01-02","clock":"12:00:00","state":"ready","nested":{{"columns":["when"],"rows":[]}},"dynamic":{{"n":6}}}}],"day":"2026-01-01","clock":"09:30:00","state":"ready","nested":{{"columns":["when"],"rows":[{{"when":"2026-01-01T10:00:00+02:00"}}]}},"dynamic":{{"n":7.5,"text":"8"}}}}}}]}}"###).unwrap();
-let input: Table = serde_json::from_value(raw).unwrap();
+let input: blkit_core::TypedTable<Row> = serde_json::from_value(raw).unwrap();
 let result = extract(input).unwrap(); let value: Payload = {scalar};
 assert_eq!(value.xs[0].to_string(), "123456789012345678.123456789"); assert_eq!(value.xs[1], Number::from(2)); assert_eq!(value.lookup["a"], Some(Number::new(3125,3))); assert_eq!(value.lookup["n"], None); assert_eq!(value.maybe, Some(vec![Number::new(425,2)])); assert_eq!(value.children[0].xs, vec![Number::new(55,1)]); assert_eq!(value.children[0].maybe, None);
 assert_eq!(value.day.to_string(), "2026-01-01"); assert_eq!(value.clock.to_string(), "09:30:00"); assert_eq!(value.state, Status::ready); assert!(matches!(value.nested.rows()[0][0], Some(blkit_core::Cell::DateTime(_)))); assert!(value.dynamic["n"].is_number()); assert_eq!(value.dynamic["text"], "8");
@@ -5465,11 +5472,11 @@ decision_task unequal { input left: Table<A>; input right: Table<B>; output resu
 decision_task different { input left: Table<A>; input right: Table<C>; output result: Bool = value; literal_expression value { output result: Bool; expression left != right; } }
 decision_task different_equal { input left: Table<A>; input right: Table<C>; output result: Bool = value; literal_expression value { output result: Bool; expression left = right; } }
 decision_task ordinary { input unused: Number; output result: Bool = value; literal_expression value { output result: Bool; expression 1 != 2 and [1] != [2]; } }"#,
-        r#"let left: Table = serde_json::from_value(serde_json::json!({"columns":["x","y"],"rows":[{"x":1,"y":"a"},{"x":null,"y":"b"}]})).unwrap();
+        r#"let left: blkit_core::TypedTable<A> = serde_json::from_value(serde_json::json!({"columns":["x","y"],"rows":[{"x":1,"y":"a"},{"x":null,"y":"b"}]})).unwrap();
 let mut rows = serde_json::json!([{"x":1,"y":"a"},{"x":null,"y":"b"}]);
-let right: Table = serde_json::from_value(serde_json::json!({"columns":["y","x"],"rows":rows})).unwrap(); assert!(equal(left.clone(), right.clone()).unwrap()); assert!(!unequal(left.clone(), right).unwrap());
-rows.as_array_mut().unwrap().reverse(); let right: Table = serde_json::from_value(serde_json::json!({"columns":["y","x"],"rows":rows})).unwrap(); assert!(!equal(left.clone(),right.clone()).unwrap()); assert!(unequal(left.clone(),right).unwrap());
-let other = Table::new(vec!["z".into()], vec![]).unwrap(); assert!(different(left.clone(), other.clone()).unwrap()); assert!(!different_equal(left, other).unwrap()); assert!(ordinary(Number::ZERO).unwrap());"#,
+let right: blkit_core::TypedTable<B> = serde_json::from_value(serde_json::json!({"columns":["y","x"],"rows":rows})).unwrap(); assert!(equal(left.clone(), right.clone()).unwrap()); assert!(!unequal(left.clone(), right).unwrap());
+rows.as_array_mut().unwrap().reverse(); let right: blkit_core::TypedTable<B> = serde_json::from_value(serde_json::json!({"columns":["y","x"],"rows":rows})).unwrap(); assert!(!equal(left.clone(),right.clone()).unwrap()); assert!(unequal(left.clone(),right).unwrap());
+let other: blkit_core::TypedTable<C> = Table::new(vec!["z".into()], vec![]).unwrap().try_into().unwrap(); assert!(different(left.clone(), other.clone()).unwrap()); assert!(!different_equal(left, other).unwrap()); assert!(ordinary(Number::ZERO).unwrap());"#,
     );
 }
 
@@ -5504,7 +5511,7 @@ decision_task adopt { input rows: List<Input>; output result: Table<Canonical> =
 decision_task literal { input row: Input; output result: Table<Canonical> = value; literal_expression value { output result: Table<Canonical>; expression tableFromDicts([row]); } }
 decision_task widen { input rows: List<Input>; output result: Table<MaybeCanonical> = value; literal_expression value { output result: Table<MaybeCanonical>; expression tableFromDicts(rows); } }
 decision_task nullable { input rows: List<MaybeInput>; output result: Table<MaybeCanonical> = value; literal_expression value { output result: Table<MaybeCanonical>; expression tableFromDicts(rows); } }"#,
-        r#"let row = Input { z: Number::new(125,2), a: "first".into() }; let expected = serde_json::json!({"columns":["a","z"],"rows":[{"a":"first","z":1.25}]}); for table in [adopt(vec![row.clone()]).unwrap(),literal(row.clone()).unwrap(),widen(vec![row]).unwrap()] { assert_eq!(serde_json::to_value(table).unwrap(), expected); } assert_eq!(serde_json::to_value(nullable(vec![MaybeInput { z: None, a: "null".into() }]).unwrap()).unwrap(), serde_json::json!({"columns":["a","z"],"rows":[{"a":"null","z":null}]}));"#,
+        r#"let row = Input { z: Number::new(125,2), a: "first".into() }; let expected = serde_json::json!({"columns":["a","z"],"rows":[{"a":"first","z":1.25}]}); for table in [adopt(vec![row.clone()]).unwrap(),literal(row.clone()).unwrap()] { assert_eq!(serde_json::to_value(table).unwrap(), expected); } assert_eq!(serde_json::to_value(widen(vec![row]).unwrap()).unwrap(),expected); assert_eq!(serde_json::to_value(nullable(vec![MaybeInput { z: None, a: "null".into() }]).unwrap()).unwrap(), serde_json::json!({"columns":["a","z"],"rows":[{"a":"null","z":null}]}));"#,
     );
     for fields in [
         "a: String, z: String",
@@ -5528,7 +5535,7 @@ decision_task yes { input data: Table<Row>; output result: Table<Row> = value; l
 decision_task no { input data: Table<Row>; output result: Table<Row> = value; literal_expression value { output result: Table<Row>; expression data.filterOut(keep); } }
 decision_task sliced { input data: Table<Row>; output result: Table<Row> = value; literal_expression value { output result: Table<Row>; expression data.slice(1); } }
 decision_task outer { input data: Table<Row>; input rate: Number; output result: Table<Row> = value; literal_expression value { output result: Table<Row>; expression data[[var(rate), var(rate):2]]; } }"#,
-        r#"let data: Table = serde_json::from_value(serde_json::json!({"columns":["rate","keep"],"rows":[{"rate":1,"keep":true},{"rate":2,"keep":false},{"rate":3,"keep":null}]})).unwrap(); for (result, expected) in [(yes(data.clone()).unwrap(),1), (no(data.clone()).unwrap(),2), (sliced(data.clone()).unwrap(),1)] { assert_eq!(result.rows().len(),1); assert_eq!(result.project::<serde_json::Value>("rate").unwrap(),vec![serde_json::json!(expected)]); } assert_eq!(outer(data,Number::ONE).unwrap().rows().len(),2);"#,
+        r#"let data: blkit_core::TypedTable<Row> = serde_json::from_value(serde_json::json!({"columns":["rate","keep"],"rows":[{"rate":1,"keep":true},{"rate":2,"keep":false},{"rate":3,"keep":null}]})).unwrap(); for (result, expected) in [(yes(data.clone()).unwrap(),1), (no(data.clone()).unwrap(),2), (sliced(data.clone()).unwrap(),1)] { assert_eq!(result.rows().len(),1); assert_eq!(result.project::<serde_json::Value>("rate").unwrap(),vec![serde_json::json!(expected)]); } assert_eq!(outer(data,Number::ONE).unwrap().rows().len(),2);"#,
     );
     for expression in [
         "data.filter(1)",
@@ -5556,7 +5563,7 @@ decision_task optional { input data: Dictionary<Table<Event>?>; output result: T
 decision_task numeric { input data: Dictionary<Number>; input path: List<String>; output result: Number = value; literal_expression value { output result: Number; expression getValue(data, path); } }
 decision_task dynamic { input data: Dictionary; output result: Value = value; literal_expression value { output result: Value; expression getValue(data, "a"); } }"#,
         r#"let raw = serde_json::json!({"columns":["when"],"rows":[{"when":"2026-01-01T09:30:00Z"},{"when":"2026-01-01T10:00:00+02:00"}]});
-let table = || serde_json::from_value::<Table>(raw.clone()).unwrap();
+let table = || serde_json::from_value::<blkit_core::TypedTable<Event>>(raw.clone()).unwrap();
 let dictionary = || std::collections::BTreeMap::from([("a".to_owned(), table())]);
 for result in [sorted(dictionary(), "a".into()).unwrap(), nested([("outer".into(),dictionary())].into(), "a".into()).unwrap()] { assert!(matches!(result.rows()[0][0], Some(blkit_core::Cell::DateTime(_)))); assert_eq!(serde_json::to_value(result).unwrap()["rows"][0]["when"], "2026-01-01T10:00:00+02:00"); }
 assert!(sorted(dictionary(), "missing".into()).unwrap_err().contains("missing dictionary key")); assert!(nested([("outer".into(),dictionary())].into(), "missing".into()).unwrap_err().contains("missing dictionary key"));
@@ -5578,7 +5585,7 @@ decision_task entry { input data: DictionaryEntry<Table<Event>>; output result: 
 decision_task projected { input data: Envelope; output result: Number? = value; literal_expression value { output result: Number?; expression data.holder.events.sort(when).amount[1] + 1; } }
 decision_task selected { input holder: Holder; output result: List<Number?> = value; literal_expression value { output result: List<Number?>; expression holder.events[amount > 0, amount].toList(); } }"#,
         r#"let raw = serde_json::json!({"columns":["when","amount"],"rows":[{"when":"2026-01-01T09:30:00Z","amount":2.5},{"when":"2026-01-01T10:00:00+02:00","amount":null}]});
-let table = || serde_json::from_value::<Table>(raw.clone()).unwrap();
+let table = || serde_json::from_value::<blkit_core::TypedTable<Event>>(raw.clone()).unwrap();
 let holder = || Holder { events: table() };
 let envelope = || Envelope { holder: holder() };
 for result in [direct(holder()).unwrap(), entry(DictionaryEntry { key: "x".into(), value: table() }).unwrap()] {
@@ -5591,11 +5598,12 @@ assert_eq!(projected(envelope()).unwrap(), None);
 let mut non_null = envelope(); non_null.holder.events = serde_json::from_value(serde_json::json!({"columns":["when","amount"],"rows":[{"when":"2026-01-01T00:00:00Z","amount":2.5}]})).unwrap(); assert_eq!(projected(non_null).unwrap(), Some(Number::new(35,1)));
 assert_eq!(selected(holder()).unwrap(), vec![Some(Number::new(25,1))]);
 let mut mixed = raw.clone(); mixed["rows"][1]["when"] = serde_json::json!("2026-01-01T10:00:00");
-let mixed = || serde_json::from_value::<Table>(mixed.clone()).unwrap();
+let mixed = || serde_json::from_value::<blkit_core::TypedTable<Event>>(mixed.clone()).unwrap();
 for error in [direct(Holder { events: mixed() }).unwrap_err(), nested(Envelope { holder: Holder { events: mixed() } }).unwrap_err(), entry(DictionaryEntry { key: "x".into(), value: mixed() }).unwrap_err()] { assert!(error.contains("temporal zones"), "{error}"); }
 let mut invalid = raw; invalid["rows"][0]["when"] = serde_json::Value::Null;
-let invalid = || serde_json::from_value::<Table>(invalid.clone()).unwrap();
-assert!(direct(Holder { events: invalid() }).is_err()); assert!(entry(DictionaryEntry { key: "x".into(), value: invalid() }).is_err());"#,
+assert!(serde_json::from_value::<Holder>(serde_json::json!({"events":invalid})).is_err());
+assert!(serde_json::from_value::<DictionaryEntry<blkit_core::TypedTable<Event>>>(serde_json::json!({"key":"x","value":invalid})).is_err());"#,
+
     );
 }
 }
@@ -5811,5 +5819,319 @@ let result = extend(source).unwrap();
 assert_eq!(result["amount"], serde_json::json!(7));
 assert_eq!(result["children"][0]["amount"], serde_json::json!(3));
 assert_eq!(result["note"], "ok");"#,
+    );
+}
+
+#[test]
+fn generated_table_ports_reject_substitution_at_the_call() {
+    let source = r#"namespace typed; version "1";
+Order = {id: Number};
+CopyOfOrder = {id: Number};
+Flag = {active: Bool};
+decision_task orders { input rows: Table<Order>; output result: Table<Order> = out; literal_expression out { output result: Table<Order>; expression rows; } }
+decision_task copies { input rows: Table<CopyOfOrder>; output result: Table<CopyOfOrder> = out; literal_expression out { output result: Table<CopyOfOrder>; expression rows; } }
+decision_task flags { input rows: Table<Flag>; output result: Table<Flag> = out; literal_expression out { output result: Table<Flag>; expression rows; } }"#;
+    compile_and_test(
+        source,
+        r#"
+        let raw = serde_json::json!({"columns":["id"],"rows":[{"id":1}]});
+        let input = orders(serde_json::from_value(raw.clone()).unwrap()).unwrap();
+        assert_eq!(serde_json::to_value(orders(input).unwrap()).unwrap(), raw);
+    "#,
+    );
+    for (producer, row, column) in [("copies", "CopyOfOrder", "id"), ("flags", "Flag", "active")] {
+        let body = format!(
+            r#"let raw = serde_json::json!({{"columns":[{column:?}],"rows":[]}});
+            let other = {producer}(serde_json::from_value(raw).unwrap()).unwrap();
+            let _ = orders(other);"#
+        );
+        let error = batch::rejected_consumer(source, &body);
+        assert!(
+            error.contains("error[E0308]")
+                && error.contains("orders(other)")
+                && error.contains("TypedTable<Order>")
+                && error.contains(&format!("TypedTable<{row}>")),
+            "{error}"
+        );
+    }
+}
+
+#[test]
+fn generated_typed_table_conversion_checks_native_cell_identity() {
+    compile_and_test(
+        r#"namespace typed; version "1";
+enum State:
+  ready;
+Event = {day: Date, state: State};
+Detail = {event: Table<Event>, value: DictionaryEntry<State>};
+Row = {detail: Detail, label: String};
+"#,
+        r#"
+    use blkit_core::{TypedTable, Cell};
+    let day = Cell::Date(serde_json::from_value(serde_json::json!("2026-10-02")).unwrap());
+    let state = Cell::Enum { kind:"State".into(), variant:"ready".into() };
+    let event = |day, state| Table::new(vec!["day".into(),"state".into()],vec![vec![day,state]]).unwrap();
+    let row = |event: Table, entry, label| Table::new(vec!["detail".into(), "label".into()], vec![vec![
+        Cell::Dictionary([("event".into(), Cell::Table(Box::new(event))), ("value".into(),
+            Cell::Dictionary([("key".into(), Cell::from("k")), ("value".into(), entry)].into()))].into()), label
+    ]]).unwrap();
+    let valid = event(day.clone(),state.clone());
+    let label = Cell::from("label");
+    let wrong = Cell::Enum {kind:"Other".into(), variant:"ready".into()};
+    let invalid = Cell::Enum {kind:"State".into(), variant:"missing".into()};
+    let table = TypedTable::<Row>::try_from(row(valid.clone(),state.clone(),label.clone())).unwrap();
+    let json = serde_json::to_value(&table).unwrap();
+    assert_eq!(serde_json::from_value::<TypedTable<Row>>(json).unwrap(),table);
+    for bad in [
+        row(event(Cell::from("2026-10-02"),state.clone()),state.clone(),label.clone()),
+        row(event(day.clone(),wrong.clone()),state.clone(),label.clone()),
+        row(event(day.clone(),invalid),state.clone(),label.clone()),
+        row(valid.clone(),wrong,label.clone()),
+        row(valid.clone(),state.clone(),day),
+        row(valid,state.clone(),state)
+    ] { assert!(TypedTable::<Row>::try_from(bad).is_err()); }
+"#,
+    );
+}
+
+#[test]
+fn typed_table_reference_rust_example_compiles() {
+    let example = REFERENCE
+        .split("Rust callers pass ")
+        .nth(1)
+        .unwrap()
+        .split("```rust\n")
+        .nth(1)
+        .unwrap()
+        .split("```")
+        .next()
+        .unwrap();
+    let decision = REFERENCE
+        .split("A typed port requires")
+        .nth(1)
+        .unwrap()
+        .split("```bl\n")
+        .nth(1)
+        .unwrap()
+        .split("```")
+        .next()
+        .unwrap();
+    compile_and_test(
+        &format!("namespace example; version \"1\";\n{decision}"),
+        &format!("fn example() -> Result<(), String> {{ {example} Ok(()) }} example().unwrap();"),
+    );
+}
+
+#[test]
+fn typed_table_multiple_outputs_and_knowledge_preserve_nested_types() {
+    compile_and_test(
+        r#"namespace typed; version "1";
+Order = {id: Number, label: String?};
+Bundle = {orders: List<Table<Order>?>, children: List<Bundle>};
+decision_task inspect {
+  input data: Bundle;
+  input orders: Table<Order>;
+  output rows: Table<Order> = checked;
+  output original: Bundle = payload;
+  knowledge identity { input values: Table<Order>; output result: Table<Order>; expression values; }
+  literal_expression checked { output result: Table<Order>; expression identity(orders); }
+  literal_expression payload { output result: Bundle; expression data; }
+}"#,
+        r#"
+    use blkit_core::TypedTable;
+    let rows = serde_json::json!({"columns":["id","label"],"rows":[{"id":5,"label":null}]});
+    let bundle = serde_json::json!({"orders":[null,rows],"children":[{"orders":[rows],"children":[]}]});
+    let input = serde_json::from_value(bundle.clone()).unwrap();
+    let result = inspect(input,serde_json::from_value(rows.clone()).unwrap()).unwrap();
+    let _: &TypedTable<Order> = &result.rows;
+    let _: &Vec<Option<TypedTable<Order>>> = &result.original.orders;
+    assert_eq!(serde_json::to_value(result.rows).unwrap(),rows);
+    assert_eq!(serde_json::to_value(result.original).unwrap(),bundle);
+    let mut invalid = bundle;
+    invalid["children"][0]["orders"][0]["rows"][0]["id"] = serde_json::Value::Null;
+    assert!(serde_json::from_value::<Bundle>(invalid).is_err());
+"#,
+    );
+}
+
+#[test]
+fn typed_table_checkpoint_and_child_transfers_preserve_declarations() {
+    let source = include_str!("../../../tools/dev-harness/tests/fixtures/table_handoff.bl");
+    let generated = transpile(source).unwrap();
+    for fragment in [
+        "GraphNodeKind::Subprocess {",
+        "self::consume(",
+        "self::order_rows(",
+    ] {
+        let transfer = generated
+            .lines()
+            .find(|line| line.contains(fragment))
+            .unwrap();
+        assert!(!transfer.contains("serde_json"), "{transfer}");
+    }
+    compile_and_test_graph(
+        source,
+        r#"
+        use blkit::runtime::{Engine, Instance, LocalStore, Registry};
+        use blkit::TypedTable;
+        use serde_json::json;
+        use std::time::Duration;
+        let original = json!({"columns":["id","price"],"rows":[{"id":1,"price":null}]});
+        let extra = json!({"columns":["id","price"],"rows":[{"id":3,"price":2.5},{"id":2,"price":7}]});
+        let input = json!({"rows":original});
+        let produced = produce(serde_json::from_value(original.clone()).unwrap()).unwrap();
+        let _: &TypedTable<Order> = &produced.original;
+        let _: &TypedTable<Flag> = &produced.flags;
+        let path = std::path::Path::new("table-restart.db");
+        let store = LocalStore::open(path).await.unwrap();
+        let engine = Engine::new(Registry::new(named_graph_definitions()).unwrap(), store, 1).unwrap();
+        let id = engine.start("tables","1","parent",input.clone()).await.unwrap();
+        let saved = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let item = engine.status(&id).await.unwrap().unwrap();
+                assert_ne!(item.status,"failed","{:?}",item.error);
+                if item.status == "waiting-for-input" { break item.checkpoint.unwrap(); }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }).await.unwrap();
+        drop(engine);
+        let fields = &saved.completed["Node_produce"][0];
+        assert_eq!(fields["original"], original);
+        for (key, bad) in [
+            ("bad-cell",json!({"columns":["id","price"],"rows":[{"id":false,"price":null}]})),
+            ("wrong-slot",fields["flags"].clone())
+        ] {
+            let mut corrupt = saved.clone();
+            corrupt.completed.get_mut("Node_produce").unwrap()[0]["original"] = bad;
+            let store = LocalStore::open(std::path::Path::new(&format!("{key}.db"))).await.unwrap();
+            let mut item = Instance::new(key, "tables","1","parent",input.clone());
+            item.checkpoint = Some(corrupt);
+            store.create(&item).await.unwrap();
+            let before = serde_json::to_value(store.get(key).await.unwrap()).unwrap();
+            let engine = Engine::new(Registry::new(named_graph_definitions()).unwrap(),store.clone(),1).unwrap();
+            let error = engine.recover().await.unwrap_err();
+            assert!(error.contains("Node_produce") && error.contains("original"), "{error}");
+            assert_eq!(serde_json::to_value(store.get(key).await.unwrap()).unwrap(),before);
+        }
+        let store = LocalStore::open(path).await.unwrap();
+        let mut graphs = named_graph_definitions();
+        let parent = graphs.iter_mut().find(|g| g.name=="parent").unwrap();
+        parent.nodes.iter_mut().find(|n| n.name=="produce").unwrap().kind =
+            blkit::compiled_graph::GraphNodeKind::Task(std::sync::Arc::new(|_,_| Err("producer replayed".into())));
+        let engine = Engine::new(Registry::new(graphs).unwrap(),store,1).unwrap();
+        engine.recover().await.unwrap();
+        let request = saved.requests().remove(0);
+        assert!(engine.respond(&id,&request.id,json!({"extra":fields["flags"],"approve":true})).await.is_err());
+        engine.respond(&id,&request.id,json!({"extra":extra,"approve":true})).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let item = engine.status(&id).await.unwrap().unwrap();
+                assert_ne!(item.status,"failed","{:?}",item.error);
+                if item.status=="completed" {
+                    assert_eq!(item.result.unwrap(),json!({"columns":["id","price"],"rows":[
+                        {"id":1,"price":null},{"id":2,"price":7},{"id":3,"price":2.5}
+                    ]}));
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }).await.unwrap();
+    "#,
+    );
+}
+
+#[test]
+fn generated_typed_table_value_requires_explicit_nullable_cell() {
+    compile_and_test(
+        r#"namespace typed; version "1";
+Data = {payload: Value};
+OptionalData = {payload: Value?};"#,
+        r#"use blkit_core::TypedTable;
+        let input = serde_json::json!({"columns":["payload"],"rows":[{"payload":null}]});
+        let table: Table = serde_json::from_value(input.clone()).unwrap();
+        assert!(TypedTable::<OptionalData>::try_from(table.clone()).is_ok());
+        assert!(serde_json::from_value::<TypedTable<OptionalData>>(input.clone()).is_ok());
+        assert!(TypedTable::<Data>::try_from(table).is_err());
+        assert!(serde_json::from_value::<TypedTable<Data>>(input).is_err());"#,
+    );
+}
+
+#[test]
+fn table_literals_keep_the_named_row_in_nullable_record_fields() {
+    compile_and_test(
+        r#"namespace typed; version "1";
+Row = {n: Number};
+Bundle = {rows: Table<Row>?, selected: Table<Row>?, ordered: Table<Row>, prior: Table<Row>?};
+decision_task build {
+  input original: Table<Row>?;
+  output result: Bundle = payload;
+  literal_expression payload {
+    output result: Bundle;
+    expression {rows: table(["n"], [3]), selected: rows[, n], ordered: rows.sort(n), prior: original};
+  }
+}"#,
+        r#"let value = build(None).unwrap();
+let rows: blkit_core::TypedTable<Row> = value.rows.unwrap();
+assert_eq!(value.selected.unwrap(), rows);
+assert_eq!(value.ordered, rows);
+assert!(value.prior.is_none());
+assert_eq!(serde_json::to_value(&rows).unwrap()["rows"][0]["n"], 3);
+assert_eq!(build(Some(rows.clone())).unwrap().prior, Some(rows));"#,
+    );
+}
+
+#[test]
+fn declared_tables_survive_inline_lookups_and_collection_expressions() {
+    compile_and_test(
+        r#"namespace typed; version "1";
+Row = {n: Number};
+decision_task empty { input data: Dictionary<Table<Row>>; output result: Bool = size; literal_expression size { output result: Bool; expression isEmpty(getValue(data, "a")); } }
+decision_task count_rows { input data: Dictionary<Table<Row>>; output result: Number = size; literal_expression size { output result: Number; expression getValue(data, "a").nRows; } }
+decision_task build { input n: Number; output result: List<Table<Row>> = rows; literal_expression rows { output result: List<Table<Row>>; expression append([], table(["n"], [n])); } }
+decision_task pair { input n: Number; output result: List<Table<Row>> = rows; literal_expression rows { output result: List<Table<Row>>; expression prepend([table(["n"], [n])], table(["n"], [1])); } }
+decision_task combine { input n: Number; output result: List<Table<Row>> = rows; literal_expression rows { output result: List<Table<Row>>; expression concatenate([table(["n"], [n])], [table(["n"], [2])]); } }
+decision_task equal { input a: Table<Row>; input b: Table<Row>; output result: Bool = same; literal_expression same { output result: Bool; expression a = b.sort(n); } }
+decision_task joined { input a: Table<Row>; input b: Table<Row>; output result: Table<Row> = rows; literal_expression rows { output result: Table<Row>; expression a.join(b.sort(n), [n]); } }"#,
+        r#"let row = |n| build(Number::from(n)).unwrap().remove(0);
+let a = row(1i32);
+let b = row(2);
+let data = std::collections::BTreeMap::from([("a".to_string(), a.clone())]);
+assert!(!empty(data.clone()).unwrap());
+assert_eq!(count_rows(data).unwrap(), Number::ONE);
+assert_eq!(pair(Number::from(2)).unwrap(), vec![a.clone(),b.clone()]);
+assert_eq!(combine(Number::ONE).unwrap(), vec![a.clone(),b]);
+assert!(equal(a.clone(),a.clone()).unwrap());
+assert_eq!(joined(a.clone(),a.clone()).unwrap(),a);"#,
+    );
+}
+
+#[test]
+fn declared_tables_reject_positional_json() {
+    compile_and_test(
+        r#"namespace typed; version "1"; Row = {n: Number};
+decision_task echo { input data: Table<Row>; output result: Table<Row> = rows; literal_expression rows { output result: Table<Row>; expression data; } }"#,
+        r#"let bad = serde_json::json!([["n"], [{"n": 1}]]);
+assert!(serde_json::from_value::<blkit_core::TypedTable<Row>>(bad).is_err());"#,
+    );
+}
+
+#[test]
+fn declared_tables_validate_retained_column_types_without_rows() {
+    compile_and_test(
+        r#"namespace typed; version "1";
+Row = {n: Number?}; Many = {n: List<Number>};
+decision_task echo { input data: Table<Row>; output result: Table<Row> = rows; literal_expression rows { output result: Table<Row>; expression data; } }"#,
+        r#"use blkit_core::{Table, TypedTable, Cell};
+let columns = vec!["n".to_owned()];
+let bools = Table::from_optional(columns.clone(), vec![vec![Some(Cell::Bool(true))], vec![None]]).unwrap();
+for selected in [vec![],vec![1]] {
+    let table = bools.select(&selected, &columns).unwrap();
+    assert!(TypedTable::<Row>::try_from(table).is_err());
+}
+let lists = Table::new(columns.clone(), vec![vec![Cell::List(vec![Cell::Bool(false)])]]).unwrap();
+assert!(TypedTable::<Many>::try_from(lists.select(&[], &columns).unwrap()).is_err());
+let numbers = Table::new(columns.clone(), vec![vec![Cell::Number(Number::ONE)]]).unwrap();
+assert!(TypedTable::<Row>::try_from(numbers.select(&[], &columns).unwrap()).is_ok());
+assert!(TypedTable::<Row>::try_from(Table::new(columns,vec![]).unwrap()).is_ok());"#,
     );
 }

@@ -189,6 +189,13 @@ fn body_fallible(body: &[Stmt]) -> bool {
     })
 }
 
+fn contains_typed_table(ty: &Type) -> bool {
+    match ty {
+        Type::Generic(kind, inner) => kind == "Table" || contains_typed_table(inner),
+        Type::Named(_) => false,
+    }
+}
+
 fn specialize_expr(
     expr: &Expr,
     program: &Program,
@@ -510,7 +517,8 @@ fn specialize_expr(
                     && !matches!(&ty, Type::Named(name) if matches!(name.as_str(), "Dictionary" | "Value"))
                 {
                     let decoding = decision::decode_input("__bl_lookup", &ty, program, false);
-                    if !decoding.is_empty() {
+                    // The generic lookup also needs its result type before a chained method.
+                    if !decoding.is_empty() || contains_typed_table(&ty) {
                         let base = emit_typed_expr(&args[0], program, knowledge, env, None);
                         let key = emit_typed_expr(&args[1], program, knowledge, env, None);
                         let path = if matches!(semantic::infer_with(&args[1], None, env, program, knowledge), Ok(Type::Generic(kind, _)) if kind == "List")
@@ -553,7 +561,10 @@ fn specialize_expr(
                 if matches!(name.as_str(), "table" | "tableFromDicts")
                     && !knowledge.iter().any(|item| item.name == *name)
                 {
-                    let emitted = emit_table_constructor(name, args, program, knowledge, env);
+                    let emitted = checked_table_result(
+                        emit_table_constructor(name, args, program, knowledge, env),
+                        expected,
+                    );
                     *expr = Expr::Call("#emitted".into(), vec![Expr::String(emitted)]);
                     return;
                 }
@@ -731,48 +742,28 @@ fn specialize_expr(
                 ) && !knowledge.iter().any(|item| item.name == *name)
                     && !matches!(args.get(1), Some(Expr::InlinePredicate { .. }))
                 {
-                    let hint = if matches!(args.first(), Some(Expr::List(items)) if items.is_empty())
-                    {
-                        if matches!(
-                            name.as_str(),
-                            "listContains" | "indexOf" | "append" | "prepend"
-                        ) {
-                            args.get(1)
-                                .and_then(|arg| {
-                                    semantic::infer_with(arg, None, env, program, knowledge).ok()
-                                })
-                                .map(|ty| Type::Generic("List".into(), Box::new(ty)))
-                                .or_else(|| {
-                                    matches!(name.as_str(), "append" | "prepend")
-                                        .then(|| expected.cloned())
-                                        .flatten()
-                                })
-                        } else if matches!(name.as_str(), "concatenate" | "union" | "intersection")
-                        {
-                            args.get(1)
-                                .and_then(|arg| {
-                                    semantic::infer_with(arg, None, env, program, knowledge).ok()
-                                })
-                                .or_else(|| expected.cloned())
-                        } else {
-                            expected.cloned()
+                    let result_hint = expected.filter(|ty| {
+                        matches!(ty, Type::Generic(kind, _) if kind == "List")
+                            && !matches!(
+                                name.as_str(),
+                                "count" | "isEmpty" | "listContains" | "indexOf" | "flatten"
+                            )
+                    });
+                    let hint = result_hint.cloned().or_else(|| {
+                        if !matches!(args.first(), Some(Expr::List(items)) if items.is_empty()) {
+                            return None;
                         }
-                    } else if matches!(
-                        name.as_str(),
-                        "sublist"
-                            | "reverse"
-                            | "insertBefore"
-                            | "insertAfter"
-                            | "remove"
-                            | "listReplace"
-                            | "distinct"
-                            | "duplicateValues"
-                            | "intersection"
-                    ) {
-                        expected.cloned()
-                    } else {
-                        None
-                    };
+                        let other =
+                            semantic::infer_with(args.get(1)?, None, env, program, knowledge)
+                                .ok()?;
+                        match name.as_str() {
+                            "listContains" | "indexOf" | "append" | "prepend" => {
+                                Some(Type::Generic("List".into(), Box::new(other)))
+                            }
+                            "concatenate" | "union" | "intersection" => Some(other),
+                            _ => None,
+                        }
+                    });
                     if let Some(Type::Generic(kind, element)) = args.first().and_then(|arg| {
                         semantic::infer_with(arg, hint.as_ref(), env, program, knowledge).ok()
                     }) && kind == "List"
@@ -1018,9 +1009,25 @@ fn specialize_expr(
                 );
             }
             Expr::Dictionary(entries) => {
-                let mixed = (mixed_dictionary
-                    || matches!(expected, Some(Type::Named(shape)) if shape == "Dictionary"))
-                    && !matches!(expected, Some(Type::Named(shape)) if program.records.iter().any(|record| record.name == *shape));
+                if let Some(Type::Named(shape)) = expected
+                    && let Some(record) =
+                        program.records.iter().find(|record| record.name == *shape)
+                {
+                    let (statements, fields) =
+                        emit_dictionary_entries(entries, program, knowledge, Some((record, env)));
+                    let members = fields
+                        .into_iter()
+                        .map(|(key, value)| {
+                            format!("{}: {value}", rust_record_field(program, shape, &key))
+                        })
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    let literal = format!("{{ {statements} {shape} {{ {members} }} }}");
+                    *expr = Expr::Call("#emitted".into(), vec![Expr::String(literal)]);
+                    return;
+                }
+                let mixed = mixed_dictionary
+                    || matches!(expected, Some(Type::Named(shape)) if shape == "Dictionary");
                 let mut scope = env.clone();
                 for (key, value) in entries {
                     let source = match &*value {
@@ -1038,7 +1045,13 @@ fn specialize_expr(
                     if mixed {
                         *value = dynamic_wrapper(value.clone(), program, knowledge, &scope);
                     }
-                    visit(value, program, knowledge, &scope, None);
+                    let target = match expected {
+                        Some(Type::Generic(kind, inner)) if kind == "Dictionary" => {
+                            Some(inner.as_ref())
+                        }
+                        _ => None,
+                    };
+                    visit(value, program, knowledge, &scope, target);
                     if let Some(ty) = ty
                         && crate::compiler::identifier(key)
                     {
@@ -1315,7 +1328,9 @@ fn emit_table_cell_type(source: &str, ty: &Type, program: &Program) -> String {
             )
         }
         Type::Generic(kind, _) if kind == "Table" => {
-            format!("::blkit_core::Cell::Table(::std::boxed::Box::new({source}))")
+            format!(
+                "::blkit_core::Cell::Table(::std::boxed::Box::new(::blkit_core::Table::from({source})))"
+            )
         }
         Type::Generic(kind, inner) if kind == "List" => {
             let cell = emit_table_cell_type("value", inner, program);
@@ -1344,7 +1359,9 @@ fn emit_table_cell_type(source: &str, ty: &Type, program: &Program) -> String {
             format!("::blkit_core::Cell::try_from({source})?")
         }
         Type::Named(name) if name == "Table" => {
-            format!("::blkit_core::Cell::Table(::std::boxed::Box::new({source}))")
+            format!(
+                "::blkit_core::Cell::Table(::std::boxed::Box::new(::blkit_core::Table::from({source})))"
+            )
         }
         Type::Named(name) if program.records.iter().any(|record| &record.name == name) => {
             format!("{name}::__bl_into_cell({source})?")
@@ -1388,14 +1405,6 @@ fn emit_table_cell_decode(source: &str, ty: &Type, program: &Program) -> String 
             let decode = emit_table_cell_decode("__bl_entry.value", inner, program);
             format!(
                 "{{ let __bl_entry = ::serde_json::from_value::<DictionaryEntry<::serde_json::Value>>({source}).map_err(|error| error.to_string())?; DictionaryEntry {{ key: __bl_entry.key, value: {decode} }} }}"
-            )
-        }
-        Type::Generic(kind, inner) if kind == "Table" => {
-            let Type::Named(row) = inner.as_ref() else {
-                unreachable!("validated table row type")
-            };
-            format!(
-                "{row}::__bl_decode_table(&::serde_json::from_value::<::blkit_core::Table>({source}).map_err(|error| error.to_string())?)?"
             )
         }
         _ => format!(
@@ -1698,7 +1707,46 @@ fn emit_table_row_indices(
     }
 }
 
+// Operators can change the schema. Keep intermediate tables dynamic and
+// check them once as they enter a declared port, field or collection.
+fn checked_table_result(value: String, expected: Option<&Type>) -> String {
+    if let Some(Type::Generic(kind, row)) = expected
+        && kind == "Table"
+    {
+        format!(
+            "::blkit_core::TypedTable::<{}>::try_from({value})?",
+            rust_type(row)
+        )
+    } else {
+        value
+    }
+}
+
 fn emit_table_expr(
+    expr: &Expr,
+    program: &Program,
+    knowledge: &[Knowledge],
+    env: &HashMap<String, Type>,
+    expected: Option<&Type>,
+) -> String {
+    let value = emit_table_operation(expr, program, knowledge, env, expected);
+    match expr {
+        Expr::TableSelect { .. } | Expr::TableJoin(_) => checked_table_result(value, expected),
+        Expr::TableMethod { method, .. }
+            if !matches!(method.as_str(), "toList" | "toDict" | "toValue") =>
+        {
+            let inferred = if expected.is_none() && matches!(method.as_str(), "sort" | "distinct") {
+                semantic::infer_with(expr, None, env, program, knowledge).ok()
+            } else {
+                None
+            };
+            checked_table_result(value, expected.or(inferred.as_ref()))
+        }
+        _ => value,
+    }
+}
+
+fn emit_table_operation(
     expr: &Expr,
     program: &Program,
     knowledge: &[Knowledge],
@@ -1712,7 +1760,7 @@ fn emit_table_expr(
             };
             let mut args = vec![right.clone(), on.clone()];
             args.extend_from_slice(mode);
-            emit_table_expr(
+            emit_table_operation(
                 &Expr::TableMethod {
                     base: Box::new(left.clone()),
                     method: "join".into(),
@@ -1808,7 +1856,7 @@ fn emit_table_expr(
                         columns: Some(Box::new(Expr::List(args.clone()))),
                     },
                 };
-                return emit_table_expr(&select, program, knowledge, env, expected);
+                return emit_table_operation(&select, program, knowledge, env, expected);
             }
             if method == "agg" {
                 let Expr::TableMethod {
@@ -1900,7 +1948,9 @@ fn emit_table_expr(
                         _ => unreachable!("validated join mode"),
                     };
                     let rhs = emit_typed_expr(other, program, knowledge, env, None);
-                    format!("({table}).join(&({rhs}), &[{keys}], {mode:?})?")
+                    format!(
+                        "({table}).join(&::blkit_core::Table::from({rhs}), &[{keys}], {mode:?})?"
+                    )
                 }
                 "union" => {
                     let (others, mode) = match args.last() {
@@ -1909,7 +1959,12 @@ fn emit_table_expr(
                     };
                     let other_tables = others
                         .iter()
-                        .map(|table| emit_typed_expr(table, program, knowledge, env, None))
+                        .map(|table| {
+                            format!(
+                                "::blkit_core::Table::from({})",
+                                emit_typed_expr(table, program, knowledge, env, None)
+                            )
+                        })
                         .collect::<Vec<_>>()
                         .join(", ");
                     format!("({table}).union(&[{other_tables}], {mode:?})?")
@@ -2035,7 +2090,7 @@ fn emit_table_expr(
                 .ok()
                 .is_some_and(|ty| semantic::is_table_type(&ty))
             {
-                format!("({lhs}).same_rows(&({rhs}))")
+                format!("({lhs}).same_rows(&::blkit_core::Table::from({rhs}))")
             } else {
                 format!("({lhs}) == ({rhs})")
             }
@@ -2198,7 +2253,10 @@ fn emit_typed_expr(
         && matches!(name.as_str(), "table" | "tableFromDicts")
         && !knowledge.iter().any(|item| item.name == *name)
     {
-        return emit_table_constructor(name, args, program, knowledge, env);
+        return checked_table_result(
+            emit_table_constructor(name, args, program, knowledge, env),
+            expected,
+        );
     }
     let cast = expected.filter(|target| **target != Type::Named("Value".into())
         && !matches!(expr, Expr::TableMethod { method, .. } if method == "toValue")
@@ -2226,58 +2284,6 @@ fn emit_typed_expr(
         }
     }
     let mut expr = specialize_expr(&expr, program, knowledge, env, expected);
-    if let (Expr::Dictionary(entries), Some(Type::Named(shape))) = (&expr, expected)
-        && program.records.iter().any(|record| record.name == *shape)
-    {
-        let record = program
-            .records
-            .iter()
-            .find(|record| record.name == *shape)
-            .expect("validated dictionary shape");
-        let (statements, fields) =
-            emit_dictionary_entries(entries, program, knowledge, Some((record, env)));
-        let mut scope = env.clone();
-        let members = fields
-            .into_iter()
-            .map(|(key, value)| {
-                let source = entries
-                    .iter()
-                    .find(|(field, _)| field == &key)
-                    .expect("validated field");
-                let field_type = record
-                    .fields
-                    .iter()
-                    .find(|(field, _)| field == &key)
-                    .map(|(_, ty)| ty);
-                let hint = match field_type {
-                    Some(Type::Generic(kind, inner)) if kind == "Nullable" => Some(inner.as_ref()),
-                    _ => field_type,
-                };
-                let actual = semantic::infer_with(&source.1, hint, &scope, program, knowledge).ok();
-                if let Some(ty) = &actual
-                    && crate::compiler::identifier(&key)
-                {
-                    scope.insert(key.clone(), ty.clone());
-                }
-                let nullable = field_type.and_then(|ty| match ty {
-                    Type::Generic(kind, inner)
-                        if kind == "Nullable" && actual.as_ref() == Some(inner.as_ref()) =>
-                    {
-                        Some(inner.as_ref())
-                    }
-                    _ => None,
-                });
-                let value = if nullable.is_some() {
-                    format!("::std::option::Option::Some({value})")
-                } else {
-                    value
-                };
-                format!("{}: {value}", rust_record_field(program, shape, &key))
-            })
-            .collect::<Vec<_>>()
-            .join(", ");
-        return format!("{{ {statements} {shape} {{ {members} }} }}");
-    }
     if let Some(target) = cast {
         expr = Expr::Call(format!("#cast_to_{target}"), vec![expr]);
     }
@@ -2408,22 +2414,30 @@ fn emit_dictionary_entries(
             candidate
         };
         used.insert(binding.clone());
-        let nested = named
-            .and_then(|(record, _)| record.fields.iter().find(|(field, _)| field == key))
-            .and_then(|(_, ty)| match ty {
-                Type::Generic(kind, inner)
-                    if kind == "Nullable"
-                        && matches!(value, Expr::Dictionary(_) | Expr::List(_)) =>
-                {
-                    Some(inner.as_ref())
-                }
-                _ => None,
-            });
-        let (initial, mapped) = if let Some(inner) = nested {
-            (
-                emit_typed_expr(value, program, knowledge, &scope, Some(inner)),
-                format!("({binding}).clone()"),
-            )
+        let (initial, mapped) = if let Some((record, _)) = named {
+            // Infer before lowering the expression. Later entries can read the
+            // original binding, even when the record member wraps it in Some.
+            let (_, field) = record
+                .fields
+                .iter()
+                .find(|(field, _)| field == key)
+                .expect("validated record field");
+            let hint = match field {
+                Type::Generic(kind, inner) if kind == "Nullable" => inner.as_ref(),
+                _ => field,
+            };
+            let actual = semantic::infer_with(value, Some(hint), &scope, program, knowledge)
+                .expect("validated record expression");
+            let initial = emit_typed_expr(value, program, knowledge, &scope, Some(&actual));
+            let mapped = if &actual != field {
+                format!("::std::option::Option::Some(({binding}).clone())")
+            } else {
+                format!("({binding}).clone()")
+            };
+            if crate::compiler::identifier(key) {
+                scope.insert(key.clone(), actual);
+            }
+            (initial, mapped)
         } else if let Expr::Call(wrapper, args) = value
             && (args.len() == 1
                 && (matches!(wrapper.as_str(), "#number_as_value" | "#as_value")
@@ -2447,12 +2461,6 @@ fn emit_dictionary_entries(
             )
         };
         statements.push_str(&format!("let {binding} = {initial}; "));
-        if named.is_some()
-            && let Ok(ty) = semantic::infer_with(value, None, &scope, program, knowledge)
-            && crate::compiler::identifier(key)
-        {
-            scope.insert(key.clone(), ty);
-        }
         fields.push((key.clone(), mapped));
     }
     (statements, fields)
@@ -3965,7 +3973,7 @@ fn rust_type(ty: &Type) -> String {
         },
         Type::Generic(kind, inner) => match kind.as_str() {
             "Nullable" => format!("::std::option::Option<{}>", rust_type(inner)),
-            "Table" => "::blkit_core::Table".into(),
+            "Table" => format!("::blkit_core::TypedTable<{}>", rust_type(inner)),
             "Dictionary" => format!("::std::collections::BTreeMap<String, {}>", rust_type(inner)),
             "DictionaryEntry" => format!("DictionaryEntry<{}>", rust_type(inner)),
             _ => format!("Vec<{}>", rust_type(inner)),
@@ -4103,8 +4111,7 @@ pub fn generate(program: &Program) -> Result<String, String> {
             )],
             program,
         );
-        out.push_str(&format!("impl {} {{ #[allow(dead_code)] fn __bl_check_table(value: &::blkit_core::Table) -> ::std::result::Result<(), String> {{ {schema}.validate_response(&::serde_json::json!({{\"value\": value}})) }} }}\n", record.name));
-        out.push_str(&format!("impl {} {{ #[allow(dead_code)] fn __bl_decode_table(value: &::blkit_core::Table) -> ::std::result::Result<::blkit_core::Table, String> {{ {schema}.decode_table_port(value, \"value\") }} }}\n", record.name));
+        out.push_str(&format!("impl ::blkit_core::TableRow for {} {{ fn table_schema() -> ::blkit_core::compiled_graph::RequestSchema {{ {schema} }} }}\n", record.name));
     }
     for item in &program.enums {
         out.push_str(&format!("#[allow(non_camel_case_types)]\n#[derive(Debug, Clone, PartialEq, Eq{serde})]\npub enum {} {{\n", item.name));

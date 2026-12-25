@@ -7,6 +7,7 @@ use rust_decimal::Decimal;
 use serde::{Deserialize, Deserializer, Serialize, Serializer, ser::SerializeStruct};
 use serde_json::Value;
 
+use crate::compiled_graph::{RequestSchema, RequestType};
 use crate::temporal::{Calendar, CalendarEntry, DTDuration, Date, DateTime, Time, YMDuration};
 
 /// A typed table cell. Authored cells cannot contain null; missing cells are internal only.
@@ -283,6 +284,71 @@ pub struct Table {
     rows: Vec<Vec<Option<Cell>>>,
 }
 
+/// A generated row describes the same ordered schema used for request validation.
+pub trait TableRow {
+    /// The `value` port describes this table, including referenced records and enums.
+    fn table_schema() -> RequestSchema;
+}
+
+/// An immutable table checked against its declared BLKit row type.
+///
+/// Use `try_from` for native cells or deserialize the columns-and-rows wire format.
+/// Table operations may change the schema, so they return a dynamic [Table].
+#[derive(Debug, Clone, PartialEq)]
+pub struct TypedTable<Row> {
+    table: Table,
+    row: std::marker::PhantomData<fn() -> Row>,
+}
+
+impl<Row> std::ops::Deref for TypedTable<Row> {
+    type Target = Table;
+
+    fn deref(&self) -> &Table {
+        &self.table
+    }
+}
+
+impl<Row> From<TypedTable<Row>> for Table {
+    fn from(value: TypedTable<Row>) -> Table {
+        value.table
+    }
+}
+
+impl<Row: TableRow> TryFrom<Table> for TypedTable<Row> {
+    type Error = String;
+
+    fn try_from(table: Table) -> Result<Self, String> {
+        let schema = Row::table_schema();
+        let Some(RequestType::Table(fields)) = schema.ports.get("value") else {
+            return Err("missing declared table schema".into());
+        };
+        schema.check_native_table(&table, fields)?;
+        Ok(Self {
+            table,
+            row: std::marker::PhantomData,
+        })
+    }
+}
+
+impl<Row> Serialize for TypedTable<Row> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.table.serialize(serializer)
+    }
+}
+
+impl<'de, Row: TableRow> Deserialize<'de> for TypedTable<Row> {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let table = Table::deserialize(deserializer)?;
+        let table = Row::table_schema()
+            .decode_table_port(&table, "value")
+            .map_err(serde::de::Error::custom)?;
+        Ok(Self {
+            table,
+            row: std::marker::PhantomData,
+        })
+    }
+}
+
 impl Serialize for Table {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         let rows: Vec<BTreeMap<&str, &Option<Cell>>> = self
@@ -311,7 +377,21 @@ impl<'de> Deserialize<'de> for Table {
             columns: Vec<String>,
             rows: Vec<BTreeMap<String, Value>>,
         }
-        let RawTable { columns, rows } = RawTable::deserialize(deserializer)?;
+        // A derived struct alone also accepts positional sequences. A table
+        // on the wire must name its columns and rows explicitly.
+        struct TableVisitor;
+        impl<'de> serde::de::Visitor<'de> for TableVisitor {
+            type Value = RawTable;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a table object with columns and rows")
+            }
+
+            fn visit_map<A: serde::de::MapAccess<'de>>(self, map: A) -> Result<RawTable, A::Error> {
+                RawTable::deserialize(serde::de::value::MapAccessDeserializer::new(map))
+            }
+        }
+        let RawTable { columns, rows } = deserializer.deserialize_map(TableVisitor)?;
         let mut seen = HashSet::new();
         if columns.iter().any(|name| !seen.insert(name)) {
             return Err(serde::de::Error::custom("duplicate table column"));

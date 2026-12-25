@@ -177,6 +177,9 @@ impl RequestSchema {
                     "Dictionary" => {
                         serde_json::from_value::<BTreeMap<String, Value>>(value.clone()).map(|_| ())
                     }
+                    "Value" if table_cell && value.is_null() => {
+                        return Err(invalid("expected a non-null Value".into()));
+                    }
                     "Value" => return Ok(()),
                     _ => return Err(invalid(format!("unknown type {name}"))),
                 };
@@ -246,6 +249,122 @@ impl RequestSchema {
                 }
                 Ok(())
             }
+        }
+    }
+
+    // Native cells already have types. Going through JSON here would erase enum
+    // identity and turn e.g. a date into a string before we could check it.
+    pub(crate) fn check_native_table(
+        &self,
+        table: &crate::Table,
+        fields: &[(String, RequestType)],
+    ) -> Result<(), String> {
+        if table
+            .columns()
+            .iter()
+            .ne(fields.iter().map(|(name, _)| name))
+        {
+            return Err("table columns do not match declared row schema".into());
+        }
+        // Selection can retain a concrete column type even when it leaves
+        // no rows or only nulls. Do not accept a conflicting declaration.
+        for ((name, ty), kind) in fields.iter().zip(table.column_types()) {
+            if let Some(kind) = kind
+                && !self.column_matches(ty, kind)
+            {
+                return Err(format!(
+                    "invalid table column {name}: expected {ty:?}, got {kind:?}"
+                ));
+            }
+        }
+        for (index, row) in table.rows().iter().enumerate() {
+            for (cell, (name, ty)) in row.iter().zip(fields) {
+                if !self.native_cell_matches(ty, cell.as_ref().unwrap_or(&crate::Cell::Null)) {
+                    return Err(format!(
+                        "invalid table.rows[{index}].{name}: expected {ty:?}"
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn column_matches(&self, ty: &RequestType, kind: &crate::CellType) -> bool {
+        use crate::CellType;
+        match ty {
+            RequestType::Nullable(inner) => self.column_matches(inner, kind),
+            RequestType::List(inner) => matches!(kind, CellType::List(element)
+                if element.as_ref().as_ref().is_none_or(|e| self.column_matches(inner, e))),
+            RequestType::Dictionary(_) | RequestType::DictionaryEntry(_) => {
+                matches!(kind, CellType::Dictionary)
+            }
+            RequestType::Table(_) => matches!(kind, CellType::Table),
+            RequestType::Named(name) => match name.as_str() {
+                "Bool" => *kind == CellType::Bool,
+                "Number" => *kind == CellType::Number,
+                "String" => *kind == CellType::String,
+                "Date" => *kind == CellType::Date,
+                "Time" => *kind == CellType::Time,
+                "DateTime" => *kind == CellType::DateTime,
+                "DTDuration" => *kind == CellType::DTDuration,
+                "YMDuration" => *kind == CellType::YMDuration,
+                "Calendar" => *kind == CellType::Calendar,
+                "CalendarEntry" => *kind == CellType::CalendarEntry,
+                "Dictionary" => *kind == CellType::Dictionary,
+                "Value" => *kind != CellType::Null,
+                _ if self.records.contains_key(name) => *kind == CellType::Dictionary,
+                _ => {
+                    matches!(kind, CellType::Enum(actual) if actual == name && self.enums.contains_key(name))
+                }
+            },
+        }
+    }
+
+    fn native_cell_matches(&self, ty: &RequestType, cell: &crate::Cell) -> bool {
+        use crate::Cell;
+        match (ty, cell) {
+            (RequestType::Nullable(inner), cell) => {
+                *cell == Cell::Null || self.native_cell_matches(inner, cell)
+            }
+            (RequestType::Named(name), cell) if name == "Value" => *cell != Cell::Null,
+            (RequestType::Named(name), Cell::Enum { kind, variant }) => {
+                name == kind
+                    && self
+                        .enums
+                        .get(name)
+                        .is_some_and(|variants| variants.contains(variant))
+            }
+            (RequestType::Named(name), Cell::Dictionary(values)) => {
+                name == "Dictionary"
+                    || self.records.get(name).is_some_and(|fields| {
+                        fields.len() == values.len()
+                            && fields.iter().all(|(field, ty)| {
+                                values
+                                    .get(field)
+                                    .is_some_and(|item| self.native_cell_matches(ty, item))
+                            })
+                    })
+            }
+            (RequestType::Named(_), cell) => cell
+                .cell_type()
+                .is_ok_and(|kind| self.column_matches(ty, &kind)),
+            (RequestType::List(inner), Cell::List(items)) => items
+                .iter()
+                .all(|item| self.native_cell_matches(inner, item)),
+            (RequestType::Dictionary(inner), Cell::Dictionary(items)) => items
+                .values()
+                .all(|item| self.native_cell_matches(inner, item)),
+            (RequestType::DictionaryEntry(inner), Cell::Dictionary(items)) => {
+                items.len() == 2
+                    && matches!(items.get("key"), Some(Cell::String(_)))
+                    && items
+                        .get("value")
+                        .is_some_and(|item| self.native_cell_matches(inner, item))
+            }
+            (RequestType::Table(fields), Cell::Table(table)) => {
+                self.check_native_table(table, fields).is_ok()
+            }
+            _ => false,
         }
     }
 
@@ -369,7 +488,16 @@ impl RequestSchema {
                 self.decode_table(&table, fields)
                     .map(|table| Cell::Table(Box::new(table)))
             }
-            _ => Ok(cell.clone()),
+            RequestType::DictionaryEntry(inner) => {
+                let Cell::Dictionary(entry) = cell else {
+                    return Err(invalid());
+                };
+                let key = entry.get("key").ok_or_else(invalid)?.clone();
+                let value = self.decode_cell(inner, entry.get("value").ok_or_else(invalid)?)?;
+                Ok(Cell::Dictionary(
+                    [("key".into(), key), ("value".into(), value)].into(),
+                ))
+            }
         }
     }
 }
@@ -659,8 +787,8 @@ impl<D: GraphData> GraphDefinition<D> {
             .ok_or_else(|| format!("invalid branch {index} for split {split}"))
     }
 
-    // Serde verifies the representation. The compiled scope also checks the
-    // owner of each tagged payload and restores declared table cell types.
+    // Deserialization restores declared table cell types. The compiled scope
+    // also checks the owner of each tagged payload.
     fn restore_activations(
         &self,
         state: &mut LiveState<D>,

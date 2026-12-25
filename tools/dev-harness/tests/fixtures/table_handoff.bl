@@ -1,0 +1,65 @@
+namespace tables;
+version "1";
+Order = {id: Number, price: Number?};
+Flag = {checked: Bool};
+
+start_event start { output rows: Table<Order>; }
+decision_task produce {
+  input rows: Table<Order>;
+  output original: Table<Order> = original;
+  output flags: Table<Flag> = flags;
+  literal_expression original { output result: Table<Order>; expression rows; }
+  literal_expression flags { output result: Table<Flag>; expression table(["checked"], [true]); }
+}
+input_request review {
+  prompt "Add rows?";
+  output extra: Table<Order>;
+  output approve: Bool;
+}
+xor_split choice {}
+xor_join selected { split choice; input rows: Table<Order>; output result: Table<Order>; }
+subprocess child_call { process child; input rows: Table<Order>; output result: Table<Order>; }
+decision_task order_rows {
+  input rows: Table<Order>;
+  output result: Table<Order> = ordered;
+  literal_expression ordered { output result: Table<Order>; expression rows.sort(id); }
+}
+decision_task fallback {
+  input _rows: Table<Order>;
+  output result: Table<Order> = empty;
+  literal_expression empty { output result: Table<Order>; expression table(["id","price"]); }
+}
+decision_task consume {
+  input original: Table<Order>;
+  input extra: Table<Order>;
+  output result: Table<Order> = combined;
+  literal_expression combined { output result: Table<Order>; expression original.union(extra); }
+}
+end_event done { input result: Table<Order>; }
+
+process child {
+  flow start -> order_rows;
+  flow order_rows -> done;
+  bind start.rows -> order_rows.rows;
+  bind order_rows.result -> done.result;
+}
+
+process parent {
+  flow start -> produce;
+  flow produce -> review;
+  flow review -> choice;
+  flow choice -> child_call when review.approve;
+  flow choice -> fallback else;
+  flow child_call -> selected;
+  flow fallback -> selected;
+  flow selected -> consume;
+  flow consume -> done;
+  bind start.rows -> produce.rows;
+  bind review.extra -> child_call.rows;
+  bind review.extra -> fallback._rows;
+  bind child_call.result -> selected.rows;
+  bind fallback.result -> selected.rows;
+  bind produce.original -> consume.original;
+  bind selected.result -> consume.extra;
+  bind consume.result -> done.result;
+}

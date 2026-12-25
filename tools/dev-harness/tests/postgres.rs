@@ -2900,6 +2900,74 @@ mod compiled {
     include!(concat!(env!("OUT_DIR"), "/graph.rs"));
 }
 
+#[allow(clippy::all, non_snake_case, dead_code, unused_parens)]
+mod table_handoff {
+    include!(concat!(env!("OUT_DIR"), "/table_handoff.rs"));
+}
+
+#[tokio::test]
+async fn generated_typed_table_handoff_preserves_committed_rows_without_replaying() {
+    let node = Postgres::default()
+        .with_tag("17.6-alpine")
+        .start()
+        .await
+        .unwrap();
+    let host = std::env::var("BLKIT_TESTCONTAINERS_HOST")
+        .unwrap_or(node.get_host().await.unwrap().to_string());
+    let url = format!(
+        "postgres://postgres:postgres@{host}:{}/postgres",
+        node.get_host_port_ipv4(5432).await.unwrap()
+    );
+    postgres_fixture::prepare_fresh_database_url(&url).await;
+    let store =
+        PostgresStore::connect_with_options(&url, 4, &postgres_fixture::plaintext_options())
+            .await
+            .unwrap();
+    let graph = table_handoff::named_graph_definitions();
+    let worker = DistributedWorker::new(store.clone(), "producer", graph, 1, 5000).unwrap();
+    worker.advertise().await.unwrap();
+    let rows = json!({"columns":["id","price"],"rows":[{"id":1,"price":null}]});
+    let id = DistributedControl::new(store.clone())
+        .start("tables", "1", "parent", json!({"rows":rows}))
+        .await
+        .unwrap();
+    assert_eq!(worker.run_once().await.unwrap(), 1);
+    let waiting = store.get(&id).await.unwrap().unwrap().instance;
+    assert_eq!(waiting.status, "waiting-for-input");
+    let saved = waiting.checkpoint.unwrap();
+    assert_eq!(saved.completed["Node_produce"][0]["original"], rows);
+    assert!(store.drain("producer").await.unwrap());
+    assert!(store.unregister_drained("producer").await.unwrap());
+    drop(worker);
+
+    let request = store.requests(&id).await.unwrap().pop().unwrap();
+    let extra = json!({"columns":["id","price"],"rows":[{"id":2,"price":12.5}]});
+    store
+        .accept_response(&id, &request.id, &json!({"extra":extra,"approve":true}))
+        .await
+        .unwrap();
+    let mut graph = table_handoff::named_graph_definitions();
+    let parent = graph.iter_mut().find(|g| g.name == "parent").unwrap();
+    parent
+        .nodes
+        .iter_mut()
+        .find(|node| node.name == "produce")
+        .unwrap()
+        .kind = GraphNodeKind::Task(Arc::new(|_, _| Err("producer replayed".into())));
+    let next = DistributedWorker::new(store.clone(), "consumer", graph, 1, 5000).unwrap();
+    next.advertise().await.unwrap();
+    assert_eq!(next.run_once().await.unwrap(), 1);
+    let result = store.get(&id).await.unwrap().unwrap().instance;
+    assert_eq!(result.status, "completed", "{:?}", result.error);
+    assert_eq!(result.attempt, waiting.attempt);
+    assert_eq!(
+        result.result.unwrap(),
+        json!({"columns":["id","price"],"rows":[
+            {"id":1,"price":null},{"id":2,"price":12.5}
+        ]})
+    );
+}
+
 #[tokio::test]
 async fn worker_binary_advertises_only_linked_identities_and_runs_without_source_files() {
     let (_cloud, endpoint) = seaweed::start().await;

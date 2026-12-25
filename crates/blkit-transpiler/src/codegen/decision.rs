@@ -225,12 +225,6 @@ fn validate_boundary_value(
                 validate_boundary_value("__bl_item", inner, program, reject_untyped_nulls)
             )
         }
-        Type::Generic(kind, inner) if kind == "Table" => {
-            let Type::Named(row) = inner.as_ref() else {
-                unreachable!("validated table row type")
-            };
-            format!("{row}::__bl_check_table(&{value})?;")
-        }
         Type::Generic(kind, inner) if kind == "List" || kind == "Dictionary" => {
             let iter = if kind == "List" {
                 format!("{value}.iter()")
@@ -265,7 +259,7 @@ fn validate_boundary_value(
     }
 }
 
-// Decode through typed containers before any expression can inspect their tables.
+// Typed tables are checked at construction. Traverse containers only for dynamic input rules.
 pub(super) fn decode_input_value(
     value: &str,
     ty: &Type,
@@ -273,12 +267,6 @@ pub(super) fn decode_input_value(
     reject_untyped_nulls: &str,
 ) -> String {
     match ty {
-        Type::Generic(kind, inner) if kind == "Table" => {
-            let Type::Named(row) = inner.as_ref() else {
-                unreachable!("validated table row type")
-            };
-            format!("*{value} = {row}::__bl_decode_table({value})?;")
-        }
         Type::Generic(kind, inner) if kind == "DictionaryEntry" => {
             format!(
                 "{{ let __bl_item = &mut {value}.value; {} }}",
