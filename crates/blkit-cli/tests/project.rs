@@ -23,6 +23,8 @@ use testcontainers_modules::{
 
 #[path = "../../../tools/test-support/seaweed.rs"]
 mod seaweed;
+#[path = "../../../tools/test-support/task_hook.rs"]
+mod task_hook;
 
 static NEXT: AtomicUsize = AtomicUsize::new(0);
 
@@ -947,20 +949,17 @@ async fn generated_remote_role_pool_budgets_are_bounded_independently() {
         let app = format!("pool_{}", NEXT.fetch_add(1, Ordering::Relaxed));
         if worker_active {
             let lib = root.join(".blkit/src/scope_0.rs");
-            let generated = fs::read_to_string(&lib).unwrap();
-            fs::write(&lib, format!("{}\n{}", generated.replacen("pub fn named_graph_definitions()", "fn compiled_graph_definitions()", 1), r#"
-pub fn named_graph_definitions() -> Vec<blkit_core::compiled_graph::GraphDefinition<__BlData>> {
-    let mut graphs = compiled_graph_definitions();
-    let task = graphs[0].nodes.iter_mut().find(|node| node.name == "echo").unwrap();
-    task.kind = blkit_core::compiled_graph::GraphNodeKind::Task(std::sync::Arc::new(|input, _| {
-        let __BlValue::Start_start(start)=input else {panic!("invalid start")};
+            let mut generated = fs::read_to_string(&lib).unwrap();
+            task_hook::prepend(
+                &mut generated,
+                "echo",
+                r#"
         let gate = std::path::PathBuf::from(std::env::var("BLKIT_TEST_GATE_DIR").unwrap());
-        std::fs::write(gate.join(format!("entered-{}", start.input)), "").unwrap();
+        std::fs::write(gate.join(format!("entered-{}", input)), "").unwrap();
         while !gate.join("release").exists() { std::thread::sleep(std::time::Duration::from_millis(10)); }
-        Ok(__BlValue::Node_echo(start.input))
-    }));
-    graphs
-}"#)).unwrap();
+    "#,
+            );
+            fs::write(&lib, generated).unwrap();
         }
         if worker_active {
             let entry = root.join(".blkit/src/bin").join(if target == "api-worker" {
@@ -1541,32 +1540,20 @@ async fn generated_remote_workers_drain_active_claims_without_claiming_backlog()
             .transpile()
             .unwrap();
         let lib = root.join(".blkit/src/scope_0.rs");
-        let generated = fs::read_to_string(&lib).unwrap();
-        assert!(generated.contains("pub fn named_graph_definitions()"));
-        // Instrument only the generated fixture's task so the real binary can be drained mid-claim.
-        fs::write(
-            &lib,
-            format!(
-                "{}\n{}",
-                generated.replacen("pub fn named_graph_definitions()", "fn compiled_graph_definitions()", 1),
-                r#"pub fn named_graph_definitions() -> Vec<blkit_core::compiled_graph::GraphDefinition<__BlData>> {
-    let mut graphs = compiled_graph_definitions();
-    let task = graphs[0].nodes.iter_mut().find(|node| node.name == "echo").unwrap();
-    task.kind = blkit_core::compiled_graph::GraphNodeKind::Task(std::sync::Arc::new(|input, _| {
-        let __BlValue::Start_start(start)=input else {panic!("invalid start")};
+        let mut generated = fs::read_to_string(&lib).unwrap();
+        task_hook::prepend(
+            &mut generated,
+            "echo",
+            r#"
         let gate = std::path::PathBuf::from(std::env::var("BLKIT_TEST_GATE_DIR").unwrap());
-        let name = if start.input == Number::ONE { "slow" } else { "fast" };
+        let name = if input == Number::ONE { "slow" } else { "fast" };
         std::fs::write(gate.join(format!("{name}-entered")), "").unwrap();
         while !gate.join(format!("{name}-release")).exists() {
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
-        Ok(__BlValue::Node_echo(start.input))
-    }));
-    graphs
-}"#
-            ),
-        )
-        .unwrap();
+    "#,
+        );
+        fs::write(&lib, generated).unwrap();
         cargo_build(&root).unwrap();
         let postgres = Postgres::default()
             .with_tag("17.6-alpine")

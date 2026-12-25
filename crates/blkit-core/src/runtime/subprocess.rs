@@ -25,7 +25,7 @@ pub(super) fn resolve_children<D: GraphData>(
         .map(|(id, name)| (id, name.to_owned()))
         .collect::<Vec<_>>()
     {
-        if state.terminal.is_some() || state.outcome.is_some() {
+        if state.terminal().is_some() || state.outcome().is_some() {
             break;
         }
         let Some(GraphNodeKind::Subprocess {
@@ -43,25 +43,13 @@ pub(super) fn resolve_children<D: GraphData>(
         if !state.children.contains_key(&id) {
             let source = graph.activation_input(state, id, input)?;
             let values = graph.activation_values(state, id)?;
-            let child_input = evaluate(source, values)?;
+            let child_input: D::Value = evaluate(source, values)?.into();
             let now = crate::store::now_ms();
             let entered = graph.activation_started_at(state, id)?;
             let entered = if entered == 0 { now } else { entered };
-            let deadline_at_ms = child
-                .deadline
-                .as_ref()
-                .map(|policy| {
-                    let duration = i64::try_from(policy.duration.as_millis())
-                        .map_err(|_| "deadline overflow")?;
-                    let origin = if policy.origin == "queued" {
-                        entered
-                    } else {
-                        now
-                    };
-                    origin.checked_add(duration).ok_or("deadline overflow")
-                })
-                .transpose()?;
-            state.children.insert(
+            let deadline_at_ms = child.child_deadline(entered, now)?;
+            graph.initialize_child(
+                state,
                 id,
                 ChildActivation {
                     process: (*process).into(),
@@ -74,18 +62,21 @@ pub(super) fn resolve_children<D: GraphData>(
                     next_eligible_at_ms: None,
                     deadline_at_ms,
                 },
-            );
+            )?;
             changed = true;
         }
         let nested = state
+            .inner
             .children
             .get_mut(&id)
             .ok_or("missing child activation")?;
         let now = crate::store::now_ms();
         nested.checkpoint.ensure_supported()?;
         if nested.deadline_at_ms.is_some_and(|at| at <= now) {
-            nested.checkpoint.outcome = None;
-            nested.checkpoint.terminal = Some(GraphTerminal::Error("timeout".into()));
+            nested
+                .checkpoint
+                .inner
+                .finish(Err(GraphTerminal::Error("timeout".into())));
         } else {
             child.check_loop_bounds(&mut nested.checkpoint, now)?;
         }
@@ -111,15 +102,11 @@ pub(super) fn resolve_children<D: GraphData>(
             &child_path,
             ended,
         )?;
-        let outcome = nested.checkpoint.outcome.clone();
-        let terminal = nested.checkpoint.terminal.clone();
-        if let Some(value) = outcome {
-            state.children.remove(&id);
-            graph.complete_activation(input, state, id, D::child_result(&name, value)?)?;
-            changed = true;
-        } else if let Some(terminal) = terminal {
+        if nested.checkpoint.terminal().is_some() {
             ended.push(child_path);
-            graph.complete_subprocess_terminal(input, state, id, terminal)?;
+        }
+        if nested.checkpoint.outcome().is_some() || nested.checkpoint.terminal().is_some() {
+            graph.finish_child(input, state, id)?;
             changed = true;
         }
     }
@@ -203,7 +190,7 @@ pub(super) fn resume_nested_pending<D: GraphData>(
     if graph.has_pending(state) {
         graph.resume_pending(input, state)?;
     }
-    for child in state.children.values_mut() {
+    for child in state.inner.children.values_mut() {
         let definition = compiled_child(graph, &child.process, definitions)?;
         resume_nested_pending(definition, &child.input, &mut child.checkpoint, definitions)?;
     }
@@ -217,6 +204,7 @@ pub(super) fn nested_state<'a, D: GraphData>(
     if let Some((first, rest)) = path.split_first() {
         nested_state::<D>(
             &mut state
+                .inner
                 .children
                 .get_mut(first)
                 .ok_or("missing child activation")?

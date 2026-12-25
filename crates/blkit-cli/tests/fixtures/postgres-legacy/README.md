@@ -20,14 +20,16 @@ Coverage:
   partial indexes, notification triggers and PL/pgSQL function.
 - Eleven instances across three process identities and all ten current statuses,
   including an owned lease/generation, retry history/policy, queued/claimed
-  deadlines, timer wake-up, input-resume flag and five resumable checkpoints.
+  deadlines, timer wake-up, input-resume flag and five historical version-2 checkpoints.
 - Outstanding, answered, consumed and retired input requests; persisted replies.
 - Start/reply attachments, multiple ordinals, nullable media type and zero bytes.
 - Live/expired interests, active/draining workers, capabilities and policies.
 
 `tests/postgres_legacy.rs` loads the fixture standalone, checks all rows against
-independent expectations, and deserializes checkpoints to verify request/activation
-invariants. The temporary runtime-constructor catalog oracle was retired when
+independent expectations, and checks request IDs against the stored activations.
+These frozen checkpoints predate the current runtime. Schema adoption preserves
+their bytes without making them executable. The managed backup rehearsal seeds
+current-format checkpoints separately before taking the managed backup. The temporary runtime-constructor catalog oracle was retired when
 startup DDL was removed. `tests/postgres_preparation.rs` independently compares the
 frozen application schema with canonical CLI preparation; the historical loader
 never depends on that preparation path.

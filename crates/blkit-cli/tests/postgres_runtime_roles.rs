@@ -434,7 +434,11 @@ async fn worker_request_checkpoint_failure_rolls_back_and_stale_generation_canno
         .unwrap()
         .pop()
         .unwrap();
-    let checkpoint = review_graph().checkpoint(&serde_json::Value::Null).unwrap();
+    let checkpoint = review_graph()
+        .checkpoint(&serde_json::Value::Null)
+        .unwrap()
+        .snapshot()
+        .unwrap();
     assert_eq!(checkpoint.requests().len(), 1);
     // Admin-owned fault injection only: reject request publication after checkpoint UPDATE.
     db.client.batch_execute("CREATE FUNCTION public.reject_runtime_request() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'injected request failure'; END $$; CREATE TRIGGER reject_runtime_request BEFORE INSERT ON public.input_requests FOR EACH ROW EXECUTE FUNCTION public.reject_runtime_request()").await.unwrap();
@@ -524,7 +528,11 @@ async fn concurrent_claims_renew_checkpoint_finish_and_cancellation_keep_fencing
         actual, ids,
         "SKIP LOCKED must neither duplicate nor omit claims"
     );
-    let checkpoint = task_graph().checkpoint(&serde_json::Value::Null).unwrap();
+    let checkpoint = task_graph()
+        .checkpoint(&serde_json::Value::Null)
+        .unwrap()
+        .snapshot()
+        .unwrap();
     for claim in claims {
         let id = &claim.instance.id;
         let owner = claim.owner_id.as_deref().unwrap();
@@ -673,7 +681,11 @@ async fn both_roles_reconcile_expired_leases_retry_exhaustion_and_deadlines() {
             .start("roles", "1", "review", serde_json::Value::Null)
             .await
             .unwrap();
-        let checkpoint = review_graph().checkpoint(&serde_json::Value::Null).unwrap();
+        let checkpoint = review_graph()
+            .checkpoint(&serde_json::Value::Null)
+            .unwrap()
+            .snapshot()
+            .unwrap();
         let first = store
             .claim("worker", 1, 30_000)
             .await

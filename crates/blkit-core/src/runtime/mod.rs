@@ -132,10 +132,10 @@ fn complete_request_with_ended<D: GraphData>(
     {
         return Err("request not outstanding".into());
     }
-    if state.outcome.is_some() || state.terminal.is_some() {
+    if state.outcome().is_some() || state.terminal().is_some() {
         return Err("graph already terminal".into());
     }
-    let mut next = state.clone();
+    let mut next = state.fork();
     let mut current_graph = graph;
     let mut current_input = input;
     let parts: Vec<_> = request_id.split('/').collect();
@@ -143,6 +143,7 @@ fn complete_request_with_ended<D: GraphData>(
     for part in &parts[..parts.len() - 1] {
         let id = part.parse::<u64>().map_err(|_| "invalid request ID")?;
         let child = current_state
+            .inner
             .children
             .get_mut(&id)
             .ok_or("unknown request scope")?;

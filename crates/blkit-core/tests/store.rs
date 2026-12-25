@@ -45,7 +45,7 @@ fn request_checkpoint() -> GraphCheckpoint {
             label: None,
         }],
     };
-    graph.checkpoint(&json!(null)).unwrap()
+    graph.checkpoint(&json!(null)).unwrap().snapshot().unwrap()
 }
 
 #[tokio::test]
@@ -379,7 +379,7 @@ async fn legacy_checkpoint_recovery_fails_without_changing_stored_work() {
     let mut item = Instance::new("legacy", "test", "1", "work", json!(null));
     item.checkpoint = Some(
         serde_json::from_value(json!({
-            "ready": [{"node":"remaining", "path":[]}], "completed":{"finished":4},
+            "ready": [{"node":"remaining","incoming":"finished","id":2,"role":"Task","values":{"finished":4},"path":[]}], "completed":{"finished":4},
             "selected":{}, "progress":{}, "outcome":null, "terminal":null
         }))
         .unwrap(),
@@ -420,7 +420,7 @@ async fn nested_legacy_checkpoint_recovery_preserves_parent_and_child() {
     let mut parent = serde_json::to_value(GraphCheckpoint::default()).unwrap();
     let mut child = parent.clone();
     child.as_object_mut().unwrap().remove("version");
-    assert_eq!(parent["version"], json!(3));
+    assert_eq!(parent["version"], json!(4));
     parent["children"] = json!({"1": {"process": "child", "input": null, "checkpoint": child}});
     let mut item = Instance::new("nested", "test", "1", "work", json!(null));
     item.checkpoint = Some(serde_json::from_value(parent).unwrap());

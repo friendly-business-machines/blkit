@@ -29,6 +29,8 @@ mod postgres_tls;
 mod remote_attachment_reader;
 #[path = "../../../tools/test-support/seaweed.rs"]
 mod seaweed;
+#[path = "../../../tools/test-support/task_hook.rs"]
+mod task_hook;
 use generated_remote::Generated;
 
 // Reuses the attachment suite's review business flow, plus a checkpointed task flow.
@@ -66,38 +68,25 @@ process limited {
 "#;
 
 // Only fixture task bodies change: generated entrypoints/store/control/worker remain untouched.
-const TASKS: &str = r#"
-pub fn named_graph_definitions() -> Vec<blkit_core::compiled_graph::GraphDefinition<__BlData>> {
-    let mut graphs = compiled_graph_definitions();
-    for graph in &mut graphs {
-        for node in &mut graph.nodes {
-            if !matches!(node.name, "before" | "action") { continue; }
-            let name = node.name;
-            node.kind = blkit_core::compiled_graph::GraphNodeKind::Task(std::sync::Arc::new(move |input, _| {
-                use std::io::Write;
-                let root = std::path::PathBuf::from(std::env::var("BLKIT_DEPLOYMENT_GATE").unwrap());
-                let __BlValue::Start_work_start(start) = input else {panic!("wrong work input")};
-                let mode = start.mode.as_str();
-                assert!(["ok", "retry", "cancel", "deadline", "loss"].contains(&mode));
-                let log = root.join(format!("{mode}-{name}.log"));
-                writeln!(std::fs::OpenOptions::new().create(true).append(true).open(log).unwrap(), "{}", std::process::id()).unwrap();
-                if name == "action" {
-                    if mode == "retry" && std::fs::OpenOptions::new().create_new(true).write(true).open(root.join("retry-once")).is_ok() {
-                        return Err("intentional disposable task failure".into());
-                    }
-                    while matches!(mode, "cancel" | "deadline" | "loss") && !root.join(format!("{mode}-release")).exists() {
-                        std::thread::sleep(std::time::Duration::from_millis(10));
-                    }
-                }
-                let result = Ok(if name=="action" {__BlValue::Node_action(start.mode.clone())} else {__BlValue::Node_before(start.mode.clone())});
-                if name == "action" && matches!(mode, "cancel" | "deadline") {
-                    std::fs::write(root.join(format!("{mode}-action-return.log")), "ready-to-return\n").unwrap();
-                }
-                result
-            }));
+const TASK_GATE: &str = r#"
+fn fixture_gate(name: &str, mode: &str) -> Result<(), String> {
+    use std::io::Write;
+    let root = std::path::PathBuf::from(std::env::var("BLKIT_DEPLOYMENT_GATE").unwrap());
+    assert!(["ok", "retry", "cancel", "deadline", "loss"].contains(&mode));
+    let log = root.join(format!("{mode}-{name}.log"));
+    writeln!(std::fs::OpenOptions::new().create(true).append(true).open(log).unwrap(), "{}", std::process::id()).unwrap();
+    if name == "action" {
+        if mode == "retry" && std::fs::OpenOptions::new().create_new(true).write(true).open(root.join("retry-once")).is_ok() {
+            return Err("intentional disposable task failure".into());
+        }
+        while matches!(mode, "cancel" | "deadline" | "loss") && !root.join(format!("{mode}-release")).exists() {
+            std::thread::sleep(std::time::Duration::from_millis(10));
         }
     }
-    graphs
+    if name == "action" && matches!(mode, "cancel" | "deadline") {
+        std::fs::write(root.join(format!("{mode}-action-return.log")), "ready-to-return\n").unwrap();
+    }
+    Ok(())
 }
 "#;
 
@@ -492,23 +481,16 @@ async fn file_contains(path: &Path, needle: &str) {
 }
 fn instrument(project: &Generated) {
     let lib = project.root.join(".blkit/src/scope_0.rs");
-    let source = fs::read_to_string(&lib).unwrap();
-    assert_eq!(
-        source.matches("pub fn named_graph_definitions()").count(),
-        1
-    );
-    fs::write(
-        lib,
-        format!(
-            "{}\n{TASKS}",
-            source.replacen(
-                "pub fn named_graph_definitions()",
-                "fn compiled_graph_definitions()",
-                1
-            )
-        ),
-    )
-    .unwrap();
+    let mut source = fs::read_to_string(&lib).unwrap();
+    for task in ["before", "action"] {
+        task_hook::prepend(
+            &mut source,
+            task,
+            &format!("fixture_gate({task:?}, &mode)?;"),
+        );
+    }
+    source.push_str(TASK_GATE);
+    fs::write(lib, source).unwrap();
     fs::write(
         project.root.join(format!(
             ".blkit/src/bin/{}-attachment-inspect.rs",

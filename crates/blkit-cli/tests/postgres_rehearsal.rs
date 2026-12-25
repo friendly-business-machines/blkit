@@ -421,6 +421,63 @@ fn manifest(expected: &Value, late: bool) -> Value {
     Value::Array(entries)
 }
 
+// Seed the managed backup independently after verifying exact historical adoption.
+// Each current checkpoint describes the same business state as the captured row.
+async fn seed_current_checkpoints(client: &Client, mut expected: Value) -> Value {
+    for row in expected["instances"].as_array_mut().unwrap() {
+        let id = row["id"].as_str().unwrap();
+        let mut checkpoint = json!({
+            "version": 4, "identity": [row["namespace"], row["version"], row["process"]],
+            "next_activation_id": 2, "ready": [], "completed": {}, "selected": {}
+        });
+        let (node, role) = match id {
+            "running" => ("charge", "Task"),
+            "retry" => ("review", "Task"),
+            "timer" => ("pause", "Timer"),
+            "input" | "reply" => ("approve", "Request"),
+            _ => {
+                assert!(row["checkpoint"].is_null());
+                continue;
+            }
+        };
+        let start: Value = serde_json::from_str(row["input"].as_str().unwrap()).unwrap();
+        let activation = json!({"node":node, "incoming":"start", "path":[], "id":1,
+                                "values":{"start":start}, "role":role});
+        checkpoint["completed"] = json!({"start":start});
+        if role == "Timer" {
+            checkpoint["waiting"] = json!([{"token":activation,"at_ms":row["wake_at_ms"]}]);
+        } else {
+            checkpoint["ready"] = json!([activation]);
+        }
+        if role == "Request" {
+            let prompt = if id == "input" {
+                "Approve café order?"
+            } else {
+                "Approve reply?"
+            };
+            checkpoint["requests"] = json!({"1":{"prompt":prompt,"schema":{
+                "ports":{"approved":{"Named":"Bool"}},"records":{},"enums":{}
+            }}});
+        }
+        let saved: blkit_core::compiled_graph::GraphCheckpoint =
+            serde_json::from_value(checkpoint).unwrap();
+        saved.ensure_supported().unwrap();
+        let text = serde_json::to_string(&saved).unwrap();
+        assert_eq!(
+            client
+                .execute(
+                    "UPDATE instances SET checkpoint=$1 WHERE id=$2",
+                    &[&text, &id]
+                )
+                .await
+                .unwrap(),
+            1
+        );
+        row["checkpoint"] = Value::String(text);
+    }
+    sorted(expected)
+}
+
 // A migration that rewrites checkpoint/request TEXT, loses rows/objects, or a runtime
 // that administers unsupported schemas breaks this actual upgrade/recovery exercise.
 #[tokio::test]
@@ -505,6 +562,9 @@ async fn legacy_upgrade_and_paired_backup_restores_preserve_data_and_private_obj
         "worker reader mutated legacy state"
     );
     let metadata = rows(&db.client, &["blkit_deployment", "blkit_schema_migrations"]).await;
+    let current_expected = seed_current_checkpoints(&db.client, upgraded_expected.clone()).await;
+    assert_eq!(rows(&db.client, &TABLES).await, current_expected);
+    quiescent(&db.client).await;
     let current_dump = fixtures.root().join("current.dump");
     let current_bytes = dump(&db, &current_dump).await;
     // No object writers have run; the same private object snapshot pairs with both dumps.
@@ -577,7 +637,7 @@ async fn legacy_upgrade_and_paired_backup_restores_preserve_data_and_private_obj
         .unwrap();
     let driver = tokio::spawn(driver);
     current.batch_execute("SET TIME ZONE 'UTC'").await.unwrap();
-    assert_eq!(rows(&current, &TABLES).await, upgraded_expected);
+    assert_eq!(rows(&current, &TABLES).await, current_expected);
     assert_eq!(
         rows(&current, &["blkit_deployment", "blkit_schema_migrations"]).await,
         metadata,
@@ -585,7 +645,7 @@ async fn legacy_upgrade_and_paired_backup_restores_preserve_data_and_private_obj
     );
     quiescent(&current).await;
     cli(&current_url, false, true);
-    assert_eq!(rows(&current, &TABLES).await, upgraded_expected);
+    assert_eq!(rows(&current, &TABLES).await, current_expected);
     assert_eq!(
         rows(&current, &["blkit_deployment", "blkit_schema_migrations"]).await,
         metadata
@@ -668,7 +728,7 @@ async fn legacy_upgrade_and_paired_backup_restores_preserve_data_and_private_obj
         .unwrap()
         .iter()
         .filter(|row| {
-            !upgraded_expected["instances"]
+            !current_expected["instances"]
                 .as_array()
                 .unwrap()
                 .contains(row)
@@ -678,7 +738,7 @@ async fn legacy_upgrade_and_paired_backup_restores_preserve_data_and_private_obj
     println!(
         "real restored API: limited-role/no-admin HTTP reads PASS; normal reconciliation changed instance IDs only after preservation boundary: {changed_instances:?}"
     );
-    for before in upgraded_expected["instances"].as_array().unwrap() {
+    for before in current_expected["instances"].as_array().unwrap() {
         let after = after_runtime["instances"]
             .as_array()
             .unwrap()

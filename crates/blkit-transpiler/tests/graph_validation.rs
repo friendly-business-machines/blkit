@@ -494,7 +494,14 @@ fn typed_graph_names_cannot_collide_with_user_declarations() {
             .unwrap_err()
             .contains("reserved generated name")
     );
-    for name in ["__BlFields", "__BlData", "__BlValue", "__BlStart_start"] {
+    for name in [
+        "__BlFields",
+        "__BlData",
+        "__BlValue",
+        "__BlStart_start",
+        "__BlPort",
+        "__BlTask_echo",
+    ] {
         let source = SIMPLE.replace(
             "start_event",
             &format!("{name} = {{id: Number}}; start_event"),

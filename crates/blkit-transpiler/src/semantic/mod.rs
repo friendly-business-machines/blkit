@@ -54,7 +54,10 @@ pub fn validate(program: &Program) -> Result<(), String> {
         }
     }
     if has_graph {
-        generated.extend(["__BlData", "__BlValue", "__BlFields"].map(String::from));
+        generated.extend(["__BlData", "__BlValue", "__BlFields", "__BlPort"].map(String::from));
+        for decision in &program.decisions {
+            generated.insert(format!("__BlTask_{}", decision.name));
+        }
         for peer in &program.peer_nodes {
             match &peer.kind {
                 PeerKind::Start { .. } => generated.insert(format!("__BlStart_{}", peer.name)),

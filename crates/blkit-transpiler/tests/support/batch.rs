@@ -22,15 +22,25 @@ thread_local! {
 }
 
 pub(super) fn compile_and_test(source: &str, assertion: &str) {
-    submit(false, source, assertion);
+    submit(false, transpile(source).unwrap(), assertion);
 }
 
 pub(super) fn compile_and_test_graph(source: &str, assertion: &str) {
-    submit(true, source, assertion);
+    submit(true, transpile(source).unwrap(), assertion);
 }
 
-fn submit(graph: bool, source: &str, assertion: &str) {
-    let generated = transpile(source).unwrap();
+#[path = "../../../../tools/test-support/replay.rs"]
+mod replay;
+
+pub(super) fn check_replay(task: &str, source: &str, assertion: &str) {
+    submit(
+        true,
+        replay::guard(transpile(source).unwrap(), task),
+        assertion,
+    );
+}
+
+fn submit(graph: bool, generated: String, assertion: &str) {
     let (attribute, modifier, wait) = if graph {
         ("tokio::test", "async", ".await")
     } else {

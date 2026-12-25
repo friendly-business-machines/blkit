@@ -81,6 +81,7 @@ async fn legacy_fixture_independently_preserves_exact_data_and_checkpoint_activa
     legacy.batch_execute(&data_sql).await.unwrap();
     assert_eq!(data(&legacy).await, expected, "standalone persisted rows");
 
+    let mut requests = 0;
     for row in legacy
         .query(
             "SELECT id, checkpoint FROM instances WHERE checkpoint IS NOT NULL ORDER BY id",
@@ -89,21 +90,31 @@ async fn legacy_fixture_independently_preserves_exact_data_and_checkpoint_activa
         .await
         .unwrap()
     {
-        let checkpoint: GraphCheckpoint = serde_json::from_str(row.get(1)).unwrap();
-        let stored = serde_json::to_value(&checkpoint).unwrap();
-        for request in checkpoint.requests() {
+        // Adoption preserves the captured bytes. It does not upgrade the execution format.
+        let text = row.get::<_, &str>(1);
+        let stored: Value = serde_json::from_str(text).unwrap();
+        assert_eq!(stored["version"], 2);
+        if let Ok(checkpoint) = serde_json::from_str::<GraphCheckpoint>(text) {
+            assert!(checkpoint.ensure_supported().is_err());
+        }
+        let Some(entries) = stored.get("requests") else {
+            continue;
+        };
+        for request in entries.as_object().unwrap().keys() {
+            requests += 1;
             assert!(
                 stored["ready"]
                     .as_array()
                     .unwrap()
                     .iter()
                     .any(|activation| {
-                        activation["id"].as_u64().unwrap().to_string() == request.id
+                        activation["id"].as_u64().unwrap().to_string() == *request
                     }),
                 "instance {} request {} has no matching ready activation",
                 row.get::<_, &str>(0),
-                request.id
+                *request
             );
         }
     }
+    assert_eq!(requests, 2, "outstanding and answered request");
 }

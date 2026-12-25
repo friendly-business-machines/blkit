@@ -563,12 +563,18 @@ async fn subprocess_wait_checkpoints_child_progress_and_resumes_without_replay()
         fallback: false,
         label: None,
     };
+    let policy = || {
+        Some(blkit::DeadlinePolicy {
+            origin: "queued",
+            duration: Duration::from_secs(30),
+        })
+    };
     let child = GraphDefinition {
         namespace: "test",
         version: "1",
         name: "child",
         retry: None,
-        deadline: None,
+        deadline: policy(),
         decode_input: Box::new(Ok),
         nodes: vec![
             GraphNode {
@@ -677,7 +683,7 @@ async fn subprocess_wait_checkpoints_child_progress_and_resumes_without_replay()
             })
         }),
         None,
-        None,
+        policy(),
         None,
         None,
     );
@@ -687,7 +693,39 @@ async fn subprocess_wait_checkpoints_child_progress_and_resumes_without_replay()
     });
     recovered[0].links[1].source = "wait";
     recovered[0].links.push(link("work", "wait", None));
-    let engine = Engine::new(Registry::new(recovered).unwrap(), store.clone(), 1).unwrap();
+    let registry = Registry::new(recovered).unwrap();
+    let executable = registry.get("test", "1", "parent").unwrap();
+    for field in [
+        "attempt", "owner", "missing", "deadline", "shifted", "retry",
+    ] {
+        let mut bad = serde_json::to_value(&restored).unwrap();
+        let child = bad["children"]
+            .as_object_mut()
+            .unwrap()
+            .values_mut()
+            .next()
+            .unwrap();
+        match field {
+            "deadline" => child["deadline_at_ms"] = Value::Null,
+            "shifted" => {
+                child["deadline_at_ms"] = json!(child["deadline_at_ms"].as_i64().unwrap() + 1)
+            }
+            "retry" => child["attempt"] = json!(2),
+            "attempt" => child["attempt"] = json!(0),
+            "owner" => child["checkpoint"]["owner"] = json!([["other", 1]]),
+            _ => bad["children"] = json!({}),
+        }
+        let mut invalid = serde_json::from_value(bad.clone()).unwrap();
+        let error = executable.run(&json!(7), &mut invalid).unwrap_err();
+        if field == "retry" {
+            assert!(error.contains("retry"), "{error}");
+        }
+        if field == "deadline" || field == "shifted" {
+            assert!(error.contains("deadline"), "{error}");
+        }
+        assert_eq!(serde_json::to_value(invalid).unwrap(), bad);
+    }
+    let engine = Engine::new(registry, store.clone(), 1).unwrap();
     engine.recover().await.unwrap();
     assert_eq!(engine.status(&id).await.unwrap().unwrap().wake_at_ms, wake);
     tokio::time::timeout(Duration::from_secs(3), async {
@@ -819,7 +857,9 @@ fn subprocess_registry_rejects_an_unrelated_child_scope() {
 #[test]
 fn checkpoint_rejects_child_at_the_wrong_activation() {
     let graphs = child_policy_graphs(echo_task(), None, None, None, None);
-    let mut parent = serde_json::to_value(graphs[1].checkpoint(&json!(1)).unwrap()).unwrap();
+    let new_child = graphs[1].checkpoint(&json!(1)).unwrap().snapshot().unwrap();
+    graphs[1].restore(&new_child).unwrap();
+    let mut parent = serde_json::to_value(new_child).unwrap();
     parent["children"]["777"] = json!({
         "process":"child","input":1,"checkpoint":graphs[0].checkpoint(&json!(1)).unwrap()
     });
@@ -968,7 +1008,13 @@ async fn child_queued_deadline_starts_when_subprocess_node_is_entered() {
         let _ = std::fs::remove_file(&path);
         let store = LocalStore::open(&path).await.unwrap();
         let mut instance = Instance::new("job", "test", "1", "parent", json!(9));
-        instance.checkpoint = Some(definitions[1].checkpoint(&instance.input).unwrap());
+        instance.checkpoint = Some(
+            definitions[1]
+                .checkpoint(&instance.input)
+                .unwrap()
+                .snapshot()
+                .unwrap(),
+        );
         store.create(&instance).await.unwrap();
         tokio::time::sleep(Duration::from_millis(180)).await;
         let engine = Engine::new(Registry::new(definitions).unwrap(), store.clone(), 1).unwrap();
@@ -1282,6 +1328,21 @@ async fn external_parent_cancellation_overrides_child_handler() {
     std::fs::remove_file(path).unwrap();
 }
 
+fn step_named(
+    graph: &GraphDefinition,
+    input: &Value,
+    state: &mut blkit::compiled_graph::LiveState<Fixture>,
+    name: &str,
+) -> Result<(), String> {
+    let id = graph
+        .runnable(state)
+        .into_iter()
+        .find(|(_, n)| *n == name)
+        .unwrap()
+        .0;
+    graph.step(input, state, id)
+}
+
 fn echo_task() -> GraphNodeKind {
     GraphNodeKind::Task(Arc::new(|input, _| Ok(input.clone())))
 }
@@ -1450,7 +1511,7 @@ fn immediate_pending_branches_are_advanced_fairly() {
     let mut graph = task_free_cycle_graph("fair", "queued");
     graph.nodes.push(GraphNode {
         name: "finite",
-        kind: GraphNodeKind::Start,
+        kind: GraphNodeKind::Split("and"),
     });
     graph.nodes.push(GraphNode {
         name: "work",
@@ -1464,11 +1525,12 @@ fn immediate_pending_branches_are_advanced_fairly() {
         fallback: false,
         label: None,
     });
+    graph.links.push(request_link("start", "finite", None));
     let saved: GraphCheckpoint = serde_json::from_value(json!({
-        "version": 3, "identity": ["test","1","fair"], "next_activation_id": 10,
+        "version": 4, "identity": ["test","1","fair"], "next_activation_id": 10,
         "ready": [], "pending": [
-            {"node":"finite","path":[],"id":1,"values":{},"generations":[]},
-            {"node":"gate","path":[],"id":2,"values":{},"generations":[]}
+            {"node":"finite","incoming":"start","path":[],"id":1,"values":{},"role":"Continuation"},
+            {"node":"gate","incoming":"start","path":[],"id":2,"values":{},"role":"Continuation"}
         ], "waiting":[], "completed":{}, "selected":{}, "progress":{}, "outcome":null, "terminal":null
     })).unwrap();
     let mut state = graph.restore(&saved).unwrap();
@@ -1647,7 +1709,13 @@ async fn local_worker_claims_durable_work_not_started_by_an_http_request() {
     let store = LocalStore::open(&path).await.unwrap();
     let graph = wait_graph();
     let mut instance = Instance::new("queued", "test", "1", "wait", json!(17));
-    instance.checkpoint = Some(graph.checkpoint(&instance.input).unwrap());
+    instance.checkpoint = Some(
+        graph
+            .checkpoint(&instance.input)
+            .unwrap()
+            .snapshot()
+            .unwrap(),
+    );
     let engine = Engine::new(Registry::new(vec![graph]).unwrap(), store.clone(), 1).unwrap();
     engine.recover().await.unwrap();
     store.create(&instance).await.unwrap();
@@ -1674,7 +1742,13 @@ async fn local_queued_work_can_be_cancelled_before_a_worker_claims_it() {
     let store = LocalStore::open(&path).await.unwrap();
     let graph = wait_graph();
     let mut instance = Instance::new("queued-cancel", "test", "1", "wait", json!(18));
-    instance.checkpoint = Some(graph.checkpoint(&instance.input).unwrap());
+    instance.checkpoint = Some(
+        graph
+            .checkpoint(&instance.input)
+            .unwrap()
+            .snapshot()
+            .unwrap(),
+    );
     store.create(&instance).await.unwrap();
     let engine = Engine::new(Registry::new(vec![graph]).unwrap(), store.clone(), 1).unwrap();
     engine.cancel(&instance.id).await.unwrap();
@@ -1845,7 +1919,7 @@ async fn recovered_wait_without_original_runner_resumes() {
     let mut instance = Instance::new("wait-recover", "test", "1", "wait", json!(13));
     instance.status = "waiting".into();
     instance.wake_at_ms = graph.waiting_until(&checkpoint);
-    instance.checkpoint = Some(checkpoint);
+    instance.checkpoint = Some(checkpoint.snapshot().unwrap());
     store.create(&instance).await.unwrap();
     let engine = Engine::new(Registry::new(vec![graph]).unwrap(), store.clone(), 1).unwrap();
     engine.recover().await.unwrap();
@@ -1982,43 +2056,69 @@ fn multi_graph(parallel: bool, task: Evaluate) -> GraphDefinition {
     }
 }
 
+#[tokio::test]
+async fn bound_work_rejects_cross_execution_stale_and_duplicate_completions() {
+    struct Batch;
+    impl From<Batch> for Value {
+        fn from(_: Batch) -> Self {
+            unreachable!()
+        }
+    }
+    impl blkit::compiled_graph::Producer<Fixture> for Batch {
+        const NODE: &'static str = "batch";
+    }
+    let graph = multi_graph(true, Arc::new(|item, _| Ok(item.clone())));
+    let input = json!([3, 1, 2]);
+    let mut state = graph.checkpoint(&input).unwrap();
+    let ids = graph
+        .runnable(&state)
+        .into_iter()
+        .map(|(id, _)| id)
+        .collect::<Vec<_>>();
+    let dispatch = |index: usize| graph.work::<Batch>(&input, &state, ids[index]).unwrap();
+    let stale = dispatch(0).execute().unwrap();
+    let foreign = dispatch(1).execute().unwrap();
+    let duplicate = dispatch(2).execute().unwrap();
+    let last = dispatch(2).execute_async().await.unwrap();
+    let snapshot = state.snapshot().unwrap();
+    let mut restored = graph.restore(&snapshot).unwrap();
+    let mut other = graph.checkpoint(&input).unwrap();
+    let before = serde_json::to_value(&state).unwrap();
+    assert!(graph.commit(&mut restored, stale).is_err());
+    assert!(graph.commit(&mut other, foreign).is_err());
+    assert_eq!(before, serde_json::to_value(&restored).unwrap());
+    assert_eq!(before, serde_json::to_value(&other).unwrap());
+    graph.commit(&mut state, last).unwrap();
+    let partial = serde_json::to_value(&state).unwrap();
+    assert!(graph.commit(&mut state, duplicate).is_err());
+    assert_eq!(partial, serde_json::to_value(&state).unwrap());
+    assert_eq!(graph.run(&input, &mut state).unwrap(), input);
+}
+
 #[test]
 fn multi_instance_empty_sequential_resume_and_parallel_order() {
     let graph = multi_graph(false, Arc::new(|item, _| Ok(item.clone())));
     let empty = graph.checkpoint(&json!([])).unwrap();
     assert!(graph.ready(&empty).is_empty());
-    assert_eq!(empty.outcome, Some(json!([])));
+    assert_eq!(empty.outcome().cloned(), Some(json!([])));
     let input = json!([3, 1, 2]);
     let mut state = graph.checkpoint(&input).unwrap();
-    let first = graph.ready_activations(&state)[0].0;
+    let first = graph.runnable(&state)[0].0;
     assert_eq!(
-        graph.activation_input(&state, first, &input).unwrap(),
+        graph.activation_input(&state, first.id(), &input).unwrap(),
         &json!(3)
     );
-    graph
-        .complete_activation(&input, &mut state, first, json!(3))
-        .unwrap();
+    graph.step(&input, &mut state, first).unwrap();
     assert!(!state.completed.contains_key("batch"));
-    let mut restored: GraphCheckpoint =
-        serde_json::from_value(serde_json::to_value(state).unwrap()).unwrap();
+    let mut restored = graph.restore(&state.snapshot().unwrap()).unwrap();
     assert_eq!(graph.run(&input, &mut restored).unwrap(), input);
     let graph = multi_graph(true, Arc::new(|item, _| Ok(item.clone())));
     let mut state = graph.checkpoint(&input).unwrap();
-    let ids: Vec<_> = graph
-        .ready_activations(&state)
-        .iter()
-        .map(|(id, _)| *id)
-        .collect();
-    graph
-        .complete_activation(&input, &mut state, ids[2], json!(2))
-        .unwrap();
-    graph
-        .complete_activation(&input, &mut state, ids[0], json!(3))
-        .unwrap();
-    graph
-        .complete_activation(&input, &mut state, ids[1], json!(1))
-        .unwrap();
-    assert_eq!(state.outcome, Some(input));
+    let ids: Vec<_> = graph.runnable(&state).iter().map(|(id, _)| *id).collect();
+    graph.step(&input, &mut state, ids[2]).unwrap();
+    graph.step(&input, &mut state, ids[0]).unwrap();
+    graph.step(&input, &mut state, ids[1]).unwrap();
+    assert_eq!(state.outcome().cloned(), Some(input));
 }
 
 #[tokio::test]
@@ -2136,26 +2236,21 @@ fn task_loop_zero_iterations_post_check_and_bound_are_checkpointed() {
     let graph = bounded_loop_graph(true, 3, false);
     let state = graph.checkpoint(&input).unwrap();
     assert!(graph.ready(&state).is_empty());
-    assert_eq!(state.outcome, Some(json!(0)));
+    assert_eq!(state.outcome().cloned(), Some(json!(0)));
     let graph = bounded_loop_graph(false, 3, true);
     let mut state = graph.checkpoint(&input).unwrap();
-    let first = graph.ready_activations(&state)[0].0;
-    graph
-        .complete_activation(&input, &mut state, first, json!(1))
-        .unwrap();
-    let mut state: GraphCheckpoint =
-        serde_json::from_value(serde_json::to_value(state).unwrap()).unwrap();
-    assert_ne!(first, graph.ready_activations(&state)[0].0);
+    let first = graph.runnable(&state)[0].0;
+    graph.step(&input, &mut state, first).unwrap();
+    let mut state = graph.restore(&state.snapshot().unwrap()).unwrap();
+    assert_ne!(first, graph.runnable(&state)[0].0);
     assert_eq!(graph.run(&input, &mut state).unwrap(), json!(2));
     assert_eq!(state.completed["repeat"], json!(2));
     let graph = bounded_loop_graph(false, 1, true);
     let mut state = graph.checkpoint(&input).unwrap();
-    let id = graph.ready_activations(&state)[0].0;
-    graph
-        .complete_activation(&input, &mut state, id, json!(1))
-        .unwrap();
+    let id = graph.runnable(&state)[0].0;
+    graph.step(&input, &mut state, id).unwrap();
     assert_eq!(
-        state.terminal,
+        state.terminal().cloned(),
         Some(GraphTerminal::Error("task-iteration-limit".into()))
     );
     assert!(graph.ready(&state).is_empty());
@@ -2216,14 +2311,14 @@ async fn restart_resumes_only_uncommitted_task_loop_iteration() {
     }
     let input = json!(null);
     let mut checkpoint = graph.checkpoint(&input).unwrap();
-    let first = graph.ready_activations(&checkpoint)[0].0;
-    graph
-        .complete_activation(&input, &mut checkpoint, first, json!(1))
+    let first = graph.runnable(&checkpoint)[0].0;
+    bounded_loop_graph(false, 3, true)
+        .step(&input, &mut checkpoint, first)
         .unwrap();
     let mut item = Instance::new("loop-recovery", "test", "1", "bounded", input);
     item.status = "running".into();
     item.attempt = 1;
-    item.checkpoint = Some(checkpoint);
+    item.checkpoint = Some(checkpoint.snapshot().unwrap());
     store.create(&item).await.unwrap();
     let engine = Engine::new(Registry::new(vec![graph]).unwrap(), store.clone(), 1).unwrap();
     engine.recover().await.unwrap();
@@ -2259,14 +2354,12 @@ fn task_loop_elapsed_bound_prevents_next_invocation() {
     }
     let input = json!(null);
     let mut state = graph.checkpoint(&input).unwrap();
-    let id = graph.ready_activations(&state)[0].0;
-    graph
-        .complete_activation(&input, &mut state, id, json!(1))
-        .unwrap();
+    let id = graph.runnable(&state)[0].0;
+    graph.step(&input, &mut state, id).unwrap();
     std::thread::sleep(Duration::from_millis(25));
     graph.check_loop_bounds(&mut state, i64::MAX).unwrap();
     assert_eq!(
-        state.terminal,
+        state.terminal().cloned(),
         Some(GraphTerminal::Error("task-iteration-limit".into()))
     );
 }
@@ -2359,23 +2452,17 @@ fn repeated_node_visits_have_distinct_committed_activations() {
     };
     let input = json!(0);
     let mut state = graph.checkpoint(&input).unwrap();
-    let first = graph.ready_activations(&state)[0].0;
-    graph
-        .complete_activation(&input, &mut state, first, json!(1))
-        .unwrap();
-    let mut restored: GraphCheckpoint =
-        serde_json::from_value(serde_json::to_value(&state).unwrap()).unwrap();
-    let second = graph.ready_activations(&restored)[0].0;
+    let first = graph.runnable(&state)[0].0;
+    graph.step(&input, &mut state, first).unwrap();
+    let mut restored = graph.restore(&state.snapshot().unwrap()).unwrap();
+    let second = graph.runnable(&restored)[0].0;
     assert_ne!(first, second);
-    graph
-        .complete_activation(&input, &mut restored, second, json!(2))
-        .unwrap();
-    assert_eq!(restored.terminal, Some(GraphTerminal::Error("done".into())));
-    assert!(
-        graph
-            .complete_activation(&input, &mut restored, first, json!(3))
-            .is_err()
+    graph.step(&input, &mut restored, second).unwrap();
+    assert_eq!(
+        restored.terminal().cloned(),
+        Some(GraphTerminal::Error("done".into()))
     );
+    assert!(graph.step(&input, &mut restored, first).is_err());
     assert_eq!(restored.completed["work"], json!(2));
 }
 
@@ -2400,35 +2487,41 @@ fn parallel_branches_evaluate_only_their_own_route_values() {
 
 #[test]
 fn split_generations_join_only_their_own_branches() {
-    let mut graph = parallel_named_graph(echo_task_call(), echo_task_call());
+    let b = Arc::new(AtomicUsize::new(0));
+    let c = Arc::new(AtomicUsize::new(0));
+    let mut graph = parallel_named_graph(
+        Arc::new(move |_, _| Ok(json!([10, 20][b.fetch_add(1, Ordering::SeqCst)]))),
+        Arc::new(move |_, _| Ok(json!([50, 5][c.fetch_add(1, Ordering::SeqCst)]))),
+    );
     graph
         .nodes
         .iter_mut()
         .find(|node| node.name == "done")
         .unwrap()
         .kind = echo_task();
-    let mut state: GraphCheckpoint = serde_json::from_value(json!({
-        "version":3, "identity":["test","1","parallel"], "next_activation_id":100,
+    let saved: GraphCheckpoint = serde_json::from_value(json!({
+        "version":4, "identity":["test","1","parallel"], "next_activation_id":100,
         "ready":[
-            {"node":"b","id":11,"path":[["fork",1]],"generations":[1],"values":{}},
-            {"node":"c","id":12,"path":[["fork",2]],"generations":[1],"values":{}},
-            {"node":"b","id":21,"path":[["fork",1]],"generations":[2],"values":{}},
-            {"node":"c","id":22,"path":[["fork",2]],"generations":[2],"values":{}}
+            {"node":"b","incoming":"fork","id":11,"path":[{"split":"fork","index":1,"generation":1}],"role":"Task","values":{}},
+            {"node":"c","incoming":"fork","id":12,"path":[{"split":"fork","index":2,"generation":1}],"role":"Task","values":{}},
+            {"node":"b","incoming":"fork","id":21,"path":[{"split":"fork","index":1,"generation":2}],"role":"Task","values":{}},
+            {"node":"c","incoming":"fork","id":22,"path":[{"split":"fork","index":2,"generation":2}],"role":"Task","values":{}}
         ],
         "completed":{}, "selected":{"fork#1":[1,2],"fork#2":[1,2]}, "progress":{},
         "outcome":null, "terminal":null
     }))
     .unwrap();
     let input = json!(null);
-    graph
-        .complete_activation(&input, &mut state, 11, json!(10))
-        .unwrap();
-    graph
-        .complete_activation(&input, &mut state, 21, json!(20))
-        .unwrap();
-    graph
-        .complete_activation(&input, &mut state, 22, json!(50))
-        .unwrap();
+    let mut state = graph.restore(&saved).unwrap();
+    let tasks: Vec<_> = graph
+        .runnable(&state)
+        .into_iter()
+        .map(|(task, _)| task)
+        .collect();
+    let task = |id| tasks.iter().copied().find(|t| t.id() == id).unwrap();
+    graph.step(&input, &mut state, task(11)).unwrap();
+    graph.step(&input, &mut state, task(21)).unwrap();
+    graph.step(&input, &mut state, task(22)).unwrap();
     assert_eq!(graph.ready(&state), vec!["c", "done"]);
     let done = graph
         .ready_activations(&state)
@@ -2441,9 +2534,7 @@ fn split_generations_join_only_their_own_branches() {
         json!({"left":20,"right":50})
     );
     assert!(state.selected.contains_key("fork#1"));
-    graph
-        .complete_activation(&input, &mut state, 12, json!(5))
-        .unwrap();
+    graph.step(&input, &mut state, task(12)).unwrap();
     let mut results: Vec<_> = graph
         .ready_activations(&state)
         .iter()
@@ -2455,10 +2546,6 @@ fn split_generations_join_only_their_own_branches() {
         vec![json!({"left":10,"right":5}), json!({"left":20,"right":50})]
     );
     assert!(state.selected.is_empty());
-}
-
-fn echo_task_call() -> Evaluate {
-    Arc::new(|input, _| Ok(input.clone()))
 }
 
 #[test]
@@ -2474,7 +2561,7 @@ fn legacy_checkpoint_is_rejected_without_replaying_committed_work() {
     let c: Evaluate = Arc::new(|_, _| Ok(json!(5)));
     let graph = parallel_named_graph(b, c);
     let saved = json!({
-        "ready": [{"node":"c", "path":[["fork",2]]}],
+        "ready": [{"node":"c", "incoming":"fork", "path":[{"split":"fork","index":2,"generation":1}],"role":"Task","id":1,"values":{}}],
         "waiting": [], "completed": {"b":3},
         "selected": {"fork":[1,2]}, "progress": {"both":[[1,3]]},
         "outcome": null, "terminal": null
@@ -2483,14 +2570,17 @@ fn legacy_checkpoint_is_rejected_without_replaying_committed_work() {
     let original = serde_json::to_value(&restored).unwrap();
     assert!(
         graph
-            .run(&json!(null), &mut restored)
+            .restore(&restored)
             .unwrap_err()
             .contains("unsupported checkpoint version")
     );
     assert_eq!(serde_json::to_value(&restored).unwrap(), original);
     assert!(
-        graph
-            .resume_pending(&json!(null), &mut restored)
+        Registry::new(vec![graph])
+            .unwrap()
+            .get("test", "1", "parallel")
+            .unwrap()
+            .run(&json!(null), &mut restored)
             .unwrap_err()
             .contains("unsupported checkpoint version")
     );
@@ -2559,7 +2649,7 @@ fn named_graph_resumes_from_serialized_completed_output() {
             },
             GraphNode {
                 name: "first",
-                kind: echo_task(),
+                kind: GraphNodeKind::Task(Arc::new(|n, _| Ok(json!(n.as_i64().unwrap() + 1)))),
             },
             GraphNode {
                 name: "done",
@@ -2588,14 +2678,11 @@ fn named_graph_resumes_from_serialized_completed_output() {
     let input = json!(41);
     let mut state = graph.checkpoint(&input).unwrap();
     assert_eq!(graph.ready(&state), vec!["first"]);
-    graph
-        .complete(&input, &mut state, "first", json!(42))
-        .unwrap();
-    let state: GraphCheckpoint =
-        serde_json::from_value(serde_json::to_value(state).unwrap()).unwrap();
+    step_named(&graph, &input, &mut state, "first").unwrap();
+    let state = graph.restore(&state.snapshot().unwrap()).unwrap();
     assert!(graph.ready(&state).is_empty());
     assert_eq!(state.completed["first"], json!(42));
-    assert_eq!(state.outcome.unwrap(), json!(42));
+    assert_eq!(state.outcome().unwrap().clone(), json!(42));
 }
 
 #[test]
@@ -2618,11 +2705,11 @@ fn named_and_join_restores_partial_progress() {
             },
             GraphNode {
                 name: "b",
-                kind: echo_task(),
+                kind: GraphNodeKind::Task(Arc::new(|_, _| Ok(json!(3)))),
             },
             GraphNode {
                 name: "c",
-                kind: echo_task(),
+                kind: GraphNodeKind::Task(Arc::new(|_, _| Ok(json!(5)))),
             },
             GraphNode {
                 name: "both",
@@ -2690,15 +2777,15 @@ fn named_and_join_restores_partial_progress() {
     let input = json!(0);
     let mut state = graph.checkpoint(&input).unwrap();
     assert_eq!(graph.ready(&state), vec!["b", "c"]);
-    graph.complete(&input, &mut state, "b", json!(3)).unwrap();
-    let mut restored: GraphCheckpoint =
-        serde_json::from_value(serde_json::to_value(state).unwrap()).unwrap();
+    step_named(&graph, &input, &mut state, "b").unwrap();
+    let mut restored = graph.restore(&state.snapshot().unwrap()).unwrap();
     assert_eq!(graph.ready(&restored), vec!["c"]);
-    assert!(restored.outcome.is_none());
-    graph
-        .complete(&input, &mut restored, "c", json!(5))
-        .unwrap();
-    assert_eq!(restored.outcome, Some(json!({"left":3,"right":5})));
+    assert!(restored.outcome().is_none());
+    step_named(&graph, &input, &mut restored, "c").unwrap();
+    assert_eq!(
+        restored.outcome().cloned(),
+        Some(json!({"left":3,"right":5}))
+    );
     assert_eq!(restored.completed["b"], json!(3));
 }
 
@@ -2721,15 +2808,15 @@ fn conditional_graph(kind: &'static str) -> GraphDefinition {
             },
             GraphNode {
                 name: "a",
-                kind: echo_task(),
+                kind: GraphNodeKind::Task(Arc::new(|_, _| Ok(json!(10)))),
             },
             GraphNode {
                 name: "b",
-                kind: echo_task(),
+                kind: GraphNodeKind::Task(Arc::new(|_, _| Ok(json!(20)))),
             },
             GraphNode {
                 name: "c",
-                kind: echo_task(),
+                kind: GraphNodeKind::Task(Arc::new(|_, _| Ok(json!(30)))),
             },
             GraphNode {
                 name: "joined",
@@ -2818,10 +2905,9 @@ fn xor_first_match_and_fallback_survive_checkpoint() {
     let input = json!(2);
     let state = graph.checkpoint(&input).unwrap();
     assert_eq!(graph.ready(&state), vec!["a"]);
-    let mut state: GraphCheckpoint =
-        serde_json::from_value(serde_json::to_value(state).unwrap()).unwrap();
-    graph.complete(&input, &mut state, "a", json!(10)).unwrap();
-    assert_eq!(state.outcome, Some(json!(10)));
+    let mut state = graph.restore(&state.snapshot().unwrap()).unwrap();
+    step_named(&graph, &input, &mut state, "a").unwrap();
+    assert_eq!(state.outcome().cloned(), Some(json!(10)));
     state = graph.checkpoint(&json!(0)).unwrap();
     assert_eq!(graph.ready(&state), vec!["c"]);
 }
@@ -2832,14 +2918,13 @@ fn or_join_waits_for_selected_branches_and_orders_their_values_by_split_link() {
     let input = json!(2);
     let mut state = graph.checkpoint(&input).unwrap();
     assert_eq!(graph.ready(&state), vec!["a", "b"]);
-    graph.complete(&input, &mut state, "b", json!(20)).unwrap();
-    let mut state: GraphCheckpoint =
-        serde_json::from_value(serde_json::to_value(state).unwrap()).unwrap();
+    step_named(&graph, &input, &mut state, "b").unwrap();
+    let mut state = graph.restore(&state.snapshot().unwrap()).unwrap();
     assert_eq!(state.selected.values().next().unwrap(), &vec![1, 2]);
     assert_eq!(graph.ready(&state), vec!["a"]);
-    assert!(state.outcome.is_none());
-    graph.complete(&input, &mut state, "a", json!(10)).unwrap();
-    assert_eq!(state.outcome, Some(json!([10, 20])));
+    assert!(state.outcome().is_none());
+    step_named(&graph, &input, &mut state, "a").unwrap();
+    assert_eq!(state.outcome().cloned(), Some(json!([10, 20])));
 }
 
 #[test]
@@ -2893,7 +2978,9 @@ fn named_graph_executes_compiled_task_from_restored_checkpoint() {
     };
     let input = json!(41);
     let saved = serde_json::to_value(graph.checkpoint(&input).unwrap()).unwrap();
-    let mut restored = serde_json::from_value(saved).unwrap();
+    let mut restored = graph
+        .restore(&serde_json::from_value(saved).unwrap())
+        .unwrap();
     assert_eq!(graph.run(&input, &mut restored).unwrap(), json!(42));
     assert_eq!(graph.run(&input, &mut restored).unwrap(), json!(42));
     assert_eq!(invoked.load(Ordering::SeqCst), 1);
@@ -2928,10 +3015,9 @@ fn named_exceptional_terminal_records_its_identity_in_checkpoint() {
         }],
     };
     let state = graph.checkpoint(&json!(null)).unwrap();
-    let restored: GraphCheckpoint =
-        serde_json::from_value(serde_json::to_value(state).unwrap()).unwrap();
+    let restored = graph.restore(&state.snapshot().unwrap()).unwrap();
     assert_eq!(
-        restored.terminal,
+        restored.terminal().cloned(),
         Some(GraphTerminal::Error("rejected".into()))
     );
     assert!(graph.ready(&restored).is_empty());
@@ -2981,14 +3067,12 @@ fn failed_route_evaluation_does_not_commit_a_task_completion() {
     };
     let mut state = graph.checkpoint(&json!(null)).unwrap();
     assert_eq!(
-        graph
-            .complete(&json!(null), &mut state, "work", json!(5))
-            .unwrap_err(),
+        step_named(&graph, &json!(null), &mut state, "work").unwrap_err(),
         "route failed"
     );
     assert_eq!(graph.ready(&state), vec!["work"]);
     assert!(state.completed.is_empty());
-    assert!(state.outcome.is_none());
+    assert!(state.outcome().is_none());
 }
 
 fn parallel_named_graph(b: Evaluate, c: Evaluate) -> GraphDefinition {
@@ -3181,8 +3265,8 @@ async fn parallel_named_completions_commit_only_before_failure_and_resume_unfini
         release_b.store(true, Ordering::SeqCst);
         let saved = store.get(&id).await.unwrap().unwrap().checkpoint.unwrap();
         assert_eq!(saved.completed.contains_key("b"), b_first);
-        let mut restored = saved;
         let graph = parallel_named_graph(b, c);
+        let mut restored = graph.restore(&saved).unwrap();
         assert_eq!(
             graph.run(&json!(null), &mut restored).unwrap(),
             json!({"left": 3, "right": 5})
@@ -3315,15 +3399,13 @@ async fn restart_recovers_running_checkpoint_or_fails_when_retry_is_absent() {
             }
         });
         let c: Evaluate = Arc::new(|_, _| Ok(json!(5)));
-        let graph = parallel_named_graph(b.clone(), c.clone());
+        let graph = parallel_named_graph(Arc::new(|_, _| Ok(json!(3))), c.clone());
         let input = json!(null);
         let mut checkpoint = graph.checkpoint(&input).unwrap();
-        graph
-            .complete(&input, &mut checkpoint, "b", json!(3))
-            .unwrap();
+        step_named(&graph, &input, &mut checkpoint, "b").unwrap();
         let store = LocalStore::open(&path).await.unwrap();
         let mut instance = Instance::new("old", "test", "1", "parallel", input);
-        instance.checkpoint = Some(checkpoint);
+        instance.checkpoint = Some(checkpoint.snapshot().unwrap());
         store.create(&instance).await.unwrap();
         store.begin_attempt("old").await.unwrap();
         drop(store);
@@ -3381,7 +3463,7 @@ async fn restart_dispatches_pending_named_work_but_preserves_accepted_cancellati
     let store = LocalStore::open(&path).await.unwrap();
     for (id, status) in [("pending", "pending"), ("cancelling", "cancelling")] {
         let mut item = Instance::new(id, "test", "1", "parallel", json!(null));
-        item.checkpoint = Some(graph.checkpoint(&json!(null)).unwrap());
+        item.checkpoint = Some(graph.checkpoint(&json!(null)).unwrap().snapshot().unwrap());
         store.create(&item).await.unwrap();
         if status == "cancelling" {
             store.finish(id, status, None, None).await.unwrap();
@@ -3831,9 +3913,9 @@ fn request_graph() -> GraphDefinition {
 fn request_response_routes_only_after_valid_response_and_survives_checkpoint() {
     let graph = request_graph();
     let input = json!(null);
-    let mut state: GraphCheckpoint =
-        serde_json::from_value(serde_json::to_value(graph.checkpoint(&input).unwrap()).unwrap())
-            .unwrap();
+    let mut state = graph
+        .restore(&graph.checkpoint(&input).unwrap().snapshot().unwrap())
+        .unwrap();
     let requests = state.requests();
     assert_eq!(requests.len(), 1);
     assert_eq!(requests[0].prompt, "Approve?");
@@ -3845,11 +3927,11 @@ fn request_response_routes_only_after_valid_response_and_survives_checkpoint() {
             .is_err()
     );
     assert_eq!(state.requests()[0].id, id);
-    assert!(state.outcome.is_none());
+    assert!(state.outcome().is_none());
     graph
         .complete_request(&input, &mut state, &id, json!({"approved": false}))
         .unwrap();
-    assert_eq!(state.outcome, Some(json!("no")));
+    assert_eq!(state.outcome().cloned(), Some(json!("no")));
     assert!(state.requests().is_empty());
     assert!(
         graph
@@ -3865,15 +3947,12 @@ fn generic_task_completion_cannot_bypass_request_response_validation() {
     let mut state = graph.checkpoint(&input).unwrap();
     let id = graph.ready_activations(&state)[0].0;
     let saved = serde_json::to_value(&state).unwrap();
-    assert!(
-        graph
-            .complete_activation(&input, &mut state, id, json!({"approved": 7}))
-            .is_err()
-    );
+    assert!(graph.runnable(&state).is_empty());
+    assert!(graph.run(&input, &mut state).is_err());
     assert_eq!(serde_json::to_value(&state).unwrap(), saved);
     assert!(
         graph
-            .complete(&input, &mut state, "review", json!({"approved": true}))
+            .complete_request(&input, &mut state, &id.to_string(), json!({"approved": 7}))
             .is_err()
     );
     assert_eq!(serde_json::to_value(&state).unwrap(), saved);
@@ -3885,7 +3964,7 @@ fn generic_task_completion_cannot_bypass_request_response_validation() {
             json!({"approved": true}),
         )
         .unwrap();
-    assert_eq!(state.outcome, Some(json!("yes")));
+    assert_eq!(state.outcome().cloned(), Some(json!("yes")));
 }
 
 #[test]
@@ -3951,16 +4030,15 @@ fn parallel_and_repeated_requests_have_independent_checkpointed_ids() {
     graph
         .complete_request(&input, &mut state, &second, json!({"approved": false}))
         .unwrap();
-    let mut state: GraphCheckpoint =
-        serde_json::from_value(serde_json::to_value(state).unwrap()).unwrap();
+    let mut state = graph.restore(&state.snapshot().unwrap()).unwrap();
     assert_eq!(state.requests().len(), 1);
     assert_eq!(state.requests()[0].id, first);
-    assert!(state.outcome.is_none());
+    assert!(state.outcome().is_none());
     graph
         .complete_request(&input, &mut state, &first, json!({"approved": true}))
         .unwrap();
     assert_eq!(
-        state.outcome,
+        state.outcome().cloned(),
         Some(json!({"left": {"approved": true}, "right": {"approved": false}}))
     );
 
@@ -3984,24 +4062,13 @@ fn parallel_and_repeated_requests_have_independent_checkpointed_ids() {
     repeated
         .complete_request(&input, &mut state, &first, json!({"approved": true}))
         .unwrap();
-    let task_id = repeated.ready_activations(&state)[0].0;
-    repeated
-        .complete_activation(&input, &mut state, task_id, json!({"approved": true}))
-        .unwrap();
+    let task_id = repeated.runnable(&state)[0].0;
+    repeated.step(&input, &mut state, task_id).unwrap();
     let second = state.requests()[0].id.clone();
     assert_ne!(first, second);
-    assert!(
-        repeated
-            .complete_activation(
-                &input,
-                &mut state,
-                second.parse().unwrap(),
-                json!({"approved": true})
-            )
-            .is_err()
-    );
-    let state: GraphCheckpoint =
-        serde_json::from_value(serde_json::to_value(state).unwrap()).unwrap();
+    assert!(repeated.runnable(&state).is_empty());
+    assert!(repeated.step(&input, &mut state, task_id).is_err());
+    let state = repeated.restore(&state.snapshot().unwrap()).unwrap();
     assert_eq!(state.requests()[0].id, second);
 }
 
@@ -4239,7 +4306,7 @@ async fn nested_parallel_requests_remain_scoped_when_answered_out_of_order() {
             json!({"approved": true}),
         )
         .unwrap();
-    assert!(checkpoint.outcome.is_none());
+    assert!(checkpoint.outcome().is_none());
     let mut checkpoint: GraphCheckpoint =
         serde_json::from_value(serde_json::to_value(checkpoint).unwrap()).unwrap();
     assert_eq!(checkpoint.requests()[0].id, first);
@@ -4255,7 +4322,7 @@ async fn nested_parallel_requests_remain_scoped_when_answered_out_of_order() {
         )
         .unwrap();
     assert_eq!(
-        checkpoint.outcome,
+        checkpoint.outcome().cloned(),
         Some(json!({"left": "no", "right": "yes"}))
     );
     drop(engine);
@@ -4796,7 +4863,7 @@ async fn reply_and_release_commit_in_either_order_without_losing_answer() {
         let mut item = blkit::runtime::Instance::new("job", "test", "1", "review", json!(null));
         let checkpoint = graph.checkpoint(&item.input).unwrap();
         let request_id = checkpoint.requests()[0].id.clone();
-        item.checkpoint = Some(checkpoint.clone());
+        item.checkpoint = Some(checkpoint.snapshot().unwrap());
         store.create(&item).await.unwrap();
         let engine = Engine::new(Registry::new(vec![graph]).unwrap(), store.clone(), 1).unwrap();
         if reply_first {
@@ -4858,7 +4925,7 @@ async fn valid_reply_commits_before_downstream_route_failure() {
         .unwrap()
         .condition = Some(Arc::new(|_, _| Err("downstream route failed".into())));
     let mut item = Instance::new("job", "test", "1", "review", json!(null));
-    item.checkpoint = Some(graph.checkpoint(&item.input).unwrap());
+    item.checkpoint = Some(graph.checkpoint(&item.input).unwrap().snapshot().unwrap());
     let request_id = item.checkpoint.as_ref().unwrap().requests()[0].id.clone();
     store.create(&item).await.unwrap();
     let engine = Engine::new(Registry::new(vec![graph]).unwrap(), store.clone(), 1).unwrap();
@@ -4953,18 +5020,19 @@ async fn final_execution_failure_retires_other_unanswered_request() {
         request_link("other", "done", None),
     ];
     let mut item = Instance::new("job", "test", "1", "review", json!(null));
-    item.checkpoint = Some(graph.checkpoint(&item.input).unwrap());
+    item.checkpoint = Some(graph.checkpoint(&item.input).unwrap().snapshot().unwrap());
     store.create(&item).await.unwrap();
     assert_eq!(store.requests("job").await.unwrap().len(), 2);
+    let live = graph.restore(item.checkpoint.as_ref().unwrap()).unwrap();
     let first = graph
-        .ready_activations(item.checkpoint.as_ref().unwrap())
+        .ready_activations(&live)
         .iter()
         .find(|(_, node)| *node == "review")
         .unwrap()
         .0
         .to_string();
     let other = graph
-        .ready_activations(item.checkpoint.as_ref().unwrap())
+        .ready_activations(&live)
         .iter()
         .find(|(_, node)| *node == "other")
         .unwrap()
@@ -5061,7 +5129,7 @@ async fn local_response_uses_persisted_schema_even_if_compiled_decoder_accepts_m
         panic!("missing request node");
     }
     let mut item = Instance::new("job", "test", "1", "review", json!(null));
-    item.checkpoint = Some(graph.checkpoint(&item.input).unwrap());
+    item.checkpoint = Some(graph.checkpoint(&item.input).unwrap().snapshot().unwrap());
     let request_id = item.checkpoint.as_ref().unwrap().requests()[0].id.clone();
     store.create(&item).await.unwrap();
     let engine = Engine::new(Registry::new(vec![graph]).unwrap(), store.clone(), 1).unwrap();
@@ -5085,7 +5153,7 @@ async fn invalid_and_late_replies_leave_requests_unchanged() {
     let store = LocalStore::open(&path).await.unwrap();
     let graph = request_graph();
     let mut item = Instance::new("job", "test", "1", "review", json!(null));
-    item.checkpoint = Some(graph.checkpoint(&item.input).unwrap());
+    item.checkpoint = Some(graph.checkpoint(&item.input).unwrap().snapshot().unwrap());
     let request_id = item.checkpoint.as_ref().unwrap().requests()[0].id.clone();
     store.create(&item).await.unwrap();
     let engine = Engine::new(Registry::new(vec![graph]).unwrap(), store.clone(), 1).unwrap();
@@ -5249,7 +5317,7 @@ async fn reply_during_clock_wait_remains_durable_without_timer_resume() {
     let mut item = Instance::new("job", "test", "1", "review", json!(null));
     let checkpoint = graph.checkpoint(&item.input).unwrap();
     let request_id = checkpoint.requests()[0].id.clone();
-    item.checkpoint = Some(checkpoint.clone());
+    item.checkpoint = Some(checkpoint.snapshot().unwrap());
     store.create(&item).await.unwrap();
     store.set_wait("job", &checkpoint, 0).await.unwrap();
     let engine = Engine::new(Registry::new(vec![graph]).unwrap(), store.clone(), 1).unwrap();
@@ -5287,7 +5355,7 @@ async fn concurrent_replies_accept_exactly_one_response() {
     let store = LocalStore::open(&path).await.unwrap();
     let graph = request_graph();
     let mut item = Instance::new("job", "test", "1", "review", json!(null));
-    item.checkpoint = Some(graph.checkpoint(&item.input).unwrap());
+    item.checkpoint = Some(graph.checkpoint(&item.input).unwrap().snapshot().unwrap());
     let request_id = item.checkpoint.as_ref().unwrap().requests()[0].id.clone();
     store.create(&item).await.unwrap();
     store
@@ -5348,7 +5416,7 @@ async fn reply_races_with_cancel_and_deadline_in_both_commit_orders() {
             let request_id = checkpoint.requests()[0].id.clone();
             let mut item = Instance::new("job", "test", "1", "review", json!(null));
             item.deadline_at_ms = Some(i64::MAX);
-            item.checkpoint = Some(checkpoint.clone());
+            item.checkpoint = Some(checkpoint.snapshot().unwrap());
             store.create(&item).await.unwrap();
             store.set_input_wait("job", &checkpoint).await.unwrap();
             let engine =
@@ -5430,19 +5498,17 @@ async fn terminal_graph_does_not_expose_or_accept_stale_requests() {
     let _ = std::fs::remove_file(&path);
     let store = LocalStore::open(&path).await.unwrap();
     let mut item = Instance::new("job", "test", "1", "review", input.clone());
-    item.checkpoint = Some(state.clone());
+    item.checkpoint = Some(state.snapshot().unwrap());
     store.create(&item).await.unwrap();
     assert_eq!(store.requests("job").await.unwrap()[0].id, request_id);
     let finish_id = graph
-        .ready_activations(&state)
+        .runnable(&state)
         .iter()
         .find(|(_, name)| *name == "finish")
         .unwrap()
         .0;
-    graph
-        .complete_activation(&input, &mut state, finish_id, json!(0))
-        .unwrap();
-    assert_eq!(state.outcome, Some(json!(0)));
+    graph.step(&input, &mut state, finish_id).unwrap();
+    assert_eq!(state.outcome().cloned(), Some(json!(0)));
     assert!(state.requests().is_empty());
     store.commit_checkpoint("job", &state).await.unwrap();
     drop(store);
@@ -5477,6 +5543,161 @@ fn current_checkpoint_without_requests_still_loads() {
     assert!(restored.requests().is_empty());
 }
 
+fn reject_snapshot(graph: &GraphDefinition, bad: Value) {
+    let snapshot: GraphCheckpoint = serde_json::from_value(bad).unwrap();
+    let before = serde_json::to_value(&snapshot).unwrap();
+    assert!(
+        graph.restore(&snapshot).is_err(),
+        "accepted misplaced state {before}"
+    );
+    assert_eq!(serde_json::to_value(&snapshot).unwrap(), before);
+}
+
+#[test]
+fn restore_verifies_roles_requests_and_activation_ids() {
+    let graph = request_graph();
+    let state = graph.checkpoint(&json!(null)).unwrap();
+    let raw = serde_json::to_value(&state).unwrap();
+    let id = state.requests()[0].id.clone();
+    for (field, replacement) in [
+        ("id", json!(0)),
+        ("id", json!(999)),
+        ("node", json!("start")),
+        ("node", json!("missing")),
+        ("node", json!("done")),
+    ] {
+        let mut bad = raw.clone();
+        bad["ready"][0][field] = replacement;
+        reject_snapshot(&graph, bad);
+    }
+    let mut bad = raw.clone();
+    bad["requests"][&id]["prompt"] = json!("Another question?");
+    reject_snapshot(&graph, bad);
+    let mut bad = raw.clone();
+    bad["requests"][&id]["schema"]["ports"] = json!({});
+    reject_snapshot(&graph, bad);
+    let mut bad = raw.clone();
+    bad["requests"] = json!({});
+    reject_snapshot(&graph, bad);
+    let mut bad = raw.clone();
+    bad["pending"] = bad["ready"].take();
+    bad["ready"] = json!([]);
+    reject_snapshot(&graph, bad);
+    let mut bad = raw.clone();
+    let duplicate = bad["ready"][0].clone();
+    bad["ready"].as_array_mut().unwrap().push(duplicate);
+    reject_snapshot(&graph, bad);
+
+    let graph = wait_graph();
+    let mut bad = serde_json::to_value(graph.checkpoint(&json!(1)).unwrap()).unwrap();
+    bad["waiting"][0]["token"]["node"] = json!("start");
+    reject_snapshot(&graph, bad);
+
+    let graph = task_free_cycle_graph("cycle", "queued");
+    let state = graph.checkpoint(&json!(1)).unwrap();
+    let mut bad = serde_json::to_value(graph.restore(&state.snapshot().unwrap()).unwrap()).unwrap();
+    bad["pending"][0]["node"] = json!("failed");
+    reject_snapshot(&graph, bad);
+}
+
+#[test]
+fn restore_checks_loop_progress_and_terminal_state() {
+    let graph = bounded_loop_graph(false, 2, true);
+    let input = json!(null);
+    let mut state = graph.checkpoint(&input).unwrap();
+    let mut bad = serde_json::to_value(&state).unwrap();
+    bad["ready"][0]["role"]["Loop"]["iterations"] = json!(2);
+    reject_snapshot(&graph, bad);
+    let mut bad = serde_json::to_value(&state).unwrap();
+    bad["finish"] = json!({"Ok": 2});
+    reject_snapshot(&graph, bad);
+    assert_eq!(graph.run(&input, &mut state).unwrap(), json!(2));
+    let completed = state.snapshot().unwrap();
+    assert_eq!(
+        graph.restore(&completed).unwrap().outcome(),
+        Some(&json!(2))
+    );
+    let mut bad = serde_json::to_value(completed).unwrap();
+    bad["finish"] = json!({"Err": {"Error": "absent"}});
+    reject_snapshot(&graph, bad);
+
+    let graph = bounded_loop_graph(false, 1, true);
+    let mut state = graph.checkpoint(&input).unwrap();
+    graph.run(&input, &mut state).unwrap_err();
+    let restored = graph.restore(&state.snapshot().unwrap()).unwrap();
+    assert_eq!(state.terminal(), restored.terminal());
+}
+
+#[test]
+fn restore_rejects_a_different_wait_on_the_same_path() {
+    let mut graph = wait_graph();
+    graph.nodes.push(GraphNode {
+        name: "later",
+        kind: GraphNodeKind::PauseFor(Duration::from_secs(1)),
+    });
+    graph.links[1].source = "later";
+    graph.links.push(request_link("pause", "later", None));
+    let mut bad = serde_json::to_value(graph.checkpoint(&json!(1)).unwrap()).unwrap();
+    bad["waiting"][0]["token"]["node"] = json!("later");
+    reject_snapshot(&graph, bad);
+}
+
+#[test]
+fn restore_checks_membership_of_batches_and_partial_joins() {
+    let graph = multi_graph(true, Arc::new(|item, _| Ok(item.clone())));
+    let input = json!([3, 1, 2]);
+    let mut state = graph.checkpoint(&input).unwrap();
+    let id = graph.runnable(&state)[2].0;
+    graph.step(&input, &mut state, id).unwrap();
+    let valid = state.snapshot().unwrap();
+    let mut restored = graph.restore(&valid).unwrap();
+    assert_eq!(graph.run(&input, &mut restored).unwrap(), input);
+    let raw = serde_json::to_value(valid).unwrap();
+    let mut bad = raw.clone();
+    bad["ready"].as_array_mut().unwrap().pop();
+    reject_snapshot(&graph, bad);
+    let mut bad = raw.clone();
+    bad["multi"]["1"]["parallel"] = json!(false);
+    reject_snapshot(&graph, bad);
+    let mut bad = raw.clone();
+    bad["multi"]["1"]["items"][0] = json!(7);
+    reject_snapshot(&graph, bad);
+    let mut bad = raw.clone();
+    bad["multi"]["1"]["results"]
+        .as_array_mut()
+        .unwrap()
+        .swap(0, 2);
+    reject_snapshot(&graph, bad);
+    let id = graph.runnable(&state)[1].0;
+    graph.step(&input, &mut state, id).unwrap();
+    let mut bad = serde_json::to_value(state).unwrap();
+    bad["multi"]["1"]["results"]
+        .as_array_mut()
+        .unwrap()
+        .swap(1, 2);
+    reject_snapshot(&graph, bad);
+
+    let graph = parallel_named_graph(Arc::new(|_, _| Ok(json!(3))), Arc::new(|_, _| Ok(json!(5))));
+    let mut state = graph.checkpoint(&json!(null)).unwrap();
+    step_named(&graph, &json!(null), &mut state, "b").unwrap();
+    let raw = serde_json::to_value(&state).unwrap();
+    let mut bad = raw.clone();
+    bad["ready"][0]["node"] = json!("b");
+    reject_snapshot(&graph, bad);
+    let mut bad = raw.clone();
+    bad["selected"]["fork#1"] = json!([1]);
+    reject_snapshot(&graph, bad);
+    let mut bad = raw.clone();
+    bad["selected"]["fork#999"] = json!([1, 2]);
+    let parts = bad["route_progress"]["both#1"].take();
+    bad["route_progress"]
+        .as_object_mut()
+        .unwrap()
+        .remove("both#1");
+    bad["route_progress"]["both#999"] = parts;
+    reject_snapshot(&graph, bad);
+}
+
 #[test]
 fn typed_checkpoint_requires_current_format_and_matching_process() {
     let graph = wait_graph();
@@ -5507,7 +5728,9 @@ fn typed_checkpoint_requires_current_format_and_matching_process() {
 
 #[tokio::test]
 async fn committed_successor_uses_live_fields_until_restart() {
-    use blkit::compiled_graph::{GraphData, GraphDefinition, GraphLink, GraphNodeKind, Payload};
+    use blkit::compiled_graph::{
+        End, GraphData, GraphDefinition, GraphLink, GraphNodeKind, Item, Part, Payload,
+    };
 
     struct Numbers;
 
@@ -5522,6 +5745,7 @@ async fn committed_successor_uses_live_fields_until_restart() {
 
     impl GraphData for Numbers {
         type Value = u32;
+        type Output<R> = u32;
         type Fields = Fields;
 
         fn put(fields: &mut Fields, node: &str, value: u32) -> Result<(), String> {
@@ -5540,22 +5764,29 @@ async fn committed_successor_uses_live_fields_until_restart() {
         fn intersect(_: &mut Fields, _: &Fields) {
             unreachable!()
         }
-        fn join(_: &str, _: &str, _: Vec<(Option<&str>, u32)>) -> Result<u32, String> {
+        fn join(_: &str, _: &str, _: Vec<(Option<&str>, Part<u32>)>) -> Result<u32, String> {
             unreachable!()
         }
-        fn batch(_: &str, _: Vec<u32>) -> Result<u32, String> {
+        fn batch(_: &str, _: Vec<Item<u32>>) -> Result<u32, String> {
             unreachable!()
         }
-        fn child_result(_: &str, _: u32) -> Result<u32, String> {
+        fn child_result(_: &str, _: End<u32>) -> Result<u32, String> {
             unreachable!()
         }
-        fn restore_fields(_: &mut Fields) -> Result<(), String> {
+        fn has_field(fields: &Fields, node: &str, _: bool) -> bool {
+            match node {
+                "first" => fields.first.is_some(),
+                "second" => fields.second.is_some(),
+                _ => false,
+            }
+        }
+        fn restore_fields(_: &mut Fields, _: &dyn Fn(&str, bool) -> bool) -> Result<(), String> {
             Ok(())
         }
         fn restore_value(_: Payload<'_>, _: &mut u32) -> Result<(), String> {
             Ok(())
         }
-        fn result(value: &u32) -> Result<Value, String> {
+        fn result(End(value): End<&u32>) -> Result<Value, String> {
             Ok(json!(value))
         }
     }
@@ -5609,7 +5840,8 @@ async fn committed_successor_uses_live_fields_until_restart() {
         ],
     };
     let mut state = graph.checkpoint(&json!(1)).unwrap();
-    graph.complete(&1, &mut state, "first", 2).unwrap();
+    let first = graph.runnable(&state)[0].0;
+    graph.step(&1, &mut state, first).unwrap();
     let mut restored = graph.restore(&state.snapshot().unwrap()).unwrap();
     assert_eq!(graph.ready(&restored), ["second"]);
     assert_eq!(graph.run(&json!(1), &mut restored).unwrap(), json!(2));
@@ -5636,4 +5868,128 @@ async fn committed_successor_uses_live_fields_until_restart() {
     .unwrap();
     drop(engine);
     std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn restore_rejects_a_second_owner_for_completed_work() {
+    let graph = multi_graph(true, Arc::new(|item, _| Ok(item.clone())));
+    let input = json!([3, 1, 2]);
+    let mut state = graph.checkpoint(&input).unwrap();
+    for index in [2, 1] {
+        let id = graph.runnable(&state)[index].0;
+        graph.step(&input, &mut state, id).unwrap();
+    }
+    let raw = serde_json::to_value(state).unwrap();
+    let mut bad = raw.clone();
+    // Keep both slots' own coordinates, but reuse one valid history entry.
+    for field in ["activation", "value"] {
+        bad["multi"]["1"]["results"][2][field] = raw["multi"]["1"]["results"][1][field].clone();
+    }
+    reject_snapshot(&graph, bad);
+
+    let mut bad = raw.clone();
+    // Reversing both the value and its matching history ID must also fail.
+    for field in ["activation", "value"] {
+        bad["multi"]["1"]["results"][2][field] = raw["multi"]["1"]["results"][1][field].clone();
+        bad["multi"]["1"]["results"][1][field] = raw["multi"]["1"]["results"][2][field].clone();
+    }
+    reject_snapshot(&graph, bad);
+}
+
+#[test]
+fn restore_rejects_a_branch_that_is_both_joined_and_runnable() {
+    let graph = parallel_named_graph(Arc::new(|_, _| Ok(json!(3))), Arc::new(|_, _| Ok(json!(5))));
+    let mut state = graph.checkpoint(&json!(null)).unwrap();
+    let before = serde_json::to_value(&state).unwrap();
+    let mut extra = before["ready"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["node"] == "b")
+        .unwrap()
+        .clone();
+    step_named(&graph, &json!(null), &mut state, "b").unwrap();
+    let mut bad = serde_json::to_value(state).unwrap();
+    extra["id"] = bad["next_activation_id"].clone();
+    bad["next_activation_id"] = json!(bad["next_activation_id"].as_u64().unwrap() + 1);
+    bad["ready"].as_array_mut().unwrap().push(extra);
+    reject_snapshot(&graph, bad);
+}
+
+#[test]
+fn restore_rejects_duplicate_direct_branch_owners() {
+    let graph = parallel_named_graph(Arc::new(|_, _| Ok(json!(3))), Arc::new(|_, _| Ok(json!(5))));
+    let mut bad = serde_json::to_value(graph.checkpoint(&json!(null)).unwrap()).unwrap();
+    let mut extra = bad["ready"][0].clone();
+    extra["id"] = bad["next_activation_id"].clone();
+    bad["next_activation_id"] = json!(bad["next_activation_id"].as_u64().unwrap() + 1);
+    bad["ready"].as_array_mut().unwrap().push(extra);
+    reject_snapshot(&graph, bad);
+}
+
+#[test]
+fn restore_checks_loop_continuations_and_initial_results() {
+    for before in [false, true] {
+        let graph = bounded_loop_graph(before, 2, true);
+        let mut state = graph.checkpoint(&Value::Null).unwrap();
+        if !before {
+            let id = graph.runnable(&state)[0].0;
+            graph.step(&Value::Null, &mut state, id).unwrap();
+        }
+        let mut bad = serde_json::to_value(state).unwrap();
+        bad["pending"] = bad["ready"].take();
+        bad["ready"] = json!([]);
+        bad["pending"][0]["role"] = json!("Continuation");
+        if before {
+            bad["pending"][0]["values"] = json!({});
+        }
+        reject_snapshot(&graph, bad);
+    }
+}
+
+#[test]
+fn step_and_work_respect_elapsed_loop_bounds() {
+    struct Repeat;
+    impl From<Repeat> for Value {
+        fn from(_: Repeat) -> Self {
+            unreachable!()
+        }
+    }
+    impl blkit::compiled_graph::Producer<Fixture> for Repeat {
+        const NODE: &'static str = "repeat";
+    }
+    let mut graph = bounded_loop_graph(false, 2, false);
+    if let GraphNodeKind::TaskLoop(_, policy) = &mut graph.nodes[1].kind {
+        policy.max_duration = Some(Duration::from_millis(50));
+    }
+    let mut state = graph.checkpoint(&Value::Null).unwrap();
+    let mut later = graph.checkpoint(&Value::Null).unwrap();
+    let id = graph.runnable(&state)[0].0;
+    let result = graph
+        .work::<Repeat>(&Value::Null, &later, id)
+        .unwrap()
+        .execute()
+        .unwrap();
+    std::thread::sleep(Duration::from_millis(60));
+    assert!(graph.work::<Repeat>(&Value::Null, &state, id).is_err());
+    assert!(graph.step(&Value::Null, &mut state, id).is_err());
+    assert!(graph.commit(&mut later, result).is_err());
+    for live in [state, later] {
+        assert_eq!(
+            live.terminal(),
+            Some(&GraphTerminal::Error("task-iteration-limit".into()))
+        );
+        assert!(live.completed.is_empty());
+    }
+}
+
+#[test]
+fn restore_requires_split_ancestry() {
+    let graph = parallel_named_graph(Arc::new(|_, _| Ok(json!(3))), Arc::new(|_, _| Ok(json!(5))));
+    let mut bad = serde_json::to_value(graph.checkpoint(&json!(null)).unwrap()).unwrap();
+    bad["selected"] = json!({});
+    for token in bad["ready"].as_array_mut().unwrap() {
+        token["path"] = json!([]);
+    }
+    reject_snapshot(&graph, bad);
 }

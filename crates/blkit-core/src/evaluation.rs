@@ -1,18 +1,14 @@
 use std::{future::Future, pin::Pin, sync::Arc};
 
-use crate::compiled_graph::GraphData;
+use crate::compiled_graph::{GraphData, Task};
 
 pub type Evaluate<D, R = <D as GraphData>::Value> = Arc<
     dyn Fn(&<D as GraphData>::Value, &<D as GraphData>::Fields) -> Result<R, String> + Send + Sync,
 >;
-pub type AsyncEvaluate<D> = Arc<
-    dyn Fn(
-            <D as GraphData>::Value,
-            <D as GraphData>::Fields,
-        ) -> Pin<Box<dyn Future<Output = Result<<D as GraphData>::Value, String>> + Send>>
-        + Send
-        + Sync,
->;
+type TaskFuture<D> =
+    Pin<Box<dyn Future<Output = Result<<D as GraphData>::Output<Task>, String>> + Send>>;
+pub type AsyncEvaluate<D> =
+    Arc<dyn Fn(<D as GraphData>::Value, <D as GraphData>::Fields) -> TaskFuture<D> + Send + Sync>;
 pub type Cancel = Arc<dyn Fn() + Send + Sync>;
 
 pub fn next_retry_at(

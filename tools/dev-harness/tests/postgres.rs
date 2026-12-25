@@ -828,6 +828,7 @@ async fn distributed_takeover_resumes_uncommitted_multi_instance_item() {
     let visits = Arc::new(std::sync::Mutex::new(Vec::new()));
     let entered = Arc::new(AtomicBool::new(false));
     let release = Arc::new(AtomicBool::new(false));
+    let _release_on_drop = ReleaseOnDrop(&release, &release);
     let slow: Evaluate = {
         let (visits, entered, release) = (visits.clone(), entered.clone(), release.clone());
         Arc::new(move |item, _| {
@@ -868,9 +869,12 @@ async fn distributed_takeover_resumes_uncommitted_multi_instance_item() {
             let item = control.status(&id).await.unwrap().unwrap();
             let checkpoint = serde_json::to_value(item.instance.checkpoint).unwrap();
             if entered.load(Ordering::SeqCst)
-                && checkpoint["multi"]
-                    .as_object()
-                    .is_some_and(|batches| batches.values().any(|batch| batch["results"][0] == 1))
+                && checkpoint["multi"].as_object().is_some_and(|batches| {
+                    batches.values().any(|batch| {
+                        let slot = &batch["results"][0];
+                        slot["index"] == 0 && slot["value"] == 1
+                    })
+                })
             {
                 break;
             }
@@ -2724,7 +2728,7 @@ async fn worker_advertises_linked_identity_and_runs_multiple_instances_under_bou
             "decide",
             json!(value),
         );
-        item.checkpoint = Some(graph.checkpoint(&item.input).unwrap());
+        item.checkpoint = Some(graph.checkpoint(&item.input).unwrap().snapshot().unwrap());
         store.create(&item).await.unwrap();
     }
     let worker = DistributedWorker::new(store.clone(), "worker-1", vec![graph], 2, 1000).unwrap();
@@ -2845,7 +2849,7 @@ async fn worker_execution_error_releases_claim_for_retry_without_losing_checkpoi
         ],
     };
     let mut item = Instance::new("job", "orders", "1.0", "decide", json!(null));
-    item.checkpoint = Some(graph.checkpoint(&item.input).unwrap());
+    item.checkpoint = Some(graph.checkpoint(&item.input).unwrap().snapshot().unwrap());
     store.create(&item).await.unwrap();
     let worker = DistributedWorker::new(store.clone(), "w1", vec![graph], 1, 1000).unwrap();
     worker.advertise().await.unwrap();
@@ -2946,14 +2950,8 @@ async fn generated_typed_table_handoff_preserves_committed_rows_without_replayin
         .accept_response(&id, &request.id, &json!({"extra":extra,"approve":true}))
         .await
         .unwrap();
-    let mut graph = table_handoff::named_graph_definitions();
-    let parent = graph.iter_mut().find(|g| g.name == "parent").unwrap();
-    parent
-        .nodes
-        .iter_mut()
-        .find(|node| node.name == "produce")
-        .unwrap()
-        .kind = GraphNodeKind::Task(Arc::new(|_, _| Err("producer replayed".into())));
+    table_handoff::REJECT_REPLAY.store(true, std::sync::atomic::Ordering::SeqCst);
+    let graph = table_handoff::named_graph_definitions();
     let next = DistributedWorker::new(store.clone(), "consumer", graph, 1, 5000).unwrap();
     next.advertise().await.unwrap();
     assert_eq!(next.run_once().await.unwrap(), 1);
@@ -3188,7 +3186,7 @@ async fn distributed_subprocess_retry_and_wait_handoff_share_one_parent_claim() 
     };
     let parent = subprocess_parent_graph();
     let mut item = Instance::new("job", "orders", "1.0", "parent", json!(4));
-    item.checkpoint = Some(parent.checkpoint(&item.input).unwrap());
+    item.checkpoint = Some(parent.checkpoint(&item.input).unwrap().snapshot().unwrap());
     store.create(&item).await.unwrap();
     let first =
         DistributedWorker::new(store.clone(), "first", vec![parent, child_graph()], 1, 5000)
@@ -3360,7 +3358,7 @@ async fn distributed_parent_cancellation_signals_parallel_children() {
         ],
     };
     let mut item = Instance::new("job", "orders", "1.0", "parent", json!(4));
-    item.checkpoint = Some(parent.checkpoint(&item.input).unwrap());
+    item.checkpoint = Some(parent.checkpoint(&item.input).unwrap().snapshot().unwrap());
     store.create(&item).await.unwrap();
     let worker =
         DistributedWorker::new(store.clone(), "worker", vec![parent, child], 2, 5000).unwrap();
@@ -3485,7 +3483,7 @@ async fn distributed_worker_refills_while_slow_claim_is_active() {
     for id in 0..3 {
         let mut item = Instance::new(&id.to_string(), "orders", "1.0", "decide", json!(id));
         item.created_at = id + 1;
-        item.checkpoint = Some(graph.checkpoint(&item.input).unwrap());
+        item.checkpoint = Some(graph.checkpoint(&item.input).unwrap().snapshot().unwrap());
         store.create(&item).await.unwrap();
     }
     let worker = DistributedWorker::new(store.clone(), "refill", vec![graph], 2, 5000).unwrap();
@@ -3545,10 +3543,10 @@ async fn distributed_worker_claims_late_work_after_capacity_frees() {
     for id in 0..2 {
         let mut item = Instance::new(&id.to_string(), "orders", "1.0", "decide", json!(id));
         item.created_at = id + 1;
-        item.checkpoint = Some(graph.checkpoint(&item.input).unwrap());
+        item.checkpoint = Some(graph.checkpoint(&item.input).unwrap().snapshot().unwrap());
         store.create(&item).await.unwrap();
     }
-    let late_checkpoint = graph.checkpoint(&json!(2)).unwrap();
+    let late_checkpoint = graph.checkpoint(&json!(2)).unwrap().snapshot().unwrap();
     let worker = DistributedWorker::new(store.clone(), "late", vec![graph], 2, 5000).unwrap();
     worker.advertise().await.unwrap();
     let running = tokio::spawn(async move { worker.run_once().await.unwrap() });
@@ -3628,7 +3626,7 @@ async fn distributed_worker_refill_respects_active_and_task_limit() {
     for id in 0..4 {
         let mut item = Instance::new(&id.to_string(), "orders", "1.0", "decide", json!(id));
         item.created_at = id + 1;
-        item.checkpoint = Some(graph.checkpoint(&item.input).unwrap());
+        item.checkpoint = Some(graph.checkpoint(&item.input).unwrap().snapshot().unwrap());
         store.create(&item).await.unwrap();
     }
     let worker = DistributedWorker::new(store.clone(), "limited", vec![graph], 2, 5000).unwrap();
@@ -3732,10 +3730,10 @@ async fn distributed_worker_defers_refill_error_until_active_claim_finishes() {
     for (id, input) in [("slow", 0), ("fast", 1)] {
         let mut item = Instance::new(id, "orders", "1.0", "decide", json!(input));
         item.created_at = input + 1;
-        item.checkpoint = Some(graph.checkpoint(&item.input).unwrap());
+        item.checkpoint = Some(graph.checkpoint(&item.input).unwrap().snapshot().unwrap());
         store.create(&item).await.unwrap();
     }
-    let invalid_checkpoint = graph.checkpoint(&json!(1)).unwrap();
+    let invalid_checkpoint = graph.checkpoint(&json!(1)).unwrap().snapshot().unwrap();
     let worker =
         DistributedWorker::new(store.clone(), "refill-error", vec![graph], 2, 5000).unwrap();
     worker.advertise().await.unwrap();
@@ -3854,10 +3852,10 @@ async fn distributed_worker_resumes_due_wait_during_sustained_refills() {
         let input = if id == 0 { json!("slow") } else { json!(id) };
         let mut item = Instance::new(&format!("job-{id:02}"), "orders", "1.0", "decide", input);
         item.created_at = id + 1;
-        item.checkpoint = Some(graph.checkpoint(&item.input).unwrap());
+        item.checkpoint = Some(graph.checkpoint(&item.input).unwrap().snapshot().unwrap());
         store.create(&item).await.unwrap();
     }
-    let due_checkpoint = graph.checkpoint(&json!("due")).unwrap();
+    let due_checkpoint = graph.checkpoint(&json!("due")).unwrap().snapshot().unwrap();
     let worker = DistributedWorker::new(store.clone(), "maintain", vec![graph], 2, 1500).unwrap();
     worker.advertise().await.unwrap();
     let running = tokio::spawn(async move { worker.run_once().await.unwrap() });
@@ -3993,7 +3991,7 @@ async fn distributed_worker_refill_does_not_burst_or_poll_on_heartbeat() {
     for id in 0..2 {
         let mut item = Instance::new(&id.to_string(), "orders", "1.0", "decide", json!(id));
         item.created_at = id + 1;
-        item.checkpoint = Some(graph.checkpoint(&item.input).unwrap());
+        item.checkpoint = Some(graph.checkpoint(&item.input).unwrap().snapshot().unwrap());
         store.create(&item).await.unwrap();
     }
     let worker = DistributedWorker::new(store.clone(), "cadence", vec![graph], 2, 180).unwrap();
@@ -4097,7 +4095,7 @@ async fn draining_worker_finishes_owned_work_but_does_not_claim_old_version_back
     ] {
         let mut item = Instance::new(id, "orders", version, "decide", json!(null));
         item.created_at = if id == "old-running" { 1 } else { 2 };
-        item.checkpoint = Some(graph.checkpoint(&item.input).unwrap());
+        item.checkpoint = Some(graph.checkpoint(&item.input).unwrap().snapshot().unwrap());
         store.create(&item).await.unwrap();
     }
     let old_worker = DistributedWorker::new(store.clone(), "old", vec![old], 1, 900).unwrap();
@@ -4192,7 +4190,13 @@ async fn draining_worker_does_not_refill_freed_slot_after_committed_drain() {
     for id in 0..3 {
         let mut item = Instance::new(&id.to_string(), "orders", "1.0", "decide", json!(id));
         item.created_at = id + 1;
-        item.checkpoint = Some(old_graph.checkpoint(&item.input).unwrap());
+        item.checkpoint = Some(
+            old_graph
+                .checkpoint(&item.input)
+                .unwrap()
+                .snapshot()
+                .unwrap(),
+        );
         store.create(&item).await.unwrap();
     }
     let old = DistributedWorker::new(store.clone(), "draining", vec![old_graph], 2, 900).unwrap();
@@ -4317,7 +4321,7 @@ async fn retry_released_while_draining_goes_to_another_capable_worker() {
     let graph1 = versioned_graph("1.0", task.clone(), Some(policy.clone()));
     let graph2 = versioned_graph("1.0", task, Some(policy));
     let mut item = Instance::new("job", "orders", "1.0", "decide", json!(null));
-    item.checkpoint = Some(graph1.checkpoint(&item.input).unwrap());
+    item.checkpoint = Some(graph1.checkpoint(&item.input).unwrap().snapshot().unwrap());
     store.create(&item).await.unwrap();
     let first = DistributedWorker::new(store.clone(), "draining", vec![graph1], 1, 500).unwrap();
     let second = DistributedWorker::new(store.clone(), "capable", vec![graph2], 1, 500).unwrap();
@@ -4852,7 +4856,7 @@ async fn second_worker_process_resumes_c_after_owner_killed_without_replaying_b(
             .unwrap();
     let graph = crash_test_graph(dir.join("b.log"), dir.join("c.started"), dir.join("hold"));
     let mut item = Instance::new("crash-job", "orders", "1.0", "parallel", json!(null));
-    item.checkpoint = Some(graph.checkpoint(&item.input).unwrap());
+    item.checkpoint = Some(graph.checkpoint(&item.input).unwrap().snapshot().unwrap());
     store.create(&item).await.unwrap();
     let spawn = |id: &str| {
         let mut command = Command::new(std::env::current_exe().unwrap());
@@ -4985,7 +4989,7 @@ async fn distributed_api_reconciles_expired_claims_without_a_live_worker() {
         .await
         .unwrap();
     let mut item = Instance::new("job", "orders", "1.0", "decide", json!(7));
-    item.checkpoint = Some(graph.checkpoint(&item.input).unwrap());
+    item.checkpoint = Some(graph.checkpoint(&item.input).unwrap().snapshot().unwrap());
     store
         .create_with_policy(&item, graph.retry.as_ref())
         .await
@@ -5032,7 +5036,7 @@ async fn malformed_claim_does_not_stop_worker_or_abandon_other_instances() {
     store.create(&bad).await.unwrap();
     let mut good = Instance::new("b-good", "orders", "1.0", "decide", json!(2));
     good.created_at = 2;
-    good.checkpoint = Some(graph.checkpoint(&good.input).unwrap());
+    good.checkpoint = Some(graph.checkpoint(&good.input).unwrap().snapshot().unwrap());
     store.create(&good).await.unwrap();
     let worker = DistributedWorker::new(store.clone(), "worker", vec![graph], 2, 300).unwrap();
     worker.advertise().await.unwrap();
@@ -5107,7 +5111,7 @@ async fn expired_lease_signals_inflight_hook_without_stopping_other_instances() 
     );
     for (id, input) in [("lost", json!(1)), ("healthy", json!(2))] {
         let mut item = Instance::new(id, "orders", "1.0", "decide", input);
-        item.checkpoint = Some(graph.checkpoint(&item.input).unwrap());
+        item.checkpoint = Some(graph.checkpoint(&item.input).unwrap().snapshot().unwrap());
         store.create(&item).await.unwrap();
     }
     let worker = DistributedWorker::new(store.clone(), "worker", vec![graph], 2, 5000).unwrap();
@@ -5346,7 +5350,11 @@ async fn postgres_request_notifications_target_only_live_interested_replicas() {
     let (_listen_a, mut a) = listen_hints(&url, "replica_a").await;
     let (_listen_b, mut b) = listen_hints(&url, "replica_b").await;
     let (_listen_c, mut c) = listen_hints(&url, "replica_c").await;
-    let checkpoint = input_wait_graph().checkpoint(&json!(null)).unwrap();
+    let checkpoint = input_wait_graph()
+        .checkpoint(&json!(null))
+        .unwrap()
+        .snapshot()
+        .unwrap();
     let request_id = checkpoint.requests()[0].id.clone();
     store
         .create(&Instance::new(
@@ -5430,7 +5438,11 @@ async fn postgres_retired_request_and_completed_instance_notify_only_interested_
     let (_listen_a, mut a) = listen_hints(&url, "replica_a").await;
     let (_listen_b, mut b) = listen_hints(&url, "replica_b").await;
     let (_listen_c, mut c) = listen_hints(&url, "replica_c").await;
-    let checkpoint = input_wait_graph().checkpoint(&json!(null)).unwrap();
+    let checkpoint = input_wait_graph()
+        .checkpoint(&json!(null))
+        .unwrap()
+        .snapshot()
+        .unwrap();
     let mut instance = Instance::new("watched", "input", "1", "review", json!(null));
     instance.checkpoint = Some(checkpoint.clone());
     store.create(&instance).await.unwrap();
@@ -6533,7 +6545,7 @@ async fn postgres_request_transition_fanout_load_check() {
         .get(0);
     let mut graph = input_wait_graph();
     graph.deadline = None;
-    let checkpoint = graph.checkpoint(&json!(null)).unwrap();
+    let checkpoint = graph.checkpoint(&json!(null)).unwrap().snapshot().unwrap();
     let request_id = checkpoint.requests()[0].id.clone();
     for prefix in ["watched", "unwatched"] {
         for i in 0..N {
@@ -7521,7 +7533,13 @@ async fn postgres_request_checkpoint_write_rolls_back_when_request_insert_fails(
     tokio::spawn(async move { connection.await.unwrap() });
     db.batch_execute("CREATE FUNCTION reject_request() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'request unavailable'; END $$; CREATE TRIGGER reject_request BEFORE INSERT ON input_requests FOR EACH ROW EXECUTE FUNCTION reject_request()") .await.unwrap();
     let mut instance = Instance::new("job", "input", "1", "review", json!(null));
-    instance.checkpoint = Some(input_wait_graph().checkpoint(&json!(null)).unwrap());
+    instance.checkpoint = Some(
+        input_wait_graph()
+            .checkpoint(&json!(null))
+            .unwrap()
+            .snapshot()
+            .unwrap(),
+    );
     assert_eq!(instance.checkpoint.as_ref().unwrap().requests().len(), 1);
     assert!(store.create(&instance).await.is_err());
     assert!(
@@ -7560,7 +7578,13 @@ async fn postgres_reply_racing_claim_release_cannot_strand_pending_response() {
         .await
         .unwrap();
     let mut instance = Instance::new("job", "input", "1", "review", json!(null));
-    instance.checkpoint = Some(input_wait_graph().checkpoint(&json!(null)).unwrap());
+    instance.checkpoint = Some(
+        input_wait_graph()
+            .checkpoint(&json!(null))
+            .unwrap()
+            .snapshot()
+            .unwrap(),
+    );
     let request_id = instance.checkpoint.as_ref().unwrap().requests()[0]
         .id
         .clone();
@@ -7615,7 +7639,11 @@ async fn postgres_owned_request_checkpoint_rolls_back_on_request_write_failure()
     let (db, connection) = tokio_postgres::connect(&url, NoTls).await.unwrap();
     tokio::spawn(async move { connection.await.unwrap() });
     db.batch_execute("CREATE FUNCTION reject_request() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'request unavailable'; END $$; CREATE TRIGGER reject_request BEFORE INSERT ON input_requests FOR EACH ROW EXECUTE FUNCTION reject_request()") .await.unwrap();
-    let checkpoint = input_wait_graph().checkpoint(&json!(null)).unwrap();
+    let checkpoint = input_wait_graph()
+        .checkpoint(&json!(null))
+        .unwrap()
+        .snapshot()
+        .unwrap();
     assert!(
         store
             .commit_checkpoint("job", "owner", claim.generation, &checkpoint)
@@ -7886,10 +7914,11 @@ async fn distributed_reply_before_timer_release_prevents_unclaimable_wait() {
         .await
         .unwrap();
     let mut instance = Instance::new("job", "input", "1", "timer", json!(null));
-    instance.checkpoint = Some(graph.checkpoint(&json!(null)).unwrap());
-    let checkpoint = instance.checkpoint.clone().unwrap();
+    let live = graph.checkpoint(&json!(null)).unwrap();
+    let wake = graph.waiting_until(&live).unwrap();
+    let checkpoint = live.snapshot().unwrap();
     assert_eq!(checkpoint.requests().len(), 1);
-    let wake = graph.waiting_until(&checkpoint).unwrap();
+    instance.checkpoint = Some(checkpoint.clone());
     store.create(&instance).await.unwrap();
     let owner = store.claim("owner", 1, 5000).await.unwrap().pop().unwrap();
     store
@@ -7932,7 +7961,11 @@ async fn postgres_get_never_mixes_pre_reply_status_with_post_reply_requests() {
             .unwrap();
     let mut instance = Instance::new("job", "input", "1", "review", json!(null));
     instance.status = "waiting-for-input".into();
-    let mut checkpoint = input_wait_graph().checkpoint(&json!(null)).unwrap();
+    let mut checkpoint = input_wait_graph()
+        .checkpoint(&json!(null))
+        .unwrap()
+        .snapshot()
+        .unwrap();
     let request_id = checkpoint.requests()[0].id.clone();
     // Make the first row slow to transfer/deserialize so a reply can commit before the request read.
     checkpoint

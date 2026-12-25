@@ -101,7 +101,7 @@ fn emit_source_graph(
         &format!("Start_{}", start.name),
         true,
     );
-    out.push_str(&format!("::blkit_core::compiled_graph::GraphDefinition::<__BlData> {{ namespace: NAMESPACE, version: VERSION, name: {process_name:?}, retry: {retry}, deadline: {deadline}, decode_input: ::std::boxed::Box::new(|value| {{ {decode} }}), nodes: vec![\n"));
+    out.push_str(&format!("::blkit_core::compiled_graph::CompiledGraph::new(::blkit_core::compiled_graph::GraphDefinition::<__BlData> {{ namespace: NAMESPACE, version: VERSION, name: {process_name:?}, retry: {retry}, deadline: {deadline}, decode_input: ::std::boxed::Box::new(|value| {{ {decode} }}), nodes: vec![\n"));
     let mut emitted = std::collections::HashSet::new();
     for name in std::iter::once(&start.name).chain(graph.flows.iter().map(|(_, target)| target)) {
         if !emitted.insert(name.as_str()) {
@@ -139,7 +139,7 @@ fn emit_source_graph(
                     let check = check_record_fields(inputs, program, "true");
                     let mutable = if check.is_empty() { "" } else { "mut " };
                     format!(
-                        "::blkit_core::compiled_graph::GraphNodeKind::Subprocess {{ process: {child:?}, input: ::std::sync::Arc::new(|source: &__BlValue, values: &__BlFields| {{ let {mutable}value = __BlStart_{start} {{ {fields} }}; {check} ::std::result::Result::Ok(__BlValue::Start_{start}(value)) }}) }}"
+                        "::blkit_core::compiled_graph::GraphNodeKind::Subprocess {{ process: {child:?}, input: ::std::sync::Arc::new(|source: &__BlValue, values: &__BlFields| {{ let {mutable}value = __BlStart_{start} {{ {fields} }}; {check} ::std::result::Result::Ok(__BlPort::new(__BlValue::Start_{start}(value))) }}) }}"
                     )
                 }
                 PeerKind::InputRequest { prompt, outputs } => {
@@ -152,7 +152,7 @@ fn emit_source_graph(
                     );
                     let schema = request_schema(outputs, program);
                     format!(
-                        "::blkit_core::compiled_graph::GraphNodeKind::InputRequest {{ prompt: {prompt:?}, schema: {schema}, decode_response: ::std::boxed::Box::new(|value| {{ {decode} }}) }}"
+                        "::blkit_core::compiled_graph::GraphNodeKind::InputRequest {{ prompt: {prompt:?}, schema: {schema}, decode_response: ::std::boxed::Box::new(|value| {{ (|| -> ::std::result::Result<__BlValue,String> {{ {decode} }})().map(__BlPort::new) }}) }}"
                     )
                 }
                 PeerKind::Start { .. } => return Err("multiple start events".into()),
@@ -163,6 +163,8 @@ fn emit_source_graph(
                 .iter()
                 .find(|task| task.name == *name)
                 .ok_or_else(|| format!("unknown decision task: {name}"))?;
+            let producer =
+                format!("<__BlTask_{name} as ::blkit_core::compiled_graph::Producer<__BlData>>");
             if let Some(multi) = graph
                 .multi_instances
                 .iter()
@@ -173,7 +175,7 @@ fn emit_source_graph(
                     format!("({expr}).into_iter().map(__BlValue::Item_{name}).collect()")
                 })?;
                 format!(
-                    "::blkit_core::compiled_graph::GraphNodeKind::MultiInstance {{ task: ::std::sync::Arc::new(|item, _| {{ let __BlValue::Item_{name}(value)=item else {{return ::std::result::Result::Err(\"invalid batch item for {name}\".into())}}; ::std::result::Result::Ok(__BlValue::Node_{name}(self::{name}(value.clone())?)) }}), items: {items}, parallel: {} }}",
+                    "::blkit_core::compiled_graph::GraphNodeKind::MultiInstance {{ task: {producer}::bind(::std::sync::Arc::new(|item, _| {{ let __BlValue::Item_{name}(value)=item else {{return ::std::result::Result::Err(\"invalid batch item for {name}\".into())}}; ::std::result::Result::Ok(__BlTask_{name}(self::{name}(value.clone())?)) }})), items: {items}, parallel: {} }}",
                     multi.parallel
                 )
             } else {
@@ -186,7 +188,7 @@ fn emit_source_graph(
                     args.push(variable);
                 }
                 let call = format!(
-                    "::std::sync::Arc::new(|source: &__BlValue, values: &__BlFields| {{ {bindings} ::std::result::Result::Ok(__BlValue::Node_{name}(self::{}({})?)) }})",
+                    "{producer}::bind(::std::sync::Arc::new(|source: &__BlValue, values: &__BlFields| {{ {bindings} ::std::result::Result::Ok(__BlTask_{name}(self::{}({})?)) }}))",
                     decision.name,
                     args.join(", ")
                 );
@@ -203,7 +205,7 @@ fn emit_source_graph(
                         .as_ref()
                         .map(|expr| {
                             route_closure(expr, graph, program, &decision.outputs[0].1, |expr| {
-                                format!("__BlValue::Node_{name}({expr})")
+                                format!("__BlPort::new(__BlValue::Node_{name}({expr}))")
                             })
                             .map(|closure| format!("::std::option::Option::Some({closure})"))
                         })
@@ -245,7 +247,7 @@ fn emit_source_graph(
                     format!("__BlEnd_{process_name} {{ {fields} }}")
                 };
                 format!(
-                    "::std::option::Option::Some(::std::sync::Arc::new(|source: &__BlValue, values: &__BlFields| {{ ::std::result::Result::Ok(__BlValue::End_{process_name}({expression})) }}))"
+                    "::std::option::Option::Some(::std::sync::Arc::new(|source: &__BlValue, values: &__BlFields| {{ ::std::result::Result::Ok(__BlPort::end(__BlPort::new(__BlValue::End_{process_name}({expression})))) }}))"
                 )
             } else if let PeerKind::Join { inputs, .. } = &peer.kind {
                 let binding = graph
@@ -262,7 +264,7 @@ fn emit_source_graph(
                     .position(|(name, _)| name == &binding.input)
                     .ok_or("unknown join input")?;
                 format!(
-                    "::std::option::Option::Some(::std::sync::Arc::new(|source: &__BlValue, values: &__BlFields| {{ ::std::result::Result::Ok(__BlValue::Part_{index}_{target}({expression})) }}))"
+                    "::std::option::Option::Some(::std::sync::Arc::new(|source: &__BlValue, values: &__BlFields| {{ ::std::result::Result::Ok(__BlPort::branch(__BlPort::new(__BlValue::Part_{index}_{target}({expression})))) }}))"
                 )
             } else {
                 "::std::option::Option::None".into()
@@ -292,7 +294,7 @@ fn emit_source_graph(
         let label = route.and_then(|route| route.outcome.as_deref().or(route.label.as_deref()));
         out.push_str(&format!("::blkit_core::compiled_graph::GraphLink {{ source: {source:?}, target: {target:?}, value: {value}, condition: {condition}, fallback: {fallback}, label: {label:?} }},\n"));
     }
-    out.push_str("] },\n");
+    out.push_str("] }),\n");
     Ok(())
 }
 
@@ -472,6 +474,7 @@ fn route_closure(
 struct Scope {
     variants: String,
     fields: String,
+    has_field: String,
     restore_fields: String,
     restore_values: String,
     put: String,
@@ -517,6 +520,13 @@ impl Scope {
         if prefix == "Node" {
             self.payload("Output", node, &key, check);
         }
+        let aggregate = prefix == "Batch";
+        writeln!(
+            self.has_field,
+            "({node:?},{aggregate})=>fields.{key}.is_some(),"
+        )
+        .unwrap();
+        writeln!(self.restore_fields,"if fields.{key}.is_some() && !valid({node:?},{aggregate}) {{ return ::std::result::Result::Err(\"unexpected field {key}\".into()); }}").unwrap();
         if !check.is_empty() {
             let check = if prefix == "Batch" {
                 format!("for value in value {{ {check} }}")
@@ -601,10 +611,10 @@ impl Scope {
                 )
             }
             "or" => format!(
-                "branches.into_iter().map(|(_,part)| match part {{__BlValue::Part_0_{name}(value)=>::std::result::Result::Ok(value),_=>::std::result::Result::Err(\"invalid OR input\".to_string())}}).collect::<::std::result::Result<Vec<_>,String>>()?"
+                "branches.map(|(_,part)| match part {{__BlValue::Part_0_{name}(value)=>::std::result::Result::Ok(value),_=>::std::result::Result::Err(\"invalid OR input\".to_string())}}).collect::<::std::result::Result<Vec<_>,String>>()?"
             ),
             "xor" => format!(
-                "match branches.into_iter().next() {{::std::option::Option::Some((_,__BlValue::Part_0_{name}(v)))=>v,_=>return ::std::result::Result::Err(\"invalid XOR input\".into())}}"
+                "match branches.next() {{::std::option::Option::Some((_,__BlValue::Part_0_{name}(v)))=>v,_=>return ::std::result::Result::Err(\"invalid XOR input\".into())}}"
             ),
             _ => unreachable!("validated join"),
         };
@@ -619,6 +629,7 @@ impl Scope {
         let Self {
             variants,
             fields,
+            has_field,
             restore_fields,
             restore_values,
             put,
@@ -640,11 +651,27 @@ pub enum __BlValue {{ {variants} }}
 #[serde(deny_unknown_fields)]
 pub struct __BlFields {{ {fields} }}
 pub struct __BlData;
+pub struct __BlPort<R>(__BlValue, ::std::marker::PhantomData<fn() -> R>);
+impl<R> __BlPort<R> {{
+    fn new(value: __BlValue) -> Self {{ Self(value, ::std::marker::PhantomData) }}
+}}
+impl<R> ::std::convert::From<__BlPort<R>> for __BlValue {{
+    fn from(value: __BlPort<R>) -> Self {{ value.0 }}
+}}
+#[allow(dead_code)]
+impl __BlPort<::blkit_core::compiled_graph::Edge> {{
+    fn branch(value: __BlPort<::blkit_core::compiled_graph::Branch>) -> Self {{ Self::new(value.0) }}
+    fn end(value: __BlPort<::blkit_core::compiled_graph::Terminal>) -> Self {{ Self::new(value.0) }}
+}}
 #[allow(unused_variables,unreachable_code,unreachable_patterns)]
 impl ::blkit_core::compiled_graph::GraphData for __BlData {{
     type Value = __BlValue;
+    type Output<R> = __BlPort<R>;
     type Fields = __BlFields;
-    fn restore_fields(fields:&mut __BlFields)->::std::result::Result<(),String>{{
+    fn has_field(fields:&__BlFields,node:&::std::primitive::str,batch: ::std::primitive::bool)->::std::primitive::bool{{
+        match (node,batch) {{ {has_field} _=>false }}
+    }}
+    fn restore_fields(fields:&mut __BlFields, valid:&dyn ::std::ops::Fn(&::std::primitive::str,::std::primitive::bool)->::std::primitive::bool)->::std::result::Result<(),String>{{
         {restore_fields}
         ::std::result::Result::Ok(())
     }}
@@ -661,17 +688,20 @@ impl ::blkit_core::compiled_graph::GraphData for __BlData {{
     }}
     fn clear(fields:&mut __BlFields,node:&::std::primitive::str){{ {clear} }}
     fn intersect(fields:&mut __BlFields,other:&__BlFields){{ {intersect} }}
-    fn join(node:&::std::primitive::str,kind:&::std::primitive::str,branches:Vec<(::std::option::Option<&::std::primitive::str>,__BlValue)>)->::std::result::Result<__BlValue,String>{{
-        match (node,kind) {{{joins} _=>::std::result::Result::Err(format!("invalid join {{node}}"))}}
+    fn join(node:&::std::primitive::str,kind:&::std::primitive::str,branches:Vec<(::std::option::Option<&::std::primitive::str>,::blkit_core::compiled_graph::Part<__BlValue>)>)->::std::result::Result<__BlPort<::blkit_core::compiled_graph::Joined>,String>{{
+        #[allow(unused_mut)]
+        let mut branches = branches.into_iter().map(|(label,part)|(label,part.0));
+        match (node,kind) {{{joins} _=>::std::result::Result::Err(format!("invalid join {{node}}"))}}.map(__BlPort::new)
     }}
-    fn batch(node:&::std::primitive::str,items:Vec<__BlValue>)->::std::result::Result<__BlValue,String>{{
-        match node {{{batches} _=>::std::result::Result::Err(format!("invalid batch {{node}}"))}}
+    fn batch(node:&::std::primitive::str,items:Vec<::blkit_core::compiled_graph::Item<__BlValue>>)->::std::result::Result<__BlPort<::blkit_core::compiled_graph::Aggregate>,String>{{
+        let items = items.into_iter().map(|item|item.0);
+        match node {{{batches} _=>::std::result::Result::Err(format!("invalid batch {{node}}"))}}.map(__BlPort::new)
     }}
-    fn child_result(node:&::std::primitive::str,value:__BlValue)->::std::result::Result<__BlValue,String>{{
-        match (node,value) {{{children} _=>::std::result::Result::Err(format!("invalid child result {{node}}"))}}
+    fn child_result(node:&::std::primitive::str,value: ::blkit_core::compiled_graph::End<__BlValue>)->::std::result::Result<__BlPort<::blkit_core::compiled_graph::ChildReturn>,String>{{
+        match (node,value.0) {{{children} _=>::std::result::Result::Err(format!("invalid child result {{node}}"))}}.map(__BlPort::new)
     }}
-    fn result(value:&__BlValue)->::std::result::Result<::serde_json::Value,String>{{
-        match value {{{ends} _=>::std::result::Result::Err("invalid process result".into())}}
+    fn result(value: ::blkit_core::compiled_graph::End<&__BlValue>)->::std::result::Result<::serde_json::Value,String>{{
+        match value.0 {{{ends} _=>::std::result::Result::Err("invalid process result".into())}}
     }}
 }}
 "#
@@ -710,6 +740,20 @@ pub(super) fn emit_named_graphs(program: &Program, out: &mut String) -> Result<(
             decision::decode_input_value("value", &model.output, program, "false")
         };
         scope.slot(name, "Node", &ty, &checks);
+        writeln!(
+            out,
+            r#"
+#[allow(non_camel_case_types)]
+pub struct __BlTask_{name}({ty});
+impl ::std::convert::From<__BlTask_{name}> for __BlPort<::blkit_core::compiled_graph::Task> {{
+    fn from(value: __BlTask_{name}) -> Self {{ Self::new(__BlValue::Node_{name}(value.0)) }}
+}}
+impl ::blkit_core::compiled_graph::Producer<__BlData> for __BlTask_{name} {{
+    const NODE: &'static ::std::primitive::str = {name:?};
+}}
+"#
+        )
+        .unwrap();
         if program
             .processes
             .iter()
@@ -729,7 +773,7 @@ pub(super) fn emit_named_graphs(program: &Program, out: &mut String) -> Result<(
                 rust_type(&model.inputs[0].1)
             )
             .unwrap();
-            writeln!(scope.batches,"{name:?}=>::std::result::Result::Ok(__BlValue::Batch_{name}(items.into_iter().map(|item| match item {{__BlValue::Node_{name}(value)=>::std::result::Result::Ok(value),_=>::std::result::Result::Err(\"invalid batch result\".to_string())}}).collect::<::std::result::Result<Vec<_>,String>>()?)),").unwrap();
+            writeln!(scope.batches,"{name:?}=>::std::result::Result::Ok(__BlValue::Batch_{name}(items.map(|item| match item {{__BlValue::Node_{name}(value)=>::std::result::Result::Ok(value),_=>::std::result::Result::Err(\"invalid batch result\".to_string())}}).collect::<::std::result::Result<Vec<_>,String>>()?)),").unwrap();
         }
     }
     for peer in &program.peer_nodes {
@@ -828,7 +872,7 @@ pub(super) fn emit_named_graphs(program: &Program, out: &mut String) -> Result<(
         }
     }
     scope.emit(out);
-    out.push_str("#[allow(unused_variables,unused_parens)]\npub fn named_graph_definitions() -> Vec<::blkit_core::compiled_graph::GraphDefinition<__BlData>> { vec![\n");
+    out.push_str("#[allow(unused_variables,unused_parens)]\npub fn named_graph_definitions() -> Vec<::blkit_core::compiled_graph::CompiledGraph<__BlData>> { vec![\n");
     for process in program
         .processes
         .iter()

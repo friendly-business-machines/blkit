@@ -133,19 +133,17 @@ struct ReadyWork<'a, D: GraphData> {
     path: Vec<u64>,
     activation: u64,
     input: &'a D::Value,
-    source: &'a D::Value,
-    values: &'a D::Fields,
-    call: Option<Evaluate<D>>,
-    async_call: Option<AsyncEvaluate<D>>,
+    graph: &'a GraphDefinition<D>,
+    state: &'a LiveState<D>,
     cancel: Cancel,
 }
 
 fn collect_ready<'a, D: GraphData>(
-    graph: &GraphDefinition<D>,
+    graph: &'a GraphDefinition<D>,
     input: &'a D::Value,
     state: &'a LiveState<D>,
     path: &[u64],
-    definitions: &Definitions<D>,
+    definitions: &'a Definitions<D>,
     work: &mut Vec<ReadyWork<'a, D>>,
 ) -> Result<(), String> {
     for (activation, name) in graph.ready_activations(state) {
@@ -175,32 +173,17 @@ fn collect_ready<'a, D: GraphData>(
             )?;
             continue;
         }
-        let (call, async_call, cancel) = match &node.kind {
+        let cancel = match &node.kind {
             GraphNodeKind::InputRequest { .. } => continue,
-            GraphNodeKind::Task(call) | GraphNodeKind::TaskLoop(call, _) => {
-                (Some(call.clone()), None, Arc::new(|| {}) as Cancel)
-            }
-            GraphNodeKind::MultiInstance { task, .. } => {
-                (Some(task.clone()), None, Arc::new(|| {}) as Cancel)
-            }
-            GraphNodeKind::TaskWithCancel(call, cancel) => {
-                (Some(call.clone()), None, cancel.clone())
-            }
-            GraphNodeKind::AsyncTask(call)
-            | GraphNodeKind::AsyncTaskLoop(call, _)
-            | GraphNodeKind::AsyncMultiInstance { task: call, .. } => {
-                (None, Some(call.clone()), Arc::new(|| {}) as Cancel)
-            }
-            _ => return Err("ready node is not a task".into()),
+            GraphNodeKind::TaskWithCancel(_, cancel) => cancel.clone(),
+            _ => Arc::new(|| {}) as Cancel,
         };
         work.push(ReadyWork {
             path: path.to_vec(),
             activation,
             input,
-            source: graph.activation_input(state, activation, input)?,
-            values: graph.activation_values(state, activation)?,
-            call,
-            async_call,
+            graph,
+            state,
             cancel,
         });
     }
@@ -240,7 +223,7 @@ pub(super) async fn execute_named<D: GraphData>(
     let mut task_ids = HashMap::new();
     'drive: loop {
         graph.check_loop_bounds(&mut checkpoint, crate::store::now_ms())?;
-        let mut next = checkpoint.clone();
+        let mut next = checkpoint.fork();
         let mut ended = Vec::new();
         if resolve_children(graph, input, &mut next, definitions, &[], &mut ended)? {
             signal_child_scopes(context, &ended, &mut scopes, &mut in_flight).await;
@@ -248,17 +231,19 @@ pub(super) async fn execute_named<D: GraphData>(
             checkpoint = next;
             continue;
         }
-        if let Some(terminal) = &checkpoint.terminal {
+        if let Some(terminal) = checkpoint.terminal() {
             return Ok(NamedOutcome::Terminal(terminal.clone()));
         }
-        if let Some(result) = &checkpoint.outcome {
-            return Ok(NamedOutcome::Completed(D::result(result)?));
+        if let Some(result) = checkpoint.outcome() {
+            return Ok(NamedOutcome::Completed(D::result(
+                crate::compiled_graph::End(result),
+            )?));
         }
         if graph
             .waiting_until(&checkpoint)
             .is_some_and(|at| at <= crate::store::now_ms())
         {
-            let mut next = checkpoint.clone();
+            let mut next = checkpoint.fork();
             graph.resume_due(input, &mut next, crate::store::now_ms())?;
             context.checkpoint(&next.snapshot()?).await?;
             checkpoint = next;
@@ -287,7 +272,7 @@ pub(super) async fn execute_named<D: GraphData>(
                 .chain(remote_answers)
                 .find(|(id, _)| outstanding.iter().any(|request| request.id == *id))
             {
-                let mut next = checkpoint.clone();
+                let mut next = checkpoint.fork();
                 let ended = complete_request_with_ended(
                     graph,
                     definitions,
@@ -344,10 +329,8 @@ pub(super) async fn execute_named<D: GraphData>(
             path,
             activation,
             input: child_input,
-            source,
-            values,
-            call,
-            async_call,
+            graph: owner,
+            state: live,
             cancel,
         } in work
         {
@@ -375,6 +358,11 @@ pub(super) async fn execute_named<D: GraphData>(
                 Err(tokio::sync::TryAcquireError::NoPermits) => break,
                 Err(error) => return Err(error.to_string()),
             };
+            // A loop can expire while the worker waits for capacity.
+            if owner.elapsed_loop(live, crate::store::now_ms()) {
+                continue 'drive;
+            }
+            let work = owner.bind_work::<()>(child_input, live, activation, path.clone(), None)?;
             let mut state = context.state.lock().await;
             if !matches!(state.status, "pending" | "running" | "retry-waiting") {
                 return Err("instance cancelled".into());
@@ -390,19 +378,10 @@ pub(super) async fn execute_named<D: GraphData>(
             drop(state);
             in_flight.insert((path.clone(), activation));
             scopes.insert(key, (path.clone(), activation));
-            let child_input = child_input.clone();
-            let source = source.clone();
-            let values = values.clone();
-            if let Some(call) = async_call {
+            if work.asynchronous() {
                 let handle = tasks.spawn(async move {
                     let _permit = permit;
-                    (
-                        key,
-                        path,
-                        activation,
-                        child_input,
-                        call(source, values).await,
-                    )
+                    (key, work.execute_async().await)
                 });
                 task_ids.insert(handle.id(), key);
                 let abort: Cancel = Arc::new(move || handle.abort());
@@ -413,10 +392,9 @@ pub(super) async fn execute_named<D: GraphData>(
                     abort();
                 }
             } else {
-                let call = call.ok_or("missing task call")?;
                 let handle = tasks.spawn_blocking(move || {
                     let _permit = permit;
-                    (key, path, activation, child_input, call(&source, &values))
+                    (key, work.execute())
                 });
                 task_ids.insert(handle.id(), key);
             }
@@ -434,7 +412,7 @@ pub(super) async fn execute_named<D: GraphData>(
                     context.begin_attempt().await?;
                     state.status = "running";
                 }
-                let mut next = checkpoint.clone();
+                let mut next = checkpoint.fork();
                 resume_nested_pending(graph, input, &mut next, definitions)?;
                 context.checkpoint(&next.snapshot()?).await?;
                 checkpoint = next;
@@ -454,7 +432,7 @@ pub(super) async fn execute_named<D: GraphData>(
                 _ = context.response_notified() => continue 'drive,
             }
         };
-        let (task_id, (key, path, activation, child_input, result)) = match completed {
+        let (task_id, (key, result)) = match completed {
             Ok(completed) => completed,
             Err(error) => {
                 let key = task_ids.remove(&error.id());
@@ -465,9 +443,9 @@ pub(super) async fn execute_named<D: GraphData>(
             }
         };
         task_ids.remove(&task_id);
-        if scopes.remove(&key).is_none() {
+        let Some((path, activation)) = scopes.remove(&key) else {
             continue;
-        }
+        };
         in_flight.remove(&(path.clone(), activation));
         let mut state = context.state.lock().await;
         state.in_flight.remove(&key);
@@ -487,6 +465,9 @@ pub(super) async fn execute_named<D: GraphData>(
             graphs.push(current_graph);
             current_state = &child.checkpoint;
         }
+        if current_graph.elapsed_loop(current_state, crate::store::now_ms()) {
+            continue 'drive;
+        }
         let result = match result {
             Ok(value) => value,
             Err(error) => {
@@ -494,8 +475,9 @@ pub(super) async fn execute_named<D: GraphData>(
                     let Some(policy) = graphs[depth].retry.as_ref() else {
                         continue;
                     };
-                    let mut next = checkpoint.clone();
+                    let mut next = checkpoint.fork();
                     let child = nested_state::<D>(&mut next, &path[..depth - 1])?
+                        .inner
                         .children
                         .get_mut(&path[depth - 1])
                         .ok_or("missing child activation")?;
@@ -503,6 +485,7 @@ pub(super) async fn execute_named<D: GraphData>(
                     let first = *child.first_failure_at_ms.get_or_insert(now);
                     if let Some(wake) = next_retry_at(policy, child.attempt, first, now) {
                         child.next_eligible_at_ms = Some(wake);
+                        child.checkpoint.inner.supersede_work();
                         signal_child_scopes(
                             context,
                             &[path[..depth].to_vec()],
@@ -518,13 +501,8 @@ pub(super) async fn execute_named<D: GraphData>(
                 return Err(error);
             }
         };
-        let mut next = checkpoint.clone();
-        current_graph.complete_activation(
-            &child_input,
-            nested_state::<D>(&mut next, &path)?,
-            activation,
-            result,
-        )?;
+        let mut next = checkpoint.fork();
+        current_graph.accept(nested_state::<D>(&mut next, &path)?, &path, result)?;
         let mut ended = Vec::new();
         let advanced = resolve_children(graph, input, &mut next, definitions, &[], &mut ended)?;
         signal_child_scopes(context, &ended, &mut scopes, &mut in_flight).await;

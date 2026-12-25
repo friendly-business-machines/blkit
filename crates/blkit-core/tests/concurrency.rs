@@ -409,7 +409,7 @@ async fn worker_restart_replays_uncommitted_async_effect() {
     let checkpoint = graph.checkpoint(&input).unwrap();
     let store = LocalStore::open(&path).await.unwrap();
     let mut item = Instance::new("lost", "test", "1", "replay", input.clone());
-    item.checkpoint = Some(checkpoint);
+    item.checkpoint = Some(checkpoint.snapshot().unwrap());
     store.create(&item).await.unwrap();
     store.begin_attempt("lost").await.unwrap();
     // The old worker performs an external effect, then disappears before committing its result.
