@@ -1,0 +1,42 @@
+namespace alternatives;
+version "1";
+
+start_event start {
+  output amount: Number?;
+  output flag: Bool;
+  output normal: Bool;
+}
+xor_split gate {}
+end_event done { input value: Number?; }
+
+decision_task first {
+  input amount: Number?;
+  output result: Number? = value;
+  literal_expression value { output result: Number?; expression amount + 1; }
+}
+decision_task second {
+  input amount: Number?;
+  output result: Number? = value;
+  literal_expression value { output result: Number?; expression amount + 2; }
+}
+decision_task third {
+  input amount: Number?;
+  output result: Number? = value;
+  literal_expression value { output result: Number?; expression amount; }
+}
+
+process route {
+  flow start -> gate;
+  flow gate -> first when start.flag;
+  flow gate -> second when start.normal;
+  flow gate -> third else;
+  flow first -> done;
+  flow second -> done;
+  flow third -> done;
+  bind start.amount -> first.amount;
+  bind start.amount -> second.amount;
+  bind start.amount -> third.amount;
+  bind first.result -> done.value;
+  bind second.result -> done.value;
+  bind third.result -> done.value;
+}

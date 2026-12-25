@@ -439,6 +439,34 @@ process pass_through {
 }
 ```
 
+### Check which outputs are available
+
+Each required input must receive exactly one value on every route that
+reaches it. A nullable output can supply `null`. Omitting the binding on
+one route leaves the input missing. A route ending at an error, cancel or
+terminate event has no obligation to supply inputs to later steps.
+
+In [the alternatives example](../examples/alternatives.bl), the three
+decisions all bind their results to `done.value`. An XOR split runs only
+one of them. For an amount of 7, the first matching route returns 8 when
+`flag` is true, 9 when only `normal` is true and 7 otherwise. The fallback
+also preserves a null amount. Remove the third binding to see
+`missing binding: done.value`. Add a binding from `start.amount` as well
+as the three alternatives to see `ambiguous binding: done.value`.
+
+- Check nested choices and fallbacks separately. The compiler considers
+  each structural route without trying to predict business conditions.
+- Bind each incoming join edge from its own producer. After parallel
+  branches converge, read the join output or values shared before the
+  split. In a cycle, use the current join result to avoid a value left
+  by an earlier branch.
+- A child process produces its output only on success. Recovery paths
+  must supply their own result or terminate, even if they pause first.
+- A task’s `repeat_pre` initializer and `multi_instance` item source are
+  evaluated before it produces a result. A loop condition may read the
+  initialized or completed result. A pre-check that skips every
+  iteration returns the initial value.
+
 [`examples/input_request.bl`](../examples/input_request.bl) shows a client response port in a process. Declare `input_request review { prompt "Approve this order?"; output approved: Bool; }` as a named task peer: `prompt` must be a nonempty literal string, and at least one named, typed `output` is required. Use `flow start -> review;` and `flow review -> done;` to place the request in the route; `bind review.approved -> done.approved;` declares a typed connection from the request's `Bool` output to the end event's `Bool` input. Validate and compile the `.bl` source (without running the process) with `cargo run -p blkit-cli -- examples/input_request.bl /tmp/blkit-input-request.rs` (or `blkit examples/input_request.bl /tmp/blkit-input-request.rs` with the installed CLI).
 
 ### Answering an input request over HTTP

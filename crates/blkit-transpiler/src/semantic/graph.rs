@@ -1,12 +1,17 @@
 use super::*;
 
 fn reaches(graph: &SourceGraph, first: &str, target: &str) -> bool {
-    let mut seen = HashSet::from([first.to_owned()]);
+    reaches_before(graph, first, target, None)
+}
+
+// A later visit to a split cannot supply a branch of this join.
+fn reaches_before(graph: &SourceGraph, first: &str, target: &str, split: Option<&str>) -> bool {
+    let mut seen = HashSet::from([first]);
     loop {
         let count = seen.len();
         for (source, next) in &graph.flows {
-            if seen.contains(source) {
-                seen.insert(next.clone());
+            if Some(source.as_str()) != split && seen.contains(source.as_str()) {
+                seen.insert(next);
             }
         }
         if seen.len() == count {
@@ -16,20 +21,192 @@ fn reaches(graph: &SourceGraph, first: &str, target: &str) -> bool {
     seen.contains(target)
 }
 
+#[derive(Clone, Copy)]
+enum Missing {
+    Bypass,
+    Exceptional,
+}
+
+#[derive(Clone, Copy)]
+struct Incoming<'a> {
+    source: &'a str,
+    exceptional: bool,
+}
+
+// An ordinary edge carries its producer's result. An exceptional edge
+// clears the child's result, including any result left by a prior visit.
+struct Availability<'a> {
+    start: &'a str,
+    incoming: HashMap<&'a str, Vec<Incoming<'a>>>,
+    parallel_joins: HashMap<&'a str, &'a str>,
+    and_joins: HashSet<&'a str>,
+}
+
+impl<'a> Availability<'a> {
+    fn new(graph: &'a SourceGraph, start: &'a str, program: &'a Program) -> Self {
+        let mut incoming: HashMap<&str, Vec<Incoming<'_>>> = HashMap::new();
+        for (source, target) in &graph.flows {
+            let exceptional = graph.routes.iter().any(|route| {
+                route.source == *source && route.target == *target && route.outcome.is_some()
+            });
+            incoming.entry(target).or_default().push(Incoming {
+                source,
+                exceptional,
+            });
+        }
+        let mut parallel_joins = HashMap::new();
+        let mut and_joins = HashSet::new();
+        for peer in &program.peer_nodes {
+            let PeerKind::Join { kind, split, .. } = &peer.kind else {
+                continue;
+            };
+            if !incoming.contains_key(peer.name.as_str()) || !incoming.contains_key(split.as_str())
+            {
+                continue;
+            }
+            // An OR fallback runs alone. Only conditional branches can
+            // reach the same join together.
+            let parallel = *kind == "and"
+                || (*kind == "or"
+                    && graph
+                        .routes
+                        .iter()
+                        .filter(|route| {
+                            route.source == *split
+                                && !route.fallback
+                                && reaches_before(graph, &route.target, &peer.name, Some(split))
+                        })
+                        .nth(1)
+                        .is_some());
+            if *kind == "and" {
+                and_joins.insert(peer.name.as_str());
+            }
+            if parallel {
+                parallel_joins.insert(peer.name.as_str(), split.as_str());
+            }
+        }
+        Self {
+            start,
+            incoming,
+            parallel_joins,
+            and_joins,
+        }
+    }
+
+    // Walk backwards through routes with no producer. A path back to
+    // start witnesses a missing input. Each node needs at most one visit.
+    fn missing(&self, target: &str, sources: &[&str]) -> Option<Missing> {
+        let mut pending = vec![(target, Missing::Bypass)];
+        let mut visited = HashSet::new();
+        while let Some((node, reason)) = pending.pop() {
+            if node == self.start {
+                return Some(reason);
+            }
+            if visited.insert(node) {
+                // Concurrent joins intersect branch fields. In addition
+                // to each branch, require coverage in the shared prefix.
+                if let Some(split) = self.parallel_joins.get(node)
+                    && !sources.contains(split)
+                {
+                    pending.push((*split, reason));
+                }
+                for edge in &self.incoming[node] {
+                    if !sources.contains(&edge.source) {
+                        pending.push((edge.source, reason));
+                    } else if edge.exceptional {
+                        pending.push((edge.source, Missing::Exceptional));
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    // The runtime pops the most recent active split. Skip a completed
+    // nested join and its matching split together when walking upstream.
+    fn matches_split(&self, join: &str, split: &str, program: &Program) -> bool {
+        let mut pending = vec![join];
+        let mut visited = HashSet::new();
+        while let Some(node) = pending.pop() {
+            if !visited.insert(node) {
+                continue;
+            }
+            let Some(incoming) = self.incoming.get(node) else {
+                return false;
+            };
+            for edge in incoming {
+                match program
+                    .peer_nodes
+                    .iter()
+                    .find(|peer| peer.name == edge.source)
+                    .map(|peer| &peer.kind)
+                {
+                    Some(PeerKind::Split { .. }) if edge.source == split => {}
+                    Some(PeerKind::Split { .. }) => return false,
+                    Some(PeerKind::Join { split, .. }) => pending.push(split),
+                    _ => pending.push(edge.source),
+                }
+            }
+        }
+        true
+    }
+
+    // Can a candidate be present, optionally together with a second one?
+    // Crossing an exceptional edge kills a still-needed child result.
+    fn possible(&self, target: &str, left: &str, right: Option<&str>) -> bool {
+        let mut pending = vec![(target, true, right.is_some())];
+        let mut visited = HashSet::new();
+        while let Some((node, need_left, need_right)) = pending.pop() {
+            if node == self.start || !visited.insert((node, need_left, need_right)) {
+                continue;
+            }
+            // An AND join always intersects every branch. Only slots
+            // already present before the split can survive. An OR branch
+            // can run alone, so check each of its paths independently.
+            if self.and_joins.contains(node) {
+                pending.push((self.parallel_joins[node], need_left, need_right));
+                continue;
+            }
+            for edge in &self.incoming[node] {
+                let reads_left = need_left && edge.source == left;
+                let reads_right = need_right && Some(edge.source) == right;
+                if edge.exceptional && (reads_left || reads_right) {
+                    continue;
+                }
+                let next_left = need_left && !reads_left;
+                let next_right = need_right && !reads_right;
+                if !next_left && !next_right {
+                    return true;
+                }
+                pending.push((edge.source, next_left, next_right));
+            }
+        }
+        false
+    }
+}
+
+#[derive(PartialEq)]
+enum ReadPhase {
+    Entry,
+    LoopCondition,
+}
+
 fn check_route_type(
     graph: &SourceGraph,
     expression: &Expr,
     at: &str,
     expected: &Type,
     program: &Program,
-    nodes: &HashSet<&str>,
-    dominators: &HashMap<&str, HashSet<&str>>,
+    phase: ReadPhase,
+    availability: &Availability<'_>,
 ) -> Result<(), String> {
     let (expression, refs) = crate::graph::route_expression(expression, graph, program)?;
     let mut env = HashMap::new();
-    for (index, (source, _, ty)) in refs.iter().enumerate() {
-        if !nodes.contains(source.as_str()) || !dominators[at].contains(source.as_str()) {
-            return Err(format!("value unavailable at {at}"));
+    for (index, (source, port, ty)) in refs.iter().enumerate() {
+        if !(source == at && phase == ReadPhase::LoopCondition)
+            && availability.missing(at, &[source]).is_some()
+        {
+            return Err(format!("{source}.{port} unavailable at {at}"));
         }
         env.insert(format!("__bl_route_{index}"), ty.clone());
     }
@@ -157,47 +334,20 @@ pub(super) fn check_source_graph(
             end_shape = Some(inputs);
         }
     }
-    let mut dominators: HashMap<&str, HashSet<&str>> = nodes
-        .iter()
-        .map(|node| {
-            (
-                *node,
-                if *node == starts.name {
-                    HashSet::from([*node])
-                } else {
-                    nodes.clone()
-                },
-            )
-        })
-        .collect();
-    loop {
-        let mut changed = false;
-        for &node in &nodes {
-            if node == starts.name {
-                continue;
-            }
-            let mut incoming = graph
-                .flows
-                .iter()
-                .filter(|(_, target)| target == node)
-                .map(|(source, _)| source.as_str());
-            let Some(first) = incoming.next() else {
-                continue;
-            };
-            let mut common = dominators[first].clone();
-            for parent in incoming {
-                common.retain(|entry| dominators[parent].contains(entry));
-            }
-            common.insert(node);
-            if dominators[node] != common {
-                dominators.insert(node, common);
-                changed = true;
-            }
-        }
-        if !changed {
-            break;
+    // Program is also a public API. Its annotations can outlive a removed flow.
+    for route in &graph.routes {
+        if !graph
+            .flows
+            .iter()
+            .any(|(source, target)| source == &route.source && target == &route.target)
+        {
+            return Err(format!(
+                "route without matching flow: {} -> {}",
+                route.source, route.target
+            ));
         }
     }
+    let availability = Availability::new(graph, &starts.name, program);
     for repeat in &graph.repetitions {
         let task = program
             .decisions
@@ -221,8 +371,8 @@ pub(super) fn check_source_graph(
             &repeat.node,
             &Type::Named("Bool".into()),
             program,
-            &nodes,
-            &dominators,
+            ReadPhase::LoopCondition,
+            &availability,
         )?;
         if let Some(initial) = &repeat.initial {
             if task.outputs.len() != 1 {
@@ -237,8 +387,8 @@ pub(super) fn check_source_graph(
                 &repeat.node,
                 &task.output,
                 program,
-                &nodes,
-                &dominators,
+                ReadPhase::Entry,
+                &availability,
             )?;
         }
     }
@@ -267,41 +417,10 @@ pub(super) fn check_source_graph(
             &multi.node,
             &Type::Generic("List".into(), Box::new(input.clone())),
             program,
-            &nodes,
-            &dominators,
+            ReadPhase::Entry,
+            &availability,
         )?;
     }
-    let exclusive = |target: &str, sources: &[&str]| {
-        if sources.len() < 2 || sources.iter().collect::<HashSet<_>>().len() != sources.len() {
-            return false;
-        }
-        program.peer_nodes.iter().any(|peer| {
-            if !matches!(peer.kind, PeerKind::Split { kind: "xor" })
-                || !dominators[target].contains(peer.name.as_str())
-            {
-                return false;
-            }
-            let branches: Vec<_> = graph
-                .flows
-                .iter()
-                .filter(|(from, _)| from == &peer.name)
-                .map(|(_, to)| to.as_str())
-                .collect();
-            let mut used = HashSet::new();
-            for source in sources {
-                let mut selected = None;
-                for (index, branch) in branches.iter().enumerate() {
-                    if reaches(graph, branch, source) && selected.replace(index).is_some() {
-                        return false;
-                    }
-                }
-                if !selected.is_some_and(|index| used.insert(index)) {
-                    return false;
-                }
-            }
-            true
-        })
-    };
     for peer in &program.peer_nodes {
         if !nodes.contains(peer.name.as_str()) {
             continue;
@@ -429,7 +548,7 @@ pub(super) fn check_source_graph(
                     .find(|node| node.name == *split)
                     .ok_or_else(|| format!("unknown split: {split}"))?;
                 if !matches!(source.kind, PeerKind::Split { kind: other } if other == *kind)
-                    || !dominators[peer.name.as_str()].contains(split.as_str())
+                    || !availability.matches_split(&peer.name, split, program)
                 {
                     return Err(format!("join {} has incompatible split", peer.name));
                 }
@@ -450,11 +569,23 @@ pub(super) fn check_source_graph(
                         peer.name
                     ));
                 }
+                if *kind == "and"
+                    && let Some((input, _)) = inputs.iter().find(|(input, _)| {
+                        !graph.routes.iter().any(|route| {
+                            route.source == *split && route.label.as_ref() == Some(input)
+                        })
+                    })
+                {
+                    return Err(format!(
+                        "AND join input has no matching branch at {}.{input}",
+                        peer.name
+                    ));
+                }
                 for (_, branch) in graph.flows.iter().filter(|(from, _)| from == split) {
-                    if !reaches(graph, branch, &peer.name)
+                    if !reaches_before(graph, branch, &peer.name, Some(split))
                         && !program.peer_nodes.iter().any(|node| {
                             matches!(node.kind, PeerKind::Terminal { .. })
-                                && reaches(graph, branch, &node.name)
+                                && reaches_before(graph, branch, &node.name, Some(split))
                         })
                     {
                         return Err(format!("join {} missing split branch", peer.name));
@@ -480,7 +611,9 @@ pub(super) fn check_source_graph(
                         let routes: Vec<_> = graph
                             .flows
                             .iter()
-                            .filter(|(from, first)| from == split && reaches(graph, first, branch))
+                            .filter(|(from, first)| {
+                                from == split && reaches_before(graph, first, branch, Some(split))
+                            })
                             .collect();
                         let label = routes
                             .first()
@@ -518,26 +651,15 @@ pub(super) fn check_source_graph(
             return Err("flow annotation requires split gateway".into());
         }
         if let Some(condition) = &route.condition {
-            let (expression, refs) = crate::graph::route_expression(condition, graph, program)?;
-            let mut env = HashMap::new();
-            for (index, (node, _, ty)) in refs.iter().enumerate() {
-                if !nodes.contains(node.as_str())
-                    || !dominators[route.source.as_str()].contains(node.as_str())
-                {
-                    return Err(format!("route value unavailable at {}", route.source));
-                }
-                env.insert(format!("__bl_route_{index}"), ty.clone());
-            }
-            if infer_with(
-                &expression,
-                Some(&Type::Named("Bool".into())),
-                &env,
+            check_route_type(
+                graph,
+                condition,
+                &route.source,
+                &Type::Named("Bool".into()),
                 program,
-                &[],
-            )? != Type::Named("Bool".into())
-            {
-                return Err("route condition must be Bool".into());
-            }
+                ReadPhase::Entry,
+                &availability,
+            )?;
         }
     }
     let outputs = |name: &str| -> Option<Vec<(String, Type)>> {
@@ -588,18 +710,6 @@ pub(super) fn check_source_graph(
             .map(|task| task.inputs.clone())
     };
     for binding in &graph.bindings {
-        if program.peer_nodes.iter().any(|peer| {
-            peer.name == binding.source && matches!(peer.kind, PeerKind::Subprocess { .. })
-        }) && graph.routes.iter().any(|route| {
-            route.source == binding.source
-                && route.outcome.is_some()
-                && reaches(graph, &route.target, &binding.target)
-        }) {
-            return Err(format!(
-                "subprocess output unavailable on exceptional route: {} -> {}",
-                binding.source, binding.target
-            ));
-        }
         if graph
             .bindings
             .iter()
@@ -660,30 +770,24 @@ pub(super) fn check_source_graph(
                 binding.source, binding.output, binding.target, binding.input
             ));
         }
-        let joins_from_source = matches!(
-            program
-                .peer_nodes
+        if binding.source == binding.target || !reaches(graph, &binding.source, &binding.target) {
+            return Err(format!(
+                "binding source unavailable at {}.{}",
+                binding.target, binding.input
+            ));
+        }
+        if program
+            .peer_nodes
+            .iter()
+            .any(|peer| peer.name == binding.target && matches!(peer.kind, PeerKind::Join { .. }))
+            && !availability.incoming[binding.target.as_str()]
                 .iter()
-                .find(|peer| peer.name == binding.target)
-                .map(|peer| &peer.kind),
-            Some(PeerKind::Join { .. })
-        ) && graph
-            .flows
-            .iter()
-            .any(|(source, target)| source == &binding.source && target == &binding.target);
-        let candidates: Vec<_> = graph
-            .bindings
-            .iter()
-            .filter(|item| item.target == binding.target && item.input == binding.input)
-            .map(|item| item.source.as_str())
-            .collect();
-        if binding.source == binding.target
-            || !reaches(graph, &binding.source, &binding.target)
-            || (!joins_from_source
-                && !dominators[binding.target.as_str()].contains(binding.source.as_str())
-                && !exclusive(&binding.target, &candidates))
+                .any(|edge| edge.source == binding.source && !edge.exceptional)
         {
-            return Err(format!("binding source unavailable at {}", binding.target));
+            return Err(format!(
+                "binding source unavailable at join {}.{}",
+                binding.target, binding.input
+            ));
         }
     }
     for node in &nodes {
@@ -702,10 +806,27 @@ pub(super) fn check_source_graph(
                     .filter(|bind| bind.target == *node && bind.input == port)
                     .map(|bind| bind.source.as_str())
                     .collect();
-                if candidates.len() != 1 && !exclusive(node, &candidates) {
-                    return Err(format!(
-                        "missing binding or ambiguous binding: {node}.{port}"
-                    ));
+                if let Some(reason) = availability.missing(node, &candidates) {
+                    let detail = match reason {
+                        Missing::Bypass => "value unavailable on a route",
+                        Missing::Exceptional => {
+                            "subprocess output unavailable on exceptional route"
+                        }
+                    };
+                    return Err(format!("missing binding: {node}.{port} ({detail})"));
+                }
+                for (index, left) in candidates.iter().enumerate() {
+                    if !availability.possible(node, left, None) {
+                        return Err(format!(
+                            "binding source unavailable at {node}.{port} ({left})"
+                        ));
+                    }
+                    if candidates[..index]
+                        .iter()
+                        .any(|right| availability.possible(node, left, Some(right)))
+                    {
+                        return Err(format!("ambiguous binding: {node}.{port}"));
+                    }
                 }
             }
         }

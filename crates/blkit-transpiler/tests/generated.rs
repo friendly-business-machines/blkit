@@ -3177,6 +3177,24 @@ assert_eq!(run(parallel, "120"), serde_json::json!({"left":"120","right":"2"}));
 }
 
 #[test]
+fn braced_alternative_inputs_produce_one_value_including_null() {
+    compile_and_test_graph(
+        include_str!("../../../examples/alternatives.bl"),
+        r#"let graph = named_graph_definitions().remove(0);
+        for (flag, normal, amount, expected) in [
+            (true, true, Some("7"), Some("8")),
+            (false, true, Some("7"), Some("9")),
+            (false, false, Some("7"), Some("7")),
+            (false, false, None, None),
+        ] {
+            let input = serde_json::json!({"flag":flag,"normal":normal,"amount":amount});
+            let mut state = graph.checkpoint(&input).unwrap();
+            assert_eq!(graph.run(&input, &mut state).unwrap(), serde_json::json!(expected));
+        }"#,
+    );
+}
+
+#[test]
 fn braced_xor_routes_bind_inputs_from_the_active_branch() {
     let source = r#"namespace routes;
 version "1";
@@ -3314,16 +3332,16 @@ start_event start { output amount: Number; }
 end_event done { input result: Number; }
 decision_task echo { input amount: Number; output result: Number = value; literal_expression value { output result: Number; expression amount; } }
 process post { repeat_post echo while echo.result < 3 max_iterations 2; flow start -> echo; flow echo -> done; bind start.amount -> echo.amount; bind echo.result -> done.result; }
-process pre { repeat_pre echo while echo.result < 3 initial 7 max_iterations 2; flow start -> echo; flow echo -> done; bind start.amount -> echo.amount; bind echo.result -> done.result; }"#;
+process pre { repeat_pre echo while echo.result < 3 initial start.amount + 6 max_iterations 2; flow start -> echo; flow echo -> done; bind start.amount -> echo.amount; bind echo.result -> done.result; }"#;
     compile_and_test_graph(
         source,
         r#"let graphs = named_graph_definitions(); let post = graphs.iter().find(|graph| graph.name == "post").unwrap(); let pre = graphs.iter().find(|graph| graph.name == "pre").unwrap(); let input = serde_json::json!({"amount":"7"}); let mut state = post.checkpoint(&input).unwrap(); assert_eq!(post.run(&input, &mut state).unwrap(), serde_json::json!("7")); let small = serde_json::json!({"amount":"1"}); let mut state = post.checkpoint(&small).unwrap(); assert!(post.run(&small, &mut state).unwrap_err().contains("task-iteration-limit")); let mut state = pre.checkpoint(&small).unwrap(); assert!(pre.ready(&state).is_empty()); assert_eq!(pre.run(&small, &mut state).unwrap(), serde_json::json!("7"));"#,
     );
     let zero = source.replace("max_iterations 2", "max_iterations 0");
     assert!(transpile(&zero).unwrap_err().contains("max_iterations"));
-    let missing_initial = source.replace(" initial 7", "");
+    let missing_initial = source.replace(" initial start.amount + 6", "");
     assert!(transpile(&missing_initial).unwrap_err().contains("initial"));
-    let bad_initial = source.replace("initial 7", "initial \"bad\"");
+    let bad_initial = source.replace("initial start.amount + 6", "initial \"bad\"");
     assert!(
         transpile(&bad_initial)
             .unwrap_err()

@@ -176,6 +176,76 @@ pub(crate) fn validation_error<'a>(
                     matches.push((name, tokens[index].1.clone()));
                 }
             }
+        } else if let Some((reference, at)) = message.split_once(" unavailable at ")
+            && let Some((node, port)) = reference.split_once('.')
+        {
+            let mut statement = 0;
+            let mut in_initializer = false;
+            for index in 0..tokens.len().saturating_sub(2) {
+                match part(index) {
+                    "flow" | "repeat_pre" | "repeat_post" | "multi_instance"
+                        if index > 0 && matches!(part(index - 1), "{" | ";") =>
+                    {
+                        statement = index;
+                        in_initializer = false;
+                    }
+                    "initial"
+                        if index > statement + 2
+                            && part(index - 1) != "."
+                            && part(index + 1) != "." =>
+                    {
+                        in_initializer = true
+                    }
+                    ";" => statement = 0,
+                    _ => {}
+                }
+                if statement != 0
+                    && part(statement + 1) == at
+                    && part(index) == node
+                    && tokens[index + 1].0 == Token::Dot
+                    && part(index + 2) == port
+                    && (node != at || part(statement) != "repeat_pre" || in_initializer)
+                {
+                    matches.push((name, tokens[index].1.start..tokens[index + 2].1.end));
+                    // Multiple reads in this statement share one diagnostic.
+                    statement = 0;
+                }
+            }
+        } else if let Some(port) = message
+            .strip_prefix("missing binding: ")
+            .or_else(|| message.strip_prefix("AND join input has no matching branch at "))
+            .or_else(|| message.strip_prefix("ambiguous binding: "))
+            .or_else(|| message.strip_prefix("binding source unavailable at join "))
+            .or_else(|| message.strip_prefix("binding source unavailable at "))
+            && let Some((node, input)) = port
+                .rsplit_once(" -> ")
+                .map_or(port, |(_, target)| target)
+                .split_whitespace()
+                .next()
+                .and_then(|port| port.split_once('.'))
+        {
+            let mut depth = 0;
+            let mut in_target = false;
+            for (index, (token, span)) in tokens.iter().enumerate().skip(1) {
+                match token {
+                    Token::OpenBrace => {
+                        if depth == 0 {
+                            in_target = part(index - 1) == node;
+                        }
+                        depth += 1;
+                    }
+                    Token::CloseBrace => depth -= 1,
+                    Token::Identifier
+                        if depth == 1
+                            && in_target
+                            && part(index - 1) == "input"
+                            && part(index) == input =>
+                    {
+                        matches.push((name, span.clone()));
+                    }
+                    _ => {}
+                }
+            }
         } else {
             let nodes = message.strip_prefix("binding node outside process: ");
             let port = message

@@ -507,3 +507,387 @@ fn typed_graph_names_cannot_collide_with_user_declarations() {
         );
     }
 }
+
+#[test]
+fn repetition_initializers_cannot_read_the_uninitialized_output() {
+    let valid = SIMPLE.replace(
+        "process route {",
+        "process route { repeat_pre echo while echo.result < 3 initial start.amount max_iterations 2;",
+    );
+    transpile(&valid).unwrap();
+    reject(
+        &valid.replace("initial start.amount", "initial echo.result"),
+        "echo.result unavailable at echo",
+    );
+}
+
+#[test]
+fn batch_sources_cannot_read_the_uncollected_result() {
+    let batch = include_str!("../../../examples/iteration.bl");
+    reject(
+        &batch.replace("each list_start.values", "each echo.result"),
+        "echo.result unavailable at echo",
+    );
+}
+
+#[test]
+fn exceptional_children_do_not_supply_guards_loops_bindings_or_batches() {
+    let source = r#"namespace outcomes; version "1";
+start_event start { output amount: Number; output items: List<Number>; }
+end_event done { input result: Number; }
+error_event failed {}
+terminate_event stopped {}
+pause_for wait { duration "1ms"; }
+xor_split check {}
+subprocess child_call { process child; input amount: Number; input items: List<Number>; output result: Number; }
+decision_task recover { input amount: Number; output result: Number = value; literal_expression value { output result: Number; expression amount; } }
+process child { flow start -> done; bind start.amount -> done.result; }
+process parent {
+  flow start -> child_call;
+  flow child_call -> done;
+  flow child_call -> wait on OUTCOME;
+  flow wait -> recover;
+  flow recover -> check;
+  flow check -> failed when start.amount > 0;
+  flow check -> stopped else;
+  bind start.amount -> child_call.amount;
+  bind start.items -> child_call.items;
+  bind child_call.result -> done.result;
+  bind start.amount -> recover.amount;
+}"#;
+    for outcome in ["error", "cancel", "terminate"] {
+        let valid = source.replace("OUTCOME", outcome);
+        transpile(&valid).unwrap();
+        reject(
+            &valid.replace("when start.amount", "when child_call.result"),
+            "child_call.result unavailable at check",
+        );
+        for repeat in [
+            "repeat_pre recover while recover.result > 1 initial child_call.result max_iterations 2;",
+            "repeat_post recover while child_call.result > 1 max_iterations 2;",
+        ] {
+            reject(
+                &valid.replace("process parent {", &format!("process parent {{ {repeat}")),
+                "child_call.result unavailable at recover",
+            );
+        }
+        let batch = valid
+            .replace(
+                "process parent {",
+                "process parent { multi_instance recover each start.items parallel;",
+            )
+            .replace(
+                "bind start.amount -> recover.amount",
+                "bind start.items -> recover.amount",
+            );
+        transpile(&batch).unwrap();
+        reject(
+            &batch.replace("each start.items", "each [child_call.result]"),
+            "child_call.result unavailable at recover",
+        );
+        reject(
+            &valid.replace(
+                "bind start.amount -> recover.amount",
+                "bind child_call.result -> recover.amount",
+            ),
+            "unavailable on exceptional route",
+        );
+    }
+}
+
+#[test]
+fn successful_retry_reestablishes_the_child_result() {
+    let valid = include_str!("../../../examples/subprocess.bl")
+        .replace(
+            "process parent {",
+            "process parent { deadline queued \"10s\";",
+        )
+        .replace(
+            "flow recover_error -> error_done;",
+            "flow recover_error -> called;",
+        )
+        .replace("bind recover_error.result -> error_done.result;", "");
+    transpile(&valid).unwrap();
+}
+
+const ALTERNATIVES: &str = include_str!("../../../examples/alternatives.bl");
+
+#[test]
+fn alternative_inputs_cover_every_continuing_route() {
+    transpile(ALTERNATIVES).unwrap();
+    let with_stop = ALTERNATIVES.replace("process route", "error_event stopped {} process route");
+    let missing = with_stop.replace("bind third.result -> done.value;", "");
+    reject(&missing, "missing binding: done.value");
+    transpile(&missing.replace("flow third -> done;", "flow third -> stopped;")).unwrap();
+
+    let nested = with_stop.replace("process route", "xor_split inner {} process route").replace(
+        "flow gate -> first when start.flag;",
+        "flow gate -> inner when start.flag; flow inner -> first when start.flag; flow inner -> done else;",
+    );
+    reject(&nested, "missing binding: done.value");
+    transpile(&nested.replace("flow inner -> done else;", "flow inner -> stopped else;")).unwrap();
+    transpile(&nested.replace("flow inner -> done else;", "flow inner -> second else;")).unwrap();
+    let ambiguous = ALTERNATIVES.replace(
+        "bind first.result -> done.value;",
+        "bind start.amount -> done.value;",
+    );
+    reject(&ambiguous, "ambiguous binding: done.value");
+}
+
+#[test]
+fn alternative_inputs_must_cover_tasks_children_and_waits() {
+    let routed = ALTERNATIVES
+        .replace("-> done;", "-> consume;")
+        .replace("-> done.value;", "-> consume.value;")
+        .replace("  bind third.result -> consume.value;", "")
+        .replace(
+            "process route {",
+            "error_event stopped {} CONSUMER\nprocess route { flow consume -> stopped;",
+        );
+    for consumer in [
+        "decision_task consume { input value: Number?; output result: Number? = copy; literal_expression copy { output result: Number?; expression value; } }",
+        "start_event entry { output value: Number?; } process child { flow entry -> done; bind entry.value -> done.value; } subprocess consume { process child; input value: Number?; output value: Number?; }",
+        "pause_until consume { input value: DateTime; }",
+    ] {
+        let mut missing = routed.replace("CONSUMER", consumer);
+        if consumer.starts_with("pause_until") {
+            missing = missing
+                .replace("Number?", "DateTime")
+                .replace("amount + 1", "amount")
+                .replace("amount + 2", "amount");
+        }
+        reject(&missing, "missing binding: consume.value");
+        let covered = missing.replace(
+            "flow consume -> stopped;",
+            "flow consume -> stopped; bind third.result -> consume.value;",
+        );
+        transpile(&covered).unwrap();
+    }
+}
+
+#[test]
+fn child_success_and_recovery_can_supply_one_common_input() {
+    let mut joined = include_str!("../../../examples/subprocess.bl").to_owned();
+    for outcome in ["error", "cancel", "terminate"] {
+        joined = joined.replace(&format!("-> {outcome}_done"), "-> done");
+    }
+    transpile(&joined).unwrap();
+    reject(
+        &joined.replace("bind recover_cancel.result -> done.result;", ""),
+        "missing binding: done.result",
+    );
+}
+
+#[test]
+fn parallel_joins_drop_branch_local_bindings() {
+    let examples = include_str!("../../../tools/dev-harness/examples/graph.bl");
+    let parallel = examples
+        .replace(
+            "pair_done { input result: Pair;",
+            "pair_done { input result: Number;",
+        )
+        .replace(
+            "bind both.result -> pair_done.result;",
+            "bind left.result -> pair_done.result; bind right.result -> pair_done.result;",
+        );
+    reject(&parallel, "missing binding: pair_done.result");
+
+    let optional = examples
+        .replace("offers_done { input result: List<Number>;", "offers_done { input result: Number;")
+        .replace(
+            "bind results.result -> offers_done.result;",
+            "bind left.result -> offers_done.result; bind right.result -> offers_done.result; bind fallback.result -> offers_done.result;",
+        );
+    reject(&optional, "missing binding: offers_done.result");
+
+    // A single possible conditional branch and a fallback cannot overlap.
+    let (prefix, body) = optional.split_once("process offers {").unwrap();
+    let single = body
+        .replace("flow offer_fork -> right when start.total > 1000;", "")
+        .replace("flow right -> results;", "")
+        .replace("bind start.total -> right.total;", "")
+        .replace("bind right.result -> results.value;", "")
+        .replace("bind right.result -> offers_done.result;", "");
+    transpile(&format!("{prefix}process offers {{ {single}")).unwrap();
+}
+
+#[test]
+fn xor_reentry_uses_current_join_result_and_cannot_reuse_branch_values() {
+    let cycle = XOR
+        .replace("process route {", "xor_split again {} process route { deadline queued \"1s\";")
+        .replace("flow chosen -> done;", "flow chosen -> again; flow again -> gate when chosen.result < 0; flow again -> done else;");
+    transpile(&cycle).unwrap();
+    reject(
+        &cycle.replace("chosen.result < 0", "low.result < 0"),
+        "unavailable",
+    );
+    reject(
+        &cycle.replace(
+            "again -> gate when chosen.result < 0",
+            "again -> high when chosen.result > 0",
+        ),
+        "incompatible split",
+    );
+    let ambiguous = cycle.replace(
+        "bind chosen.result -> done.result;",
+        "bind low.result -> done.result; bind high.result -> done.result;",
+    );
+    reject(&ambiguous, "ambiguous binding");
+}
+
+#[test]
+fn parallel_join_reentry_matches_only_the_current_split() {
+    let cycle = include_str!("../../../tools/dev-harness/examples/graph.bl")
+        .replace("process parallel {", "xor_split again {} process parallel { deadline queued \"1s\";")
+        .replace("flow both -> pair_done;", "flow both -> again; flow again -> parallel_fork when both.result.left < 0; flow again -> pair_done else;");
+    transpile(&cycle).unwrap();
+    let extra = cycle
+        .replace(
+            "Pair = {left: Number,",
+            "Pair = {extra: Number, left: Number,",
+        )
+        .replace(
+            "split parallel_fork; input left",
+            "split parallel_fork; input extra: Number; input left",
+        );
+    let error = blkit::transpile_diagnostic(&extra, "join.bl").unwrap_err();
+    assert!(
+        error.message.contains("join input") && error.message.contains("both.extra"),
+        "{error}"
+    );
+    let start = extra.find("input extra:").unwrap() + "input ".len();
+    assert_eq!(error.span, Some(start..start + "extra".len()));
+}
+
+#[test]
+fn project_availability_errors_point_to_the_input_or_expression_before_emission() {
+    let root = tempfile::tempdir().unwrap();
+    std::fs::write(
+        root.path().join("blkit.toml"),
+        "[project]\nname = \"routes\"\nblkit = \"0.1.0\"\nbuild_target = \"crate\"\n",
+    )
+    .unwrap();
+    let cases = [
+        (SIMPLE.replace(
+            "process route {",
+            "process route { repeat_pre echo while echo.result < 3 initial echo.result max_iterations 2;",
+        ), "flow.bl", "initial echo.result", "initial ".len()),
+        (SIMPLE.replace(
+            "process route {",
+            "process route { repeat_pre echo while echo.result < 3 initial echo.result + echo.result max_iterations 2;",
+        ), "flow.bl", "initial echo.result", "initial ".len()),
+        (XOR.replace("when start.amount", "when high.result"), "flow.bl", "when high.result", "when ".len()),
+        (SIMPLE
+            .replace("start { output amount: Number;", "start { output amount: List<Number>;")
+            .replace("done { input result: Number;", "done { input result: List<Number>;")
+            .replace("process route {", "process route { multi_instance echo each echo.result parallel;"),
+            "flow.bl", "each echo.result", "each ".len()),
+        (ALTERNATIVES.replace("bind third.result -> done.value;", ""), "nodes.bl", "input value: Number?", "input ".len()),
+    ];
+    for (source, path, needle, offset) in cases {
+        let index = source.find("process route").unwrap();
+        let nodes = &source[..index];
+        let header = source.split("start_event").next().unwrap();
+        let flow = format!("{header}# café\n{}", &source[index..]);
+        std::fs::write(root.path().join("nodes.bl"), nodes).unwrap();
+        std::fs::write(root.path().join("flow.bl"), &flow).unwrap();
+        let error = blkit::project::Project::load(root.path())
+            .unwrap()
+            .transpile()
+            .unwrap_err();
+        let body = if path == "flow.bl" {
+            flow.as_str()
+        } else {
+            nodes
+        };
+        let byte = body.find(needle).unwrap() + offset;
+        assert!(
+            error.contains(&format!("{path}: ")) && error.contains(&format!("at byte {byte}")),
+            "{error}"
+        );
+        assert!(!root.path().join(".blkit/src/lib.rs").exists());
+    }
+}
+
+#[test]
+fn orphaned_route_annotations_cannot_panic_validation() {
+    let mut program = parse(&XOR.replace("when start.amount", "when high.result")).unwrap();
+    let graph = program.processes[0].source_graph.as_mut().unwrap();
+    graph.flows = vec![("start".into(), "done".into())];
+    assert!(
+        validate(&program)
+            .unwrap_err()
+            .contains("route without matching flow")
+    );
+}
+
+#[test]
+fn availability_locations_allow_nodes_named_like_statements() {
+    for name in [
+        "flow",
+        "repeat_pre",
+        "repeat_post",
+        "multi_instance",
+        "initial",
+    ] {
+        let source = SIMPLE.replace("process route {", "process route { repeat_pre echo while echo.result < 3 initial echo.result max_iterations 2;").replace("echo", name);
+        let error = blkit::transpile_diagnostic(&source, "loop.bl").unwrap_err();
+        let start = source.find(&format!(" initial {name}.result")).unwrap() + " initial ".len();
+        assert!(error.message.contains("unavailable"), "{error}");
+        assert_eq!(
+            error.span,
+            Some(start..start + name.len() + ".result".len()),
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn unreachable_child_candidate_is_invalid_even_with_a_valid_recovery_binding() {
+    let source = include_str!("../../../examples/subprocess.bl").replace(
+        "bind called.result -> done.result;",
+        "bind called.result -> done.result; bind called.result -> error_done.result;",
+    );
+    reject(&source, "unavailable");
+}
+
+#[test]
+fn and_join_discards_the_candidate_used_only_on_the_exceptional_path() {
+    let base = include_str!("../../../tools/dev-harness/examples/graph.bl");
+    let (definitions, _) = base.split_once("process decide").unwrap();
+    let source = format!(
+        r#"{definitions}
+end_event child_done {{ input result: Number; }}
+error_event failed {{}}
+subprocess called {{ process child; input total: Number; output result: Number; }}
+process child {{ flow start -> child_done; bind start.total -> child_done.result; }}
+process parent {{
+ flow start -> parallel_fork;
+ flow parallel_fork -> left as left;
+ flow parallel_fork -> right as right;
+ flow left -> called;
+ flow called -> both;
+ flow called -> review_order on error;
+ flow right -> both;
+ flow both -> fallback;
+ flow fallback -> review_order;
+ flow review_order -> failed;
+ bind start.total -> left.total;
+ bind start.total -> right.total;
+ bind left.result -> called.total;
+ bind called.result -> both.left;
+ bind right.result -> both.right;
+ bind start.total -> fallback.total;
+ bind left.result -> review_order.total;
+ bind fallback.result -> review_order.total;
+}}"#
+    );
+    transpile(&source).unwrap();
+    reject(
+        &source.replace(
+            "bind left.result -> review_order.total;",
+            "bind start.total -> review_order.total;",
+        ),
+        "ambiguous",
+    );
+}
