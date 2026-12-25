@@ -1410,13 +1410,16 @@ async fn distributed_deadline_precedes_iteration_bound_and_late_claim_writes() {
         graph
     };
     let control = DistributedControl::new(store.clone());
+    // Allow the full task-entry window for admission and the first claim. The
+    // gate keeps the completion late even when dispatch is nearly immediate.
+    let entry_window = Duration::from_secs(2);
     let worker = Arc::new(
         DistributedWorker::new(
             store.clone(),
             "bound-worker",
             vec![
-                graph("short", Duration::from_millis(100)),
-                graph("long", Duration::from_secs(2)),
+                graph("short", entry_window),
+                graph("long", Duration::from_secs(10)),
             ],
             1,
             5000,
@@ -1432,14 +1435,14 @@ async fn distributed_deadline_precedes_iteration_bound_and_late_claim_writes() {
         let worker = worker.clone();
         tokio::spawn(async move { worker.run_once().await })
     };
-    tokio::time::timeout(Duration::from_secs(2), async {
+    tokio::time::timeout(entry_window, async {
         while !entered.load(Ordering::SeqCst) {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
     })
     .await
     .unwrap();
-    tokio::time::sleep(Duration::from_millis(125)).await;
+    tokio::time::sleep(entry_window + Duration::from_millis(25)).await;
     control.reconcile_once().await.unwrap();
     release.store(true, Ordering::SeqCst);
     running.await.unwrap().unwrap();

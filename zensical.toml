@@ -1,0 +1,34 @@
+[project]
+site_name = "BLKit"
+site_description = "Build, test and operate business processes with BLKit"
+docs_dir = "docs/users"
+site_dir = "site"
+nav = [
+  { "Home" = "index.md" },
+  { "First project" = "start.md" },
+  { "Examples" = [
+    { "Choose a guide" = "examples/index.md" },
+    { "Course admission" = "examples/admission.md" },
+    { "Shipping rate calculator" = "examples/shipping.md" },
+    { "SaaS subscription pricing engine" = "examples/subscription.md" },
+    { "Invoice processing workflow" = "examples/invoice.md" },
+    { "Employee onboarding" = "examples/onboarding.md" },
+    { "Insurance claim assessment" = "examples/claim.md" },
+    { "Customer discount eligibility" = "examples/discount.md" },
+    { "Product return and refund" = "examples/returns.md" },
+    { "Order fulfillment process" = "examples/fulfillment.md" },
+    { "Employee expense approval" = "examples/expense.md" },
+    { "Australian personal income tax calculator" = "examples/tax.md" },
+  ] },
+  { "Model rules" = "model.md" },
+  { "Test and diagnose" = "diagnose.md" },
+  { "Build and operate" = "operate.md" },
+]
+
+[project.theme]
+font = false
+features = ["navigation.sections", "navigation.top", "content.code.copy"]
+
+[project.validation.links]
+not_found = "warn"
+anchors = "warn"

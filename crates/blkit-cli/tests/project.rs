@@ -2493,7 +2493,13 @@ fn switching_project_target_keeps_lockfile_and_only_selected_binary() {
     assert!(!root.join(".blkit/src/bin/orders-server.rs").exists());
 }
 
-fn http_request(port: u16, method: &str, path: &str, body: &str) -> serde_json::Value {
+fn http_request(
+    port: u16,
+    method: &str,
+    path: &str,
+    body: &str,
+    expected: u16,
+) -> serde_json::Value {
     use std::{
         io::{Read, Write},
         net::TcpStream,
@@ -2507,7 +2513,7 @@ fn http_request(port: u16, method: &str, path: &str, body: &str) -> serde_json::
     let mut response = String::new();
     connection.read_to_string(&mut response).unwrap();
     assert!(
-        response.starts_with("HTTP/1.1 200") || response.starts_with("HTTP/1.1 202"),
+        response.starts_with(&format!("HTTP/1.1 {expected} ")),
         "{response}"
     );
     serde_json::from_str(response.split_once("\r\n\r\n").unwrap().1).unwrap()
@@ -2668,12 +2674,13 @@ fn project_server_executes_compiled_process_over_loopback_rest() {
         "POST",
         "/processes/orders/1/route/instances",
         "{\"input\":\"7\"}",
+        202,
     )["id"]
         .as_str()
         .unwrap()
         .to_owned();
     let result = loop {
-        let item = http_request(port, "GET", &format!("/instances/{id}"), "");
+        let item = http_request(port, "GET", &format!("/instances/{id}"), "", 200);
         if item["status"] == "completed" {
             break item;
         }
@@ -2792,3 +2799,6 @@ fn project_requires_at_least_one_discovered_source() {
     let error = blkit::project::Project::load(&root).err().unwrap();
     assert!(error.contains("no .bl files"), "{error}");
 }
+
+#[path = "support/user_guides.rs"]
+mod user_guides;

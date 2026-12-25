@@ -33,3 +33,5 @@ rustc-ice-*.txt
 # Local editor settings and task reports
 /.vscode/
 /.superpowers/
+
+/site/
