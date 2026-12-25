@@ -26,6 +26,27 @@ implementations, large futures and undocumented unsafe blocks. The dev
 harness allows generated fixture names, unused helpers and expression
 parentheses inside its generated modules. Keep those exceptions local.
 
+## Delivery tests
+
+- Run heavyweight Cargo commands one at a time against the shared target.
+  This includes generated consumers, rustdoc, Clippy and workspace tests.
+  Leave each command's internal scheduling intact.
+- Start with a failing case. For compiler changes, cover all three levels
+  where applicable. Check that invalid source produces a diagnostic before
+  Rust emission, compile a valid generated consumer, then execute it and
+  assert the business result. Exercise literals as well as variables,
+  shadowing and alternative paths when they affect the change.
+- For changes spanning the compiler and runtime, compile one representative
+  generated scope and one handwritten graph early, before porting all
+  fixtures. Use `mise run test-fast` for source checks and
+  `mise run test-generated <name>` for a selected generated consumer.
+  When a batch fails, inspect its first Rust diagnostic and isolate the
+  relevant consumer before counting independent defects.
+- For each new persisted field, exercise a valid round trip and a valid
+  value in the wrong location, such as another activation or branch.
+  Verify recovery rejects incompatible data before dispatch and preserves
+  committed progress. Include restart and handoff when both are affected.
+
 ## Targeted analysis
 
 Run `mise install` to install the pinned tools. These checks are on demand.

@@ -31,15 +31,64 @@ Standalone planning, verification or sync requests stay within their scope.
    to `origin`. Report the branch and worktree path and wait for explicit
    apply. Commit and push subsequent proposal updates there too.
 
+## Establish the starting baseline
+
+Before implementation, identify the exact base commit. Keep a delivery
+record outside the worktree so it survives cleanup. With `CARGO_TARGET_DIR`
+set to the primary checkout's existing absolute target, run these checks in the
+feature worktree. Use a fresh directory for each attempt.
+
+```sh
+base=$(git merge-base HEAD origin/experiment-01)
+evidence=$(mktemp -d "${CARGO_TARGET_DIR:?}/delivery.XXXXXX") || exit 1
+{
+  git rev-parse "$base" HEAD 'HEAD^{tree}' HEAD:Cargo.lock
+  git status --short
+  rustc -Vv
+  cargo -V
+  python3 --version
+  du -sh "$CARGO_TARGET_DIR"
+  df -h "$CARGO_TARGET_DIR" .
+  docker version
+} >"$evidence/environment.log" 2>&1
+cat "$evidence/environment.log"
+```
+
+- Check disk headroom against the [test budgets](../reference.md#build-storage) and
+  previous peak. At the warning threshold, report the size, age and
+  ownership of old project executables. Preserve shared caches and active
+  builds. Verify both the container endpoint and CLI before long runs.
+- Check for a passing full workspace run on the starting code. Compare
+  the previous tested revision with this base using `git diff`, including
+  any changes between testing and publication. Check the lockfile, test
+  command, toolchain, build settings, service versions and configuration.
+  Reuse the result only if those inputs match. Record the evidence and
+  explain any differences, such as an OpenSpec archive with no effect
+  on tests. If evidence is missing or inputs differ, run the full command
+  in [AGENTS.md](../../AGENTS.md#navigation-and-verification) on the
+  clean baseline first. Resolve or report baseline failures before
+  attributing a regression to the feature.
+- Run `mise run audit` early against the baseline and record findings by
+  advisory ID. Distinguish inherited findings from new ones. Resolve
+  their disposition before review and repeat the audit after dependency
+  changes. Keep logs free of credentials.
+
 ## Apply and verify
 
 1. Test each task, update its checkbox and commit each coherent working
    increment. Group tightly coupled tasks. Push checkpoints to the feature
    branch and record the last pushed commit. Stage only change-owned paths.
-2. Follow the [quality and review requirements](../../AGENTS.md#code-quality).
-   Review the entire change since its branch point, including committed
-   work. Complete required reviews and commit any fixes.
-3. Always run `openspec-verify-change` (Pi `/opsx-verify`) for this change.
+2. Follow the [quality and review requirements](../../AGENTS.md#code-quality)
+   and the [test strategy](rust-tooling.md#delivery-tests). Save the
+   command, revision, working tree changes, profile, individual test names,
+   exit status, elapsed time and peak target size for each verification
+   run. Keep failed attempts and fixes in the delivery record. Count
+   overlapping runs separately.
+3. Give each required reviewer the same base and completed tip. Use fresh
+   independent reviewers and keep their findings private from each other.
+   Include committed changes and callers. Record the decision and reason
+   for each finding, regressions added and results of affected reruns.
+4. Always run `openspec-verify-change` (Pi `/opsx-verify`) for this change.
    Finish the read-only report, fix every CRITICAL and WARNING finding,
    commit, retest and repeat verification until neither remains. Resolve
    missing evidence for applicable checks. Suggestions are advisory.
@@ -50,7 +99,8 @@ Standalone planning, verification or sync requests stay within their scope.
    `origin/experiment-01`. Resolve integration issues, preserving both
    changes. Recheck affected work and repeat verification after integration
    changes. Complete full verification on the integrated implementation.
-   Record the base and verified pre-sync commit IDs.
+   Require a passing full run before merging, even when the starting
+   baseline was reused. Record the base and verified pre-sync commit IDs.
 2. Run `openspec-sync-specs` (Pi `/opsx-sync`) for applicable deltas, validate
    the resulting specs, then run `openspec-archive-change` (Pi
    `/opsx-archive`). Choose **Archive now** once synced. Never bypass a
@@ -74,6 +124,10 @@ Standalone planning, verification or sync requests stay within their scope.
    then delete the local branch. Squash merges may require `git branch -D`
    after confirming the unchanged tip and matching squash tree. Never
    force-remove a worktree.
-6. Confirm both feature refs and the worktree are gone. Report the squash
+6. Link the tested revision and full run to the final feature tip and
+   published squash commit in the delivery record. Check the intervening
+   diff and note any differences for the next baseline. Summarize failures,
+   rework and what would have caught them earlier.
+   Confirm both feature refs and the worktree are gone. Report the squash
    commit, archive path and verification results. If publication fails or
    cannot be confirmed, retain the feature branch and worktree for recovery.
