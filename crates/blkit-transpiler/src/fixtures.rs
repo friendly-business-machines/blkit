@@ -183,3 +183,27 @@ pub(crate) fn decimal(digits: &str) -> Option<Decimal> {
         Decimal::from_str_exact(digits).ok()
     }
 }
+
+#[cfg(test)]
+mod properties {
+    use super::*;
+    use proptest::prelude::*;
+
+    proptest! {
+        #[test]
+        fn scientific_literals_preserve_decimal_value(coefficient in any::<i64>(), scale in 0..=28u32) {
+            let source = format!("{coefficient}e-{scale}");
+            let mut parser = Parser::new(&source);
+            let literal = parser.literal(0).unwrap();
+            prop_assert!(parser.finished());
+            let expected = Decimal::from_i128_with_scale(i128::from(coefficient), scale);
+            prop_assert_eq!(decimal(&literal.to_string()), Some(expected));
+        }
+
+        #[test]
+        fn excess_mantissa_precision_is_rejected(zeros in 28..60usize, digit in 1..=9u8) {
+            let source = format!("0.{}{digit}e1", "0".repeat(zeros));
+            prop_assert_eq!(decimal(&source), None);
+        }
+    }
+}

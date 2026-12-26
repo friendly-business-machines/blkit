@@ -9,3 +9,10 @@ enabled_tools = [
     "search_for_pattern",
 ]
 startup_timeout_sec = 60
+
+# Optional per-session trial after indexing the active worktree.
+[mcp_servers.codegraph]
+enabled = false
+command = "mise"
+args = ["run", "--raw", "--quiet", "codegraph", "--", "serve", "--mcp", "--path", ".", "--no-telemetry"]
+startup_timeout_sec = 60

@@ -8,6 +8,51 @@ fixtures with `rg` as semantic references can miss them.
 Use `rtk` only for optional previews. It can omit matches, hunks and
 diagnostic details. Keep required verification commands unchanged.
 
+## Optional CodeGraph trial
+
+Start in the worktree you intend to inspect. The mise task pins CodeGraph
+and disables telemetry and update checks. Initialise once per worktree.
+The index stays in the self-ignored `.codegraph/` directory. The launcher
+checks for a local index so a new feature worktree under `.worktree/`
+cannot silently use the primary checkout's index.
+
+```sh
+mise run codegraph -- init --yes --local-only
+mise run codegraph -- status
+codex -c mcp_servers.codegraph.enabled=true
+```
+
+The project MCP entry is opt-in for each Codex session. It exposes
+exploration, caller, callee, impact and status queries. Check the reported
+project path before following references. The server watches files while
+connected. After switching revisions or working offline, run
+`mise run codegraph -- sync` before relying on CLI results.
+
+Start with a symbol name when you have one. A broad exploration can
+return thousands of characters of source. Limit the file count or use
+`callers` when you only need references. These CLI examples also work
+outside an MCP session.
+
+```sh
+# Before proposing a change, compare the two reply consumers.
+mise run codegraph -- explore --max-files 2 consume_response
+# Before editing, find callers that a change could affect.
+mise run codegraph -- impact accept_response_with_attachments
+# During independent review, trace both local and PostgreSQL consumers.
+mise run codegraph -- callers consume_response
+```
+
+Confirm important edges in source with Serena or `rg`. Use `rg` for `.bl`
+files, macros and generated Rust templates. A missing graph edge cannot
+establish that a caller is absent. Keep each reviewer's notes private
+until adjudication.
+
+For the next retro, record the question, tool used, navigation calls,
+elapsed investigation time, context size and any missed callers or review
+findings in the delivery record. Label character counts separately when
+token counts are unavailable. Compare similar questions using the existing
+tools and record index setup separately. This trial is optional.
+
 ## Rust checks
 
 - `mise run lint` runs the same Rust lint checks as pull request CI.
@@ -46,6 +91,72 @@ parentheses inside its generated modules. Keep those exceptions local.
   value in the wrong location, such as another activation or branch.
   Verify recovery rejects incompatible data before dispatch and preserves
   committed progress. Include restart and handoff when both are affected.
+
+### Property tests
+
+Proptest runs as a development dependency in the transpiler and core.
+`mise run test-fast` checks exact scientific notation and rejects excess
+mantissa precision. The local workspace suite also varies batch inputs,
+completion order and checkpoint position across sequential and parallel
+execution. It checks that restoration preserves output order and skips
+committed items.
+
+Use `PROPTEST_CASES=1024 mise run test-fast` for a deeper compiler check.
+When a property fails, save the minimal example and the reported seed.
+Keep relevant regression seeds alongside the tests and add a focused
+example when it clarifies the invariant.
+
+### Stress tests
+
+For changes to scheduling, cancellation or worker ownership, repeat the
+affected test before long verification runs. Use the exact Rust name,
+including any module path. The optional second argument is a positive
+count and defaults to 12.
+
+```sh
+mise run test-stress cancelling_async_task_drops_its_pending_future 3
+# Requires the container services used by the full suite.
+mise run test-stress distributed_takeover_keeps_prior_cycle_activation_committed
+```
+
+Nextest runs matching workspace tests serially with retries disabled.
+An empty selection fails. Record the test name, repetition count and any
+failing iteration. The full single-threaded Cargo suite remains required.
+
+### Build timings
+
+The build wrapper requests Cargo timing reports for top-level `test` and
+`nextest run` commands. Use the timestamped HTML file in
+`$CARGO_TARGET_DIR/cargo-timings/` (normally `target/cargo-timings/`).
+The latest-report alias can change on the next build. Nested fixture
+builds are excluded. Track compilation time separately from test execution
+and compare runs with similar caches, profiles and job counts.
+
+### Delivery cleanup
+
+After publication and worktree removal, run these commands in the primary
+Linux checkout with the shared `target/` idle. Use the absolute path to the
+[passing workspace log](openspec-delivery.md#integrate-and-publish).
+Review the file list and reasons before applying. Save the output alongside
+the delivery evidence.
+
+```sh
+mise run clean-delivery -- --test-log "$full_log"
+mise run clean-delivery -- --test-log "$full_log" --apply
+```
+
+By default the command previews BLKit libraries and Rust metadata whose
+compiler records point to a missing, unregistered `.worktree/` checkout.
+The log adds integration-test executables over 24 hours old when a newer
+executable for the same package and test passed. The log must end with
+`cargo-test-exit=0`. Omit `--test-log` if another worktree is registered or
+the log is unavailable. Defer cleanup while builds or tests are running.
+
+The command recognises the pinned toolchain's Linux debug output layout.
+It leaves dependencies, linked files, unknown outputs, logs and failed
+test scratch directories in place. If the command cannot establish
+ownership or obtain the locks, record what it skipped and why. Never
+clear the shared target or container storage to meet a budget.
 
 ## Targeted analysis
 

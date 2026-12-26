@@ -343,6 +343,12 @@ def execute(args, budget):
         scratch = inherited
     packages = disposable_packages(manifest, data, scratch) if cleanup else []
     private = not nested and args[0] in ('test', 'nextest')
+    # Keep a timestamped build report per suite. Generating one for each
+    # disposable consumer would flood the shared target with reports.
+    if not nested and (args[0] == 'test' or args[:2] == ['nextest', 'run']):
+        end = args.index('--') if '--' in args else len(args)
+        if not any(arg.split('=', 1)[0] == '--timings' for arg in args[:end]):
+            args = [*args[:end], '--timings', *args[end:]]
     if private:
         scratch = Path(tempfile.mkdtemp(prefix='run-', dir=scratch))
     env.update(TMPDIR=str(scratch), TEMP=str(scratch), TMP=str(scratch))

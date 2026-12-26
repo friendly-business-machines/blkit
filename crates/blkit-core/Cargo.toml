@@ -43,6 +43,7 @@ tempfile = "3.27.0"
 async-trait = "0.1"
 futures-util = "0.3"
 log = "0.4"
+proptest = { version = "1", default-features = false, features = ["std"] }
 testcontainers-modules = { version = "=0.15.0", features = ["postgres"] }
 tokio = { version = "1", features = ["io-util"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }

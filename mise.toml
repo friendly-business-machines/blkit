@@ -110,6 +110,11 @@ raw = true
 description = "Run quick transpiler tests without generated consumers or the 100k declaration stress test"
 run = "python3 tools/cargo-test.py test --locked -p blkit-transpiler --lib --test language --test graph_syntax --test graph_validation --test nullable --test table_rows -- --skip compiler::diagnostic_tests::many_invalid_declarations_bound_chumsky_errors_before_mapping"
 
+[tasks.clean-delivery]
+raw = true
+description = "Preview obsolete BLKit outputs in the primary target. Pass --apply to remove them"
+run = "python3 tools/clean-delivery.py"
+
 [tasks.test-generated]
 raw = true
 description = "Run generated consumers in batches or select individual tests by name"
@@ -119,6 +124,25 @@ run = "python3 tools/cargo-test.py test --locked -p blkit-transpiler --test gene
 raw = true
 description = "Run local workspace tests without containers or the generated consumer suite"
 run = "python3 tools/cargo-test.py nextest run --locked --workspace --profile local"
+
+[tasks.test-stress]
+raw = true
+description = "Repeat an exact workspace test name serially, including container tests"
+usage = '''
+arg "<test>" help="Fully qualified Rust test name, including module path"
+arg "[count]" default="12" help="Positive number of repetitions"
+'''
+run = '''
+case "$usage_test" in
+  ''|-*) echo "provide an exact Rust test name" >&2; exit 2 ;;
+esac
+case "$usage_count" in
+  ''|0*|*[!0-9]*) echo "count must be a positive integer" >&2; exit 2 ;;
+esac
+exec python3 tools/cargo-test.py nextest run --locked --workspace \
+  --test-threads 1 --retries 0 --no-tests fail --stress-count "$usage_count" \
+  -- --exact "$usage_test"
+'''
 
 [tasks.openspec-codex]
 description = "Refresh Codex OpenSpec skills in .agents/skills"
@@ -140,3 +164,9 @@ XDG_CONFIG_HOME="$config" openspec init --tools pi --no-animation
 [tasks.serena]
 description = "Serve read-only Rust navigation to Codex over stdio"
 run = "python3 tools/serena-mcp.py"
+
+[tasks.codegraph]
+description = "Query the optional local CodeGraph index for this worktree"
+tools = { "npm:@colbymchenry/codegraph" = "1.6.7" }
+env = { CODEGRAPH_TELEMETRY = "0", CODEGRAPH_NO_UPDATE_CHECK = "1", CODEGRAPH_MCP_TOOLS = "explore,callers,callees,impact,status" }
+run = "sh scripts/codegraph.sh"

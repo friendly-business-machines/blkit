@@ -17,6 +17,20 @@ SPEC.loader.exec_module(BUILD)
 
 
 class CargoResources(unittest.TestCase):
+    def test_timing_reports_only_for_top_level_test_builds(self):
+        with self.temporary_directory() as tmp, patch.object(BUILD, 'run', return_value=0) as run:
+            with patch.dict(os.environ, CARGO_TARGET_DIR=tmp):
+                for args in (['test', '--workspace'], ['nextest', 'run', '--locked']):
+                    BUILD.main([*args, '--', 'example'])
+                    command = run.call_args.args[0]
+                    self.assertIn('--timings', command[:command.index('--')])
+                    self.assertEqual(command[-2:], ['--', 'example'])
+                    BUILD.main([*args, '--timings'])
+                    self.assertEqual(run.call_args.args[0].count('--timings'), 1)
+                for args in (['--nested', 'test'], ['nextest', 'list'], ['check']):
+                    BUILD.main(args)
+                    self.assertNotIn('--timings', run.call_args.args[0])
+
     def temporary_directory(self, **kwargs):
         target = Path(os.environ.get('CARGO_TARGET_DIR', BUILD.ROOT / 'target')).resolve()
         BUILD.prepare_target(target)
@@ -376,6 +390,106 @@ class CargoResources(unittest.TestCase):
     def cargo(self, args, env):
         result = subprocess.run(['cargo', *args], env=env, capture_output=True)
         self.assertEqual(result.returncode, 0, result.stderr.decode())
+
+
+@unittest.skipUnless(sys.platform.startswith("linux"), "Linux Cargo target layout")
+class DeliveryCleanup(unittest.TestCase):
+    def setUp(self):
+        spec = importlib.util.spec_from_file_location('cleanup', Path(__file__).with_name('clean-delivery.py'))
+        self.cleanup = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(self.cleanup)
+        tmp = CargoResources().temporary_directory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name).resolve() / 'blkit'
+        self.target = self.root / 'target'
+        BUILD.prepare_target(self.target)
+        self.debug = self.target / 'debug'
+        self.debug.mkdir()
+        for name in ('.cargo-lock', '.cargo-build-lock', '.cargo-artifact-lock'):
+            (self.debug / name).touch()
+        self.tree = self.root / '.worktree' / 'merged'
+        self.log = self.root / 'full.log'
+
+    def artifact(self, key, source, name='blkit_core', crate='blkit-core'):
+        out = self.debug / 'build' / crate / (key * 16) / 'out'
+        out.mkdir(parents=True)
+        stem = f'{name}-{key * 16}'
+        binary = out / (f'lib{stem}.rlib' if name == 'blkit_core' else stem)
+        binary.write_bytes(b'!<arch>\n' if name == 'blkit_core' else b'\x7fELF')
+        binary.chmod(0o755)
+        (out / f'{stem}.d').write_text(f'{binary}: {source}\n')
+        return binary
+
+    def clean(self, *, apply=False, log=None, registered=()):
+        with patch('sys.stdout', new_callable=io.StringIO) as output:
+            self.cleanup.clean(self.root, {self.root, *registered}, log, apply)
+            return output.getvalue()
+
+    def test_removed_worktree_only_and_idempotent(self):
+        source = 'crates/blkit-core/src/lib.rs'
+        gone = self.artifact('a', self.tree / source)
+        keep = [self.artifact('b', self.root / source), self.artifact('c', source),
+                self.artifact('d', self.root / 'unrelated' / source),
+                self.artifact('e', self.tree / source, crate='turso_core')]
+        unknown = self.artifact('f', self.tree / source)
+        unknown.write_text('unknown data')
+        keep.append(unknown)
+        self.assertIn(gone.name, self.clean())
+        self.assertTrue(gone.exists())
+        self.clean(apply=True, registered=[self.tree])
+        self.assertTrue(gone.exists())
+        self.tree.mkdir(parents=True)
+        self.clean(apply=True)
+        self.assertTrue(gone.exists())
+        self.tree.rmdir()
+        self.clean(apply=True)
+        self.assertFalse(gone.exists())
+        self.clean(apply=True)
+        self.assertTrue(all(p.exists() for p in keep))
+
+    def test_skip_links_and_refuse_busy_or_untagged_target(self):
+        source = self.tree / 'crates/blkit-core/src/lib.rs'
+        item = self.artifact('1', source)
+        linked = self.artifact('2', source)
+        other = self.root / 'unrelated'
+        linked.rename(other)
+        linked.symlink_to(other)
+        alias = self.root / 'alias'
+        os.link(item, alias)
+        self.clean(apply=True)
+        self.assertTrue(linked.is_symlink() and item.exists() and other.exists())
+        alias.unlink()
+        import fcntl
+        with (self.debug / '.cargo-build-lock').open('rb') as active:
+            fcntl.flock(active, fcntl.LOCK_EX)
+            with self.assertRaises(BlockingIOError):
+                self.clean(apply=True)
+        (self.target / 'CACHEDIR.TAG').unlink()
+        with self.assertRaises((RuntimeError, OSError)):
+            self.clean(apply=True)
+        self.assertTrue(item.exists())
+
+    def test_replacement_requires_successful_evidence_and_old_binary(self):
+        old, recent, current = [self.artifact(k, 'crates/blkit-core/tests/engine.rs', name='engine')
+                                for k in '123']
+        os.utime(old, (1, 1))
+        log = f'     Running tests/engine.rs ({current.relative_to(self.root)})\n'
+        self.clean(apply=True)
+        self.assertTrue(old.exists())
+        complete = log + 'test result: ok. 1 passed; 0 failed\nblkit test target peak: 1.00 GiB\n'
+        for bad in [log, complete, complete + 'cargo-test-exit=1\n',
+                    log + 'test result: FAILED. 0 passed; 1 failed\n']:
+            self.log.write_text(bad)
+            with self.assertRaises(RuntimeError):
+                self.clean(apply=True, log=self.log)
+        self.assertTrue(old.exists())
+        self.log.write_text(complete + 'cargo-test-exit=0\n')
+        with self.assertRaises(RuntimeError):
+            self.clean(apply=True, log=self.log, registered=[self.tree])
+        self.assertTrue(old.exists())
+        self.clean(apply=True, log=self.log)
+        self.assertFalse(old.exists())
+        self.assertTrue(current.exists() and recent.exists())
 
 
 if __name__ == '__main__':

@@ -2095,6 +2095,36 @@ async fn bound_work_rejects_cross_execution_stale_and_duplicate_completions() {
     assert_eq!(graph.run(&input, &mut state).unwrap(), input);
 }
 
+proptest::proptest! {
+    #[test]
+    fn batch_checkpoint_preserves_order_and_skips_committed_items(
+        items in proptest::collection::vec(proptest::prelude::any::<i16>(), 0..16),
+        schedule in proptest::collection::vec(0..16usize, 0..16),
+        parallel in proptest::prelude::any::<bool>(),
+    ) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let count = Arc::clone(&calls);
+        let graph = multi_graph(parallel, Arc::new(move |item, _| {
+            count.fetch_add(1, Ordering::Relaxed);
+            Ok(item.clone())
+        }));
+        let input = json!(items);
+        let mut state = graph.checkpoint(&input).unwrap();
+        for choice in schedule.into_iter().take(items.len()) {
+            let ready = graph.runnable(&state);
+            let task = ready[choice % ready.len()].0;
+            graph.step(&input, &mut state, task).unwrap();
+        }
+        let bytes = serde_json::to_vec(&state.snapshot().unwrap()).unwrap();
+        let checkpoint: GraphCheckpoint = serde_json::from_slice(&bytes).unwrap();
+        let mut restored = graph.restore(&checkpoint).unwrap();
+        proptest::prop_assert_eq!(graph.run(&input, &mut restored).unwrap(), input);
+        proptest::prop_assert_eq!(calls.load(Ordering::Relaxed), items.len());
+    }
+}
+
 #[test]
 fn multi_instance_empty_sequential_resume_and_parallel_order() {
     let graph = multi_graph(false, Arc::new(|item, _| Ok(item.clone())));

@@ -761,6 +761,8 @@ Workspace development and test builds disable debug information and incremental 
 
 Use [the Cargo helper](../tools/test-support/cargo.rs) for nested builds. Fresh temporary consumers can reuse workspace lockfile versions offline. Existing lockfiles stay intact. Use `disposable()` for compile checks and tests that finish inside Cargo. For binaries that must survive restarts, keep a [fixture](../tools/test-support/fixture.rs) alive until all children have exited. It releases its packages while the manifest still exists. Give fixtures unique package names and keep unrelated manual consumers out of the shared target because Cargo cleans by package name. Inspect retained source and logs in the scratch directory when a test fails.
 
+The target size includes retained builds from earlier deliveries. It does not measure the space required for one clean build. After removing a feature worktree, follow [delivery cleanup](development/rust-tooling.md#delivery-cleanup) to retire obsolete project outputs.
+
 ## PostgreSQL integration tests
 
 Run isolated PostgreSQL tests with the Docker-compatible container-engine socket mounted in the selected devcontainer:

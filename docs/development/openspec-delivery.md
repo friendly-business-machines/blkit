@@ -83,7 +83,11 @@ cat "$evidence/environment.log"
    command, revision, working tree changes, profile, individual test names,
    exit status, elapsed time and peak target size for each verification
    run. Keep failed attempts and fixes in the delivery record. Count
-   overlapping runs separately.
+   overlapping runs separately. Record the timestamped
+   [Cargo timing report](rust-tooling.md#build-timings) for each test build.
+   For concurrency changes, record any [stress runs](rust-tooling.md#stress-tests).
+   If using the [CodeGraph trial](rust-tooling.md#optional-codegraph-trial),
+   include its navigation measurements in the retro.
 3. Give each required reviewer the same base and completed tip. Use fresh
    independent reviewers and keep their findings private from each other.
    Include committed changes and callers. Record the decision and reason
@@ -101,6 +105,20 @@ cat "$evidence/environment.log"
    changes. Complete full verification on the integrated implementation.
    Require a passing full run before merging, even when the starting
    baseline was reused. Record the base and verified pre-sync commit IDs.
+   Capture both output streams in a fresh file and record the actual
+   exit status for [delivery cleanup](rust-tooling.md#delivery-cleanup).
+
+   ```sh
+   full_log="$evidence/full.log"
+   (
+     status=0
+     python3 tools/cargo-test.py test --all --workspace -- --test-threads=1 >"$full_log" 2>&1 || status=$?
+     printf 'cargo-test-exit=%s\n' "$status" >>"$full_log"
+     exit "$status"
+   )
+   ```
+
+   Stop on failure and keep the log. Use a fresh path on each retry.
 2. Run `openspec-sync-specs` (Pi `/opsx-sync`) for applicable deltas, validate
    the resulting specs, then run `openspec-archive-change` (Pi
    `/opsx-archive`). Choose **Archive now** once synced. Never bypass a
@@ -124,7 +142,11 @@ cat "$evidence/environment.log"
    then delete the local branch. Squash merges may require `git branch -D`
    after confirming the unchanged tip and matching squash tree. Never
    force-remove a worktree.
-6. Link the tested revision and full run to the final feature tip and
+6. From the primary checkout, [preview and retire obsolete BLKit
+   outputs](rust-tooling.md#delivery-cleanup) using the passing full log.
+   Record the space reclaimed or the reason for deferral. Preserve shared
+   dependencies, active builds and other worktrees.
+7. Link the tested revision and full run to the final feature tip and
    published squash commit in the delivery record. Check the intervening
    diff and note any differences for the next baseline. Summarize failures,
    rework and what would have caught them earlier.
