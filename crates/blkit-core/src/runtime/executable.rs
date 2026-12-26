@@ -5,10 +5,19 @@ type Attempt<'a> = Pin<Box<dyn Future<Output = Result<NamedOutcome, String>> + S
 
 pub(crate) trait WorkerProcess {
     fn children(&self) -> Vec<&str>;
+    fn services(&self) -> Vec<crate::outbound::Service>;
+    fn configured(&self) -> bool;
+    #[cfg(any(feature = "outbound-http", feature = "mock-http"))]
+    fn install(&mut self, transport: crate::outbound::Transport);
     #[cfg(feature = "local-persistence")]
     fn validate_input(&self, input: &Value) -> Result<(), String>;
     #[cfg(feature = "local-persistence")]
-    fn validate(&self, state: &GraphCheckpoint) -> Result<(), String>;
+    fn validate(
+        &self,
+        instance: &str,
+        input: &Value,
+        state: &GraphCheckpoint,
+    ) -> Result<(), String>;
     #[cfg(feature = "local-persistence")]
     fn resume(&self, input: &Value, state: &mut GraphCheckpoint) -> Result<(), String>;
     #[cfg(any(test, feature = "local-persistence"))]
@@ -30,6 +39,25 @@ pub(crate) trait WorkerProcess {
 }
 
 impl<D: GraphData> WorkerProcess for Process<D> {
+    fn services(&self) -> Vec<crate::outbound::Service> {
+        self.graph
+            .nodes
+            .iter()
+            .filter_map(|node| match &node.kind {
+                GraphNodeKind::Http(call) => Some(call.service),
+                _ => None,
+            })
+            .collect()
+    }
+    fn configured(&self) -> bool {
+        self.services().is_empty()
+            || !matches!(self.transport, crate::outbound::Transport::Disabled)
+    }
+    #[cfg(any(feature = "outbound-http", feature = "mock-http"))]
+    fn install(&mut self, transport: crate::outbound::Transport) {
+        self.transport = transport;
+    }
+
     fn children(&self) -> Vec<&str> {
         self.graph.child_processes().collect()
     }
@@ -40,8 +68,16 @@ impl<D: GraphData> WorkerProcess for Process<D> {
     }
 
     #[cfg(feature = "local-persistence")]
-    fn validate(&self, state: &GraphCheckpoint) -> Result<(), String> {
-        self.restore(state).map(drop)
+    fn validate(
+        &self,
+        instance: &str,
+        input: &Value,
+        state: &GraphCheckpoint,
+    ) -> Result<(), String> {
+        let live = self.restore(state)?;
+        let input = (self.graph.decode_input)(input.clone())?;
+        self.graph
+            .validate_http(&input, &live, instance, &self.transport, &self.definitions)
     }
 
     #[cfg(feature = "local-persistence")]
@@ -92,6 +128,13 @@ impl<D: GraphData> WorkerProcess for Process<D> {
         Box::pin(async move {
             let input = (self.graph.decode_input)(input.clone())?;
             let live = self.restore(&state)?;
+            self.graph.validate_http(
+                &input,
+                &live,
+                &context.id,
+                &self.transport,
+                &self.definitions,
+            )?;
             execute_named(
                 &self.graph,
                 &input,
@@ -99,6 +142,7 @@ impl<D: GraphData> WorkerProcess for Process<D> {
                 permits,
                 context,
                 &self.definitions,
+                &self.transport,
             )
             .await
         })

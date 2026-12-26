@@ -492,6 +492,42 @@ as the three alternatives to see `ambiguous binding: done.value`.
   initialized or completed result. A pre-check that skips every
   iteration returns the initial value.
 
+### Outbound HTTP requests
+
+[`examples/shipping_quote.bl`](../examples/shipping_quote.bl) asks a carrier for a quote.
+Declare `http_service carrier {}` for anonymous access or
+`http_service carrier { auth bearer; }` for bearer authentication. Use a lowercase
+ASCII service name starting with a letter, followed by letters, digits or underscores.
+All requests in a namespace and version share its declaration. The deployment supplies
+the base URL and credentials.
+
+Inside `http_request`, declare typed inputs, one success output, `service carrier;`
+and a fixed path such as `path "/quotes";`. Give every input and output a distinct
+name. Use a single slash for the root or
+slash-separated unreserved segments. Dot segments and percent escapes are invalid.
+
+- `method GET;` accepts an optional `query { destination: postcode }` mapping.
+  Use non-null String, Number or Bool inputs.
+- `method POST;` requires a JSON object mapping such as
+  `body { "postal code": postcode, weight: weight }`. The keys must be unique.
+  Each value names a declared input. Use a preceding decision for calculations.
+- Bodies and responses support String, Bool, Number, named dictionaries, lists
+  and nullable forms. Encode Numbers as decimal strings. Supply every dictionary
+  field exactly once, including nulls. The response is the success value itself.
+- The default timeout is ten seconds. Set a positive duration with `timeout "5s";`.
+  A call has one attempt unless you add a policy such as
+  `retry max_retries 2 retry_for "30s" retry_delay "1s" backoff exponential;`.
+  POST retries require `idempotency provider;` and a provider that deduplicates
+  requests for the whole retry window.
+
+Use one ordinary flow for success. Only that route receives the declared output.
+Optional `on http_failure` and POST-only `on uncertain` routes can read
+`reason: String` and `status: Number?`. These names are reserved. A missing
+HTTP status is a present null. A later visit replaces the earlier outcome.
+Direct iteration modifiers and subprocess outcome labels are invalid here.
+
+### Client input requests
+
 [`examples/input_request.bl`](../examples/input_request.bl) shows a client response port in a process. Declare `input_request review { prompt "Approve this order?"; output approved: Bool; }` as a named task peer: `prompt` must be a nonempty literal string, and at least one named, typed `output` is required. Use `flow start -> review;` and `flow review -> done;` to place the request in the route; `bind review.approved -> done.approved;` declares a typed connection from the request's `Bool` output to the end event's `Bool` input. Validate and compile the `.bl` source (without running the process) with `cargo run -p blkit-cli -- examples/input_request.bl /tmp/blkit-input-request.rs` (or `blkit examples/input_request.bl /tmp/blkit-input-request.rs` with the installed CLI).
 
 ### Answering an input request over HTTP

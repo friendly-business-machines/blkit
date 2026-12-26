@@ -58,7 +58,8 @@ impl<D: GraphData> GraphDefinition<D> {
     fn saved_role(&self, node: &str, role: &Role<D::Value>) -> Result<(), String> {
         use GraphNodeKind as Kind;
         match (role, self.node_kind(node)?) {
-            (Role::Task, Kind::Task(_) | Kind::TaskWithCancel(..) | Kind::AsyncTask(_))
+            (Role::Http(_), Kind::Http(_))
+            | (Role::Task, Kind::Task(_) | Kind::TaskWithCancel(..) | Kind::AsyncTask(_))
             | (Role::Batch(_), Kind::MultiInstance { .. } | Kind::AsyncMultiInstance { .. })
             | (Role::Request, Kind::InputRequest { .. })
             | (Role::Timer, Kind::PauseUntil(_) | Kind::PauseFor(_)) => Ok(()),
@@ -348,7 +349,8 @@ impl<D: GraphData> GraphDefinition<D> {
     fn valid_field(&self, name: &str, batch: bool) -> bool {
         self.node_kind(name).is_ok_and(|kind| match kind {
             GraphNodeKind::MultiInstance { .. } | GraphNodeKind::AsyncMultiInstance { .. } => batch,
-            GraphNodeKind::Task(_)
+            GraphNodeKind::Http(_)
+            | GraphNodeKind::Task(_)
             | GraphNodeKind::AsyncTask(_)
             | GraphNodeKind::TaskLoop(..)
             | GraphNodeKind::AsyncTaskLoop(..)

@@ -24,6 +24,7 @@ pub(crate) async fn execute_claimed(
         #[cfg(feature = "local-persistence")]
         store: None,
         claim: Some(Claim {
+            deadline_at_ms: claimed.instance.deadline_at_ms,
             store: store.clone(),
             worker_id: worker_id.clone(),
             generation: claimed.generation,
@@ -93,6 +94,9 @@ pub(crate) async fn execute_claimed(
     };
     match outcome {
         Ok(NamedOutcome::Completed(value)) => context.complete(value).await,
+        Ok(NamedOutcome::FixtureFailure(error)) => {
+            context.fail_attempt(None, &error.0).await.map(|_| ())
+        }
         Ok(NamedOutcome::Terminal(terminal)) => context.named_terminal(&terminal).await,
         // The remote store schedules the wake, unlike the local scheduler.
         Ok(NamedOutcome::Waiting(_wake)) => Ok(()),

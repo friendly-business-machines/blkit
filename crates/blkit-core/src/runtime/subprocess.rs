@@ -148,7 +148,29 @@ pub(super) fn nested_wake<D: GraphData>(
     state: &LiveState<D>,
     definitions: &Definitions<D>,
 ) -> Result<Option<i64>, String> {
+    wake_after(graph, state, definitions, i64::MIN)
+}
+
+// An already-eligible call waits for a permit or for an in-flight task.
+// Scheduling its elapsed timer again would continuously cancel that wait.
+pub(super) fn future_wake<D: GraphData>(
+    graph: &GraphDefinition<D>,
+    state: &LiveState<D>,
+    definitions: &Definitions<D>,
+) -> Result<Option<i64>, String> {
+    wake_after(graph, state, definitions, crate::store::now_ms())
+}
+
+fn wake_after<D: GraphData>(
+    graph: &GraphDefinition<D>,
+    state: &LiveState<D>,
+    definitions: &Definitions<D>,
+    http_after: i64,
+) -> Result<Option<i64>, String> {
     let mut next = graph.waiting_until(state);
+    for (_, at) in state.http_waits().filter(|(_, at)| *at > http_after) {
+        next = Some(next.map_or(at, |prior| prior.min(at)));
+    }
     for child in state.children.values() {
         for at in [child.deadline_at_ms, child.next_eligible_at_ms]
             .into_iter()
@@ -157,7 +179,12 @@ pub(super) fn nested_wake<D: GraphData>(
             next = Some(next.map_or(at, |prior| prior.min(at)));
         }
         let definition = compiled_child(graph, &child.process, definitions)?;
-        if let Some(at) = nested_wake(definition, &child.checkpoint, definitions)? {
+        // The child retry is already included above. Its HTTP calls cannot
+        // run earlier, but descendant deadlines still need to wake us.
+        let after = child
+            .next_eligible_at_ms
+            .map_or(http_after, |at| at.max(http_after));
+        if let Some(at) = wake_after(definition, &child.checkpoint, definitions, after)? {
             next = Some(next.map_or(at, |prior| prior.min(at)));
         }
     }
@@ -214,4 +241,125 @@ pub(super) fn nested_state<'a, D: GraphData>(
     } else {
         Ok(state)
     }
+}
+
+#[cfg(all(test, feature = "mock-http"))]
+#[test]
+fn http_backoff_respects_child_suspension_and_capacity() {
+    use crate::{
+        compiled_graph::{GraphLink, GraphNode, Producer},
+        fixture::Fixture,
+        outbound::{Http, Request, Service, Transport, mock::Mock},
+    };
+    struct City(Value);
+    impl From<City> for Value {
+        fn from(city: City) -> Self {
+            city.0
+        }
+    }
+    impl Producer<Fixture> for City {
+        const NODE: &'static str = "lookup";
+    }
+    const SERVICE: Service = Service {
+        name: "directory",
+        bearer: false,
+    };
+    let call = Http::<Fixture>::bind::<City>(
+        SERVICE,
+        |_, _, _| {
+            Ok(Request {
+                service: SERVICE,
+                path: "/city",
+                query: String::new(),
+                body: None,
+                provider: false,
+                timeout: Duration::from_secs(5),
+                retry: Some(crate::RetryPolicy {
+                    max_retries: 2,
+                    retry_for: Duration::from_secs(10),
+                    retry_delay: Duration::from_secs(1),
+                    backoff: "exponential",
+                }),
+                namespace: "delivery",
+                version: "1",
+                peer: "lookup",
+                inputs: Value::Null,
+            })
+        },
+        |_| Ok(City(Value::Null)),
+        |_, _| City(Value::Null),
+    );
+    let graph = GraphDefinition::<Fixture> {
+        namespace: "delivery",
+        version: "1",
+        name: "places",
+        deadline: None,
+        retry: None,
+        decode_input: Box::new(Ok),
+        nodes: vec![
+            GraphNode {
+                name: "start",
+                kind: GraphNodeKind::Start,
+            },
+            GraphNode {
+                name: "lookup",
+                kind: GraphNodeKind::Http(call),
+            },
+        ],
+        links: vec![GraphLink {
+            source: "start",
+            target: "lookup",
+            label: None,
+            fallback: false,
+            condition: None,
+            value: None,
+        }],
+    };
+    let mut child = graph.checkpoint(&Value::Null).unwrap();
+    let id = graph.ready_activations(&child)[0].0;
+    let transport = Transport::Mock(Arc::new(Mock::new("[]").unwrap()));
+    let reserve = |state: &mut _| {
+        graph
+            .reserve_http(&Value::Null, state, id, "abc", &transport)
+            .unwrap()
+    };
+    drop(reserve(&mut child).unwrap());
+    // Recovery of an interrupted GET schedules its next eligible instant.
+    assert!(reserve(&mut child).is_none());
+    let definitions = Definitions::new();
+    let at = nested_wake(&graph, &child, &definitions).unwrap().unwrap();
+    assert_eq!(
+        wake_after(&graph, &child, &definitions, at - 1).unwrap(),
+        Some(at)
+    );
+    assert_eq!(wake_after(&graph, &child, &definitions, at).unwrap(), None);
+    let mut parent = graph.checkpoint(&Value::Null).unwrap();
+    parent.inner.children.insert(
+        1,
+        ChildActivation {
+            process: "places".into(),
+            input: Value::Null,
+            checkpoint: Box::new(child),
+            entered_at_ms: at - 1000,
+            first_claimed_at_ms: Some(at - 1000),
+            attempt: 1,
+            first_failure_at_ms: Some(at - 1000),
+            next_eligible_at_ms: Some(at + 1000),
+            deadline_at_ms: None,
+        },
+    );
+    let graph = Arc::new(graph);
+    let definitions = Definitions::from([(
+        ("delivery".into(), "1".into(), "places".into()),
+        graph.clone(),
+    )]);
+    assert_eq!(
+        nested_wake(&graph, &parent, &definitions).unwrap(),
+        Some(at + 1000)
+    );
+    parent.inner.children.get_mut(&1).unwrap().deadline_at_ms = Some(at + 100);
+    assert_eq!(
+        nested_wake(&graph, &parent, &definitions).unwrap(),
+        Some(at + 100)
+    );
 }

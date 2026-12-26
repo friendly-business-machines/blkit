@@ -20,14 +20,15 @@ console = "0.16"
 indicatif = "0.18"
 miette = "7"
 postgres-protocol = "0.6.12"
+serde_json = "1"
 sha2 = "0.11.0"
+tempfile = "3.27.0"
 thiserror = "2"
-tokio = { version = "1", features = ["time", "macros"] }
+tokio = { version = "1", features = ["time", "macros", "signal", "process"] }
 tokio-postgres = "0.7.18"
 
 [dev-dependencies]
 blkit-core = { path = "../blkit-core", features = ["worker", "remote-persistence", "api-server"] }
-serde_json = "1"
-tempfile = "3.27.0"
 testcontainers-modules = { version = "=0.15.0", features = ["postgres"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "time"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }

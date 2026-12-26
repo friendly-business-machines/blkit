@@ -435,3 +435,141 @@ fn input_request_rejects_malformed_statements_and_missing_parts() {
         assert!(parse(&altered).is_err(), "accepted {malformed}");
     }
 }
+
+#[test]
+fn http_shipping_post_and_get() {
+    for source in [
+        include_str!("../../../examples/shipping_quote.bl"),
+        r#"namespace shipping; version "1";
+        http_service carrier {}
+        start_event start { output postcode: String; }
+        http_request lookup {
+            input postcode: String; method GET; service carrier; path "/zones";
+            query { "postal code": postcode }
+            output zone: String;
+        }
+        end_event done { input zone: String; }
+        process locate {
+            flow start -> lookup; bind start.postcode -> lookup.postcode;
+            flow lookup -> done; bind lookup.zone -> done.zone;
+        }"#,
+    ] {
+        let program = parse(source).unwrap();
+        validate(&program).unwrap();
+    }
+}
+
+#[test]
+fn http_rejects_unsafe_destinations_and_invalid_contracts_at_source() {
+    let source = include_str!("../../../examples/shipping_quote.bl");
+    for (before, after) in [
+        ("service carrier;", "service other;"),
+        ("service carrier;", "service Carrier;"),
+        ("service carrier;", r#"url "https://carrier";"#),
+        ("auth bearer;", "auth bearer; auth bearer;"),
+        ("auth bearer;", r#"token "inline";"#),
+        ("http_service carrier", "http_service _carrier"),
+        ("auth bearer; }", "} http_service carrier {"),
+        ("method POST;", "method PUT;"),
+        ("method POST;", "method GET;"),
+        ("method POST;", "method POST; method POST;"),
+        ("path \"/quotes\";", ""),
+        ("timeout \"5s\";", "timeout \"0s\";"),
+        ("timeout \"5s\";", "timeout 0;"),
+        ("retry_delay \"1s\"", "retry_delay \"0s\""),
+        ("max_retries 2", "max_retries x"),
+        ("idempotency provider;", ""),
+        ("output quote: ShippingQuote;", ""),
+        ("output quote:", "output status:"),
+        ("output quote:", "output second: Number; output quote:"),
+        ("currency: String", "currency: List<Date>"),
+        ("destination: postcode", "destination: missing"),
+        ("destination: postcode", "destination: postcode + 1"),
+        ("destination: postcode", "weight: postcode"),
+        ("body { destination: postcode, weight: weight }", ""),
+    ] {
+        assert!(source.contains(before));
+        let error = transpile_diagnostic(&source.replace(before, after), "http.bl").unwrap_err();
+        assert_eq!(error.source_name, "http.bl", "{before} {error}");
+        assert!(error.span.is_some(), "{after} {error}");
+    }
+    for path in [
+        "",
+        "//host",
+        "/a//b",
+        "/a/",
+        "/..",
+        "/a/./b",
+        "/%2e",
+        "/a?b",
+        "/a#b",
+        "/{id}",
+        "https://host",
+        "/a\\b",
+    ] {
+        assert!(parse(&source.replace("/quotes", path)).is_err(), "{path}");
+    }
+    for ports in [
+        "input price: Number; output price: Number;",
+        "output price: Number; input price: Number;",
+    ] {
+        let duplicate = format!(
+            r#"namespace test; version "1";
+            http_service carrier {{}}
+            http_request lookup {{ method GET; service carrier; path "/"; {ports} }}"#
+        );
+        assert!(parse(&duplicate).is_err(), "{ports}");
+    }
+    for ty in ["List<Number>", "Number?", "DateTime"] {
+        let invalid = format!(
+            r#"namespace test; version "1";
+        http_service carrier {{}}
+        http_request lookup {{ method GET; service carrier; path "/"; input value: {ty}; query {{ key: value }} output reply: Bool; }}"#
+        );
+        assert!(
+            transpile_diagnostic(&invalid, "bad.bl")
+                .unwrap_err()
+                .message
+                .contains("non-null scalar")
+        );
+    }
+}
+
+#[test]
+fn http_services_resolve_within_project_scope_only() {
+    use blkit::project::Project;
+    let dir = tempfile::tempdir().unwrap();
+    let write = |name: &str, text: &str| std::fs::write(dir.path().join(name), text).unwrap();
+    write(
+        "blkit.toml",
+        "[project]\nname='quotes'\nblkit='0.1.0'\nbuild_target='crate'",
+    );
+    let source = include_str!("../../../examples/shipping_quote.bl");
+    write(
+        "process.bl",
+        &source.replace("http_service carrier { auth bearer; }", ""),
+    );
+    let service = r#"namespace shipping; version "1"; http_service carrier { auth bearer; }"#;
+    write("service.bl", service);
+    write(
+        "zones.bl",
+        r#"namespace shipping; version "1";
+        http_request zones { method GET; service carrier; path "/zones"; output zones: List<String>; }"#,
+    );
+    let project = || Project::load(dir.path()).unwrap().programs();
+    assert_eq!(project().unwrap()[0].peer_nodes.len(), 6);
+    write("service.bl", &service.replace('1', "2"));
+    assert!(project().unwrap_err().contains("unknown HTTP service"));
+    write("service.bl", service);
+    write("again.bl", service);
+    assert!(project().unwrap_err().contains("duplicate"));
+    write(
+        "again.bl",
+        &service.replace('1', "2").replace("auth bearer;", ""),
+    );
+    assert!(
+        project()
+            .unwrap_err()
+            .contains("conflicting HTTP authentication")
+    );
+}

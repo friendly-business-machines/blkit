@@ -898,3 +898,77 @@ process parent {{
         "ambiguous",
     );
 }
+
+#[test]
+fn http_routes_clear_incompatible_outputs_and_reject_invalid_handlers() {
+    let source = r#"namespace delivery; version "1";
+        http_service carrier {}
+        start_event start { output fallback: String; }
+        http_request call { method POST; service carrier; path "/"; body {} output price: String; }
+        end_event done { input value: String; }
+        end_event failed { input value: String; }
+        error_event check {}
+        process quote {
+            flow start -> call;
+            flow call -> done;
+            bind call.price -> done.value;
+            flow call -> failed on http_failure;
+            bind call.reason -> failed.value;
+            flow call -> check on uncertain;
+        }"#;
+    validate(&parse(source).unwrap()).unwrap();
+    let status = source
+        .replace("input value: String", "input value: Number?")
+        .replace("price: String", "price: Number?")
+        .replace("call.reason", "call.status");
+    validate(&parse(&status).unwrap()).unwrap();
+    for (before, after) in [
+        ("call.price", "call.reason"),
+        ("call.reason", "call.price"),
+        ("on uncertain", "on http_failure"),
+        ("on uncertain", "on error"),
+        ("on uncertain", ""),
+        ("flow start -> call;", "flow start -> call on uncertain;"),
+        (
+            "method POST; service carrier; path \"/\"; body {}",
+            "method GET; service carrier; path \"/\";",
+        ),
+        (
+            "flow start -> call;",
+            "flow start -> call; bind start.fallback -> done.value;",
+        ),
+        (
+            "flow call -> check on uncertain;",
+            "flow call -> check on uncertain; repeat_post call while true max_iterations 2;",
+        ),
+        (
+            "flow call -> check on uncertain;",
+            "flow call -> check on uncertain; multi_instance call each [1] sequential;",
+        ),
+    ] {
+        assert!(source.contains(before));
+        let invalid = source.replace(before, after);
+        assert!(
+            parse(&invalid).and_then(|p| validate(&p)).is_err(),
+            "{invalid}"
+        );
+    }
+    let merged = source
+        .replace(
+            "error_event check {}",
+            "pause_for check { duration \"1s\"; }",
+        )
+        .replace(
+            "flow call -> check on uncertain;",
+            "flow call -> check on uncertain; flow check -> done;",
+        );
+    reject(&merged, "unavailable");
+    let cycle = merged
+        .replace("process quote {", "process quote { deadline queued \"5s\";")
+        .replace("flow check -> done;", "flow check -> call;")
+        .replace("call.reason", "call.price");
+    reject(&cycle, "unavailable");
+    let child =
+        include_str!("../../../examples/subprocess.bl").replace("on error", "on http_failure");
+    assert!(validate(&parse(&child).unwrap()).is_err());
+}

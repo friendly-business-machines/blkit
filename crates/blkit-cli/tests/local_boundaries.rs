@@ -337,3 +337,99 @@ fn generated_local_server_and_api_worker_initialize_and_reopen_without_postgres(
         drop(process);
     }
 }
+
+#[test]
+fn generated_roles_build_shipping_with_outbound_support_only_in_workers() {
+    const SHIPPING: &str = include_str!("../../../examples/shipping_quote.bl");
+    const SENTINEL: &str = "mock_only_sentinel_9734639";
+    for (target, persistence, worker, api) in [
+        ("crate", "", false, false),
+        ("api-only", "", false, true),
+        ("api-worker", "local", true, true),
+        ("api-worker", "remote", true, true),
+        ("worker-only", "", true, false),
+        ("api-worker-split", "", true, false),
+    ] {
+        let root = Fixture::new("outbound_role");
+        let name = root.file_name().unwrap().to_str().unwrap();
+        let backend = if persistence.is_empty() {
+            String::new()
+        } else {
+            format!("persistence = {persistence:?}")
+        };
+        fs::write(
+            root.join("blkit.toml"),
+            format!("[project]\nname = {name:?}\nblkit = \"0.1.0\"\nbuild_target = {target:?}\n{backend}\n"),
+        ).unwrap();
+        fs::write(root.join("quote.bl"), SHIPPING).unwrap();
+        fs::write(root.join("carrier.mock.bl"), SENTINEL).unwrap();
+        Project::load(&root).unwrap().transpile().unwrap();
+        let manifest = root.build_manifest();
+        let check = |manifest: &Path, worker: bool, api: bool, calls: bool| {
+            let label = format!("{target}-{persistence}-{api}-{calls}");
+            if calls {
+                cargo(manifest, &["build"], &label);
+            }
+            let tree = cargo(
+                manifest,
+                &[
+                    "tree", "--edges", "normal", "--prefix", "none", "--format", "{p} {f}",
+                ],
+                &label,
+            );
+            let core = tree
+                .lines()
+                .find(|line| line.starts_with("blkit-core "))
+                .unwrap();
+            assert_eq!(core.contains("outbound-http"), worker && calls, "{core}");
+            assert!(!core.contains("mock-http"), "{core}");
+            assert_eq!(has_package(&tree, "axum"), api, "{label}");
+            assert_eq!(
+                has_package(&tree, "turso"),
+                persistence == "local",
+                "{label}"
+            );
+            assert_eq!(
+                has_package(&tree, "tokio-postgres"),
+                target != "crate" && persistence != "local",
+                "{label}"
+            );
+            if target == "crate" {
+                assert!(!has_package(&tree, "reqwest"));
+            }
+        };
+        for calls in [true, false] {
+            if !calls {
+                fs::write(
+                    root.join("quote.bl"),
+                    SHIPPING.split_once("process quote_parcel").unwrap().0,
+                )
+                .unwrap();
+                Project::load(&root).unwrap().transpile().unwrap();
+            }
+            check(&manifest, worker, api, calls);
+            if target == "api-worker-split" {
+                check(&root.join(".blkit/api/Cargo.toml"), false, true, calls);
+            }
+        }
+        if persistence == "local" {
+            let binary = test_cargo::target()
+                .join("debug")
+                .join(format!("{name}-api-worker"));
+            let bytes = fs::read(&binary).unwrap();
+            assert!(
+                !bytes
+                    .windows(SENTINEL.len())
+                    .any(|window| window == SENTINEL.as_bytes())
+            );
+            let output = Command::new(&binary)
+                .current_dir(&root)
+                .env_clear()
+                .output()
+                .unwrap();
+            assert!(!output.status.success());
+            assert!(String::from_utf8_lossy(&output.stderr).contains("HTTP"));
+            assert!(!root.join("blkit.db").exists());
+        }
+    }
+}

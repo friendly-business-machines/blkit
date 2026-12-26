@@ -43,6 +43,7 @@ pub fn validate(program: &Program) -> Result<(), String> {
     .into_iter()
     .collect();
     let mut names = types.clone();
+    names.extend(program.http_services.keys().map(String::as_str));
     let has_graph = program
         .processes
         .iter()
@@ -60,6 +61,7 @@ pub fn validate(program: &Program) -> Result<(), String> {
         }
         for peer in &program.peer_nodes {
             match &peer.kind {
+                PeerKind::Http(_) => generated.insert(format!("__BlHttp_{}", peer.name)),
                 PeerKind::Start { .. } => generated.insert(format!("__BlStart_{}", peer.name)),
                 PeerKind::InputRequest { .. } => {
                     generated.insert(format!("__BlReply_{}", peer.name))
@@ -158,6 +160,12 @@ pub fn validate(program: &Program) -> Result<(), String> {
         let (inputs, outputs) = match &peer.kind {
             PeerKind::Start { outputs } | PeerKind::InputRequest { outputs, .. } => {
                 (&[][..], outputs.as_slice())
+            }
+            PeerKind::Http(request) => {
+                request
+                    .validate(program)
+                    .map_err(|e| format!("http_request {}: {e}", peer.name))?;
+                (request.inputs.as_slice(), request.outputs.as_slice())
             }
             PeerKind::End { inputs } => (inputs.as_slice(), &[][..]),
             PeerKind::Split { .. }

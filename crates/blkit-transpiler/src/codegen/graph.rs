@@ -74,6 +74,10 @@ pub(super) fn request_schema(outputs: &[(String, Type)], program: &Program) -> S
     )
 }
 
+pub(super) fn retry_expression(policy: Option<&crate::RetryPolicy>) -> String {
+    policy.map_or("::std::option::Option::None".into(), |policy| format!("::std::option::Option::Some(::blkit_core::RetryPolicy {{ max_retries: {}, retry_for: ::std::time::Duration::from_millis({}), retry_delay: ::std::time::Duration::from_millis({}), backoff: {:?} }})", policy.max_retries, policy.retry_for.as_millis(), policy.retry_delay.as_millis(), policy.backoff))
+}
+
 fn emit_source_graph(
     process: &crate::compiler::Process,
     program: &Program,
@@ -92,7 +96,7 @@ fn emit_source_graph(
     let PeerKind::Start { outputs } = &start.kind else {
         unreachable!()
     };
-    let retry = process.retry.as_ref().map_or("::std::option::Option::None".into(), |policy| format!("::std::option::Option::Some(::blkit_core::RetryPolicy {{ max_retries: {}, retry_for: ::std::time::Duration::from_millis({}), retry_delay: ::std::time::Duration::from_millis({}), backoff: {:?} }})", policy.max_retries, policy.retry_for.as_millis(), policy.retry_delay.as_millis(), policy.backoff));
+    let retry = retry_expression(process.retry.as_ref());
     let deadline = process.deadline.as_ref().map_or("::std::option::Option::None".into(), |policy| format!("::std::option::Option::Some(::blkit_core::DeadlinePolicy {{ origin: {:?}, duration: ::std::time::Duration::from_millis({}) }})", policy.origin, policy.duration.as_millis()));
     let decode = decode_ports(
         outputs,
@@ -155,6 +159,16 @@ fn emit_source_graph(
                         "::blkit_core::compiled_graph::GraphNodeKind::InputRequest {{ prompt: {prompt:?}, schema: {schema}, decode_response: ::std::boxed::Box::new(|value| {{ (|| -> ::std::result::Result<__BlValue,String> {{ {decode} }})().map(__BlPort::new) }}) }}"
                     )
                 }
+                PeerKind::Http(request) => http::node(
+                    name,
+                    request,
+                    program,
+                    request
+                        .inputs
+                        .iter()
+                        .map(|(port, _)| bound_value(graph, name, port, program))
+                        .collect::<Result<_, _>>()?,
+                ),
                 PeerKind::Start { .. } => return Err("multiple start events".into()),
             }
         } else {
@@ -362,6 +376,7 @@ fn read_port(graph: &SourceGraph, program: &Program, node: &str, port: &str) -> 
         );
     }
     let record = match peer.map(|p| &p.kind) {
+        Some(PeerKind::Http(_)) => return http::read(node, port),
         Some(PeerKind::InputRequest { .. }) => true,
         Some(PeerKind::Subprocess { outputs, .. }) => outputs.len() != 1,
         _ => program
@@ -782,6 +797,10 @@ impl ::blkit_core::compiled_graph::Producer<__BlData> for __BlTask_{name} {{
             continue;
         }
         match &peer.kind {
+            PeerKind::Http(request) => {
+                http::emit(out, name, request);
+                scope.slot(name, "Node", &format!("__BlHttp_{name}"), "");
+            }
             PeerKind::Start { outputs } => {
                 emit_record(out, &format!("__BlStart_{name}"), outputs);
                 writeln!(scope.variants, "Start_{name}(__BlStart_{name}),").unwrap();

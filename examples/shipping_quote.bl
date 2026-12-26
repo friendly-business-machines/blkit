@@ -1,0 +1,33 @@
+namespace shipping;
+version "1";
+
+ShippingQuote = {amount: Number, currency: String};
+http_service carrier { auth bearer; }
+start_event parcel { output postcode: String; output weight: Number; }
+
+http_request shipping_quote {
+  input postcode: String;
+  input weight: Number;
+  method POST;
+  service carrier;
+  path "/quotes";
+  body { destination: postcode, weight: weight }
+  timeout "5s";
+  idempotency provider;
+  retry max_retries 2 retry_for "30s" retry_delay "1s" backoff exponential;
+  output quote: ShippingQuote;
+}
+
+end_event quoted { input quote: ShippingQuote; }
+error_event carrier_unavailable {}
+error_event check_with_carrier {}
+
+process quote_parcel {
+  flow parcel -> shipping_quote;
+  bind parcel.postcode -> shipping_quote.postcode;
+  bind parcel.weight -> shipping_quote.weight;
+  flow shipping_quote -> quoted;
+  bind shipping_quote.quote -> quoted.quote;
+  flow shipping_quote -> carrier_unavailable on http_failure;
+  flow shipping_quote -> check_with_carrier on uncertain;
+}

@@ -113,7 +113,13 @@ pub fn init(service_name: &str) -> Result<Logging, String> {
     // Apply before all sinks, including OTLP; application debug/trace stays available.
     let filter = Targets::new()
         .with_default(filter)
-        .with_target("tokio_postgres", LevelFilter::OFF);
+        .with_target("tokio_postgres", LevelFilter::OFF)
+        // Client traces can include destination information, headers and response bytes.
+        .with_target("reqwest", LevelFilter::OFF)
+        .with_target("hyper", LevelFilter::OFF)
+        .with_target("hyper_util", LevelFilter::OFF)
+        .with_target("tower_http", LevelFilter::OFF)
+        .with_target("rustls", LevelFilter::OFF);
     tracing_subscriber::registry()
         .with(filter)
         .with(console)

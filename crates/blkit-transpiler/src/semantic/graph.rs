@@ -40,6 +40,7 @@ struct Availability<'a> {
     incoming: HashMap<&'a str, Vec<Incoming<'a>>>,
     parallel_joins: HashMap<&'a str, &'a str>,
     and_joins: HashSet<&'a str>,
+    http: HashSet<&'a str>,
 }
 
 impl<'a> Availability<'a> {
@@ -90,12 +91,25 @@ impl<'a> Availability<'a> {
             incoming,
             parallel_joins,
             and_joins,
+            http: program
+                .peer_nodes
+                .iter()
+                .filter(|p| matches!(p.kind, PeerKind::Http(_)))
+                .map(|p| p.name.as_str())
+                .collect(),
         }
+    }
+
+    fn output<'b>(&self, source: &'b str, port: &str) -> (&'b str, bool) {
+        (
+            source,
+            self.http.contains(source) && matches!(port, "reason" | "status"),
+        )
     }
 
     // Walk backwards through routes with no producer. A path back to
     // start witnesses a missing input. Each node needs at most one visit.
-    fn missing(&self, target: &str, sources: &[&str]) -> Option<Missing> {
+    fn missing(&self, target: &str, sources: &[(&str, bool)]) -> Option<Missing> {
         let mut pending = vec![(target, Missing::Bypass)];
         let mut visited = HashSet::new();
         while let Some((node, reason)) = pending.pop() {
@@ -106,14 +120,14 @@ impl<'a> Availability<'a> {
                 // Concurrent joins intersect branch fields. In addition
                 // to each branch, require coverage in the shared prefix.
                 if let Some(split) = self.parallel_joins.get(node)
-                    && !sources.contains(split)
+                    && !sources.contains(&(*split, false))
                 {
                     pending.push((*split, reason));
                 }
                 for edge in &self.incoming[node] {
-                    if !sources.contains(&edge.source) {
+                    if !sources.iter().any(|(name, _)| *name == edge.source) {
                         pending.push((edge.source, reason));
-                    } else if edge.exceptional {
+                    } else if !sources.contains(&(edge.source, edge.exceptional)) {
                         pending.push((edge.source, Missing::Exceptional));
                     }
                 }
@@ -153,7 +167,7 @@ impl<'a> Availability<'a> {
 
     // Can a candidate be present, optionally together with a second one?
     // Crossing an exceptional edge kills a still-needed child result.
-    fn possible(&self, target: &str, left: &str, right: Option<&str>) -> bool {
+    fn possible(&self, target: &str, left: (&str, bool), right: Option<&(&str, bool)>) -> bool {
         let mut pending = vec![(target, true, right.is_some())];
         let mut visited = HashSet::new();
         while let Some((node, need_left, need_right)) = pending.pop() {
@@ -168,9 +182,11 @@ impl<'a> Availability<'a> {
                 continue;
             }
             for edge in &self.incoming[node] {
-                let reads_left = need_left && edge.source == left;
-                let reads_right = need_right && Some(edge.source) == right;
-                if edge.exceptional && (reads_left || reads_right) {
+                let reads_left = need_left && edge.source == left.0;
+                let reads_right = need_right && right.is_some_and(|r| r.0 == edge.source);
+                if (reads_left && edge.exceptional != left.1)
+                    || (reads_right && right.is_some_and(|r| r.1 != edge.exceptional))
+                {
                     continue;
                 }
                 let next_left = need_left && !reads_left;
@@ -204,7 +220,9 @@ fn check_route_type(
     let mut env = HashMap::new();
     for (index, (source, port, ty)) in refs.iter().enumerate() {
         if !(source == at && phase == ReadPhase::LoopCondition)
-            && availability.missing(at, &[source]).is_some()
+            && availability
+                .missing(at, &[availability.output(source, port)])
+                .is_some()
         {
             return Err(format!("{source}.{port} unavailable at {at}"));
         }
@@ -306,7 +324,7 @@ pub(super) fn check_source_graph(
             && !peer.is_some_and(|peer| {
                 matches!(
                     peer.kind,
-                    PeerKind::Split { .. } | PeerKind::Subprocess { .. }
+                    PeerKind::Split { .. } | PeerKind::Subprocess { .. } | PeerKind::Http(_)
                 )
             })
         {
@@ -465,6 +483,33 @@ pub(super) fn check_source_graph(
                 }
             }
             PeerKind::PauseUntil { .. } => {}
+            PeerKind::Http(request) => {
+                let mut seen = HashSet::new();
+                for route in graph.routes.iter().filter(|r| r.source == peer.name) {
+                    let outcome = route.outcome.as_deref();
+                    if !seen.insert(outcome)
+                        || !(outcome == Some("http_failure")
+                            || request.post && outcome == Some("uncertain"))
+                    {
+                        return Err(format!(
+                            "http_request {}: invalid or duplicate outcome",
+                            peer.name
+                        ));
+                    }
+                }
+                if graph
+                    .flows
+                    .iter()
+                    .filter(|(from, _)| *from == peer.name)
+                    .count()
+                    != seen.len() + 1
+                {
+                    return Err(format!(
+                        "http_request {}: expected one success flow",
+                        peer.name
+                    ));
+                }
+            }
             PeerKind::Subprocess {
                 process: child,
                 inputs,
@@ -641,8 +686,12 @@ pub(super) fn check_source_graph(
             .peer_nodes
             .iter()
             .find(|peer| peer.name == route.source);
-        if route.outcome.is_some() {
-            if !split.is_some_and(|peer| matches!(peer.kind, PeerKind::Subprocess { .. })) {
+        if let Some(outcome) = route.outcome.as_deref() {
+            if matches!(outcome, "http_failure" | "uncertain") {
+                if !split.is_some_and(|peer| matches!(peer.kind, PeerKind::Http(_))) {
+                    return Err(format!("{outcome} requires http_request"));
+                }
+            } else if !split.is_some_and(|peer| matches!(peer.kind, PeerKind::Subprocess { .. })) {
                 return Err("outcome flow requires subprocess".into());
             }
             continue;
@@ -665,6 +714,7 @@ pub(super) fn check_source_graph(
     let outputs = |name: &str| -> Option<Vec<(String, Type)>> {
         if let Some(peer) = program.peer_nodes.iter().find(|peer| peer.name == name) {
             return match &peer.kind {
+                PeerKind::Http(request) => Some(request.outputs.clone()),
                 PeerKind::Start { outputs }
                 | PeerKind::InputRequest { outputs, .. }
                 | PeerKind::Join { outputs, .. }
@@ -690,6 +740,7 @@ pub(super) fn check_source_graph(
     let inputs = |name: &str| -> Option<Vec<(String, Type)>> {
         if let Some(peer) = program.peer_nodes.iter().find(|peer| peer.name == name) {
             return match &peer.kind {
+                PeerKind::Http(request) => Some(request.inputs.clone()),
                 PeerKind::End { inputs }
                 | PeerKind::Join { inputs, .. }
                 | PeerKind::Subprocess { inputs, .. } => Some(inputs.clone()),
@@ -782,7 +833,10 @@ pub(super) fn check_source_graph(
             .any(|peer| peer.name == binding.target && matches!(peer.kind, PeerKind::Join { .. }))
             && !availability.incoming[binding.target.as_str()]
                 .iter()
-                .any(|edge| edge.source == binding.source && !edge.exceptional)
+                .any(|edge| {
+                    (edge.source, edge.exceptional)
+                        == availability.output(&binding.source, &binding.output)
+                })
         {
             return Err(format!(
                 "binding source unavailable at join {}.{}",
@@ -804,11 +858,18 @@ pub(super) fn check_source_graph(
                     .bindings
                     .iter()
                     .filter(|bind| bind.target == *node && bind.input == port)
-                    .map(|bind| bind.source.as_str())
+                    .map(|bind| availability.output(&bind.source, &bind.output))
                     .collect();
                 if let Some(reason) = availability.missing(node, &candidates) {
                     let detail = match reason {
                         Missing::Bypass => "value unavailable on a route",
+                        Missing::Exceptional
+                            if candidates
+                                .iter()
+                                .any(|(source, _)| availability.http.contains(source)) =>
+                        {
+                            "HTTP output unavailable on this route"
+                        }
                         Missing::Exceptional => {
                             "subprocess output unavailable on exceptional route"
                         }
@@ -816,14 +877,15 @@ pub(super) fn check_source_graph(
                     return Err(format!("missing binding: {node}.{port} ({detail})"));
                 }
                 for (index, left) in candidates.iter().enumerate() {
-                    if !availability.possible(node, left, None) {
+                    if !availability.possible(node, *left, None) {
                         return Err(format!(
-                            "binding source unavailable at {node}.{port} ({left})"
+                            "binding source unavailable at {node}.{port} ({})",
+                            left.0
                         ));
                     }
                     if candidates[..index]
                         .iter()
-                        .any(|right| availability.possible(node, left, Some(right)))
+                        .any(|right| availability.possible(node, *left, Some(right)))
                     {
                         return Err(format!("ambiguous binding: {node}.{port}"));
                     }

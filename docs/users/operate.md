@@ -85,3 +85,61 @@ Repeat the first project's POST and GET from the API host. Confirm the expected 
 3. If a rollout fails, direct new submissions back to the previous version. Leave a worker capable of finishing instances already created under the new identity.
 4. After an interruption, inspect the durable state and retry policy. A worker can resume committed work. An uncommitted operation can run again. Use a stable business identifier to deduplicate external payments, provisioning and dispatch.
 5. Cancellation can stop later steps. Reconcile effects that have already happened. Rehearse restoring the database and private attachment objects together.
+
+## Configure outbound services
+
+For the [carrier project](http.md), choose an explicit environment file
+on each worker or combined server. This example uses a placeholder staging
+host. Replace it with the provider's approved HTTPS origin.
+
+```text
+BLKIT_HTTP_ALLOWED_ORIGINS=https://sandbox.carrier.example
+BLKIT_HTTP_CARRIER_BASE_URL=https://sandbox.carrier.example
+BLKIT_HTTP_CARRIER_ORIGIN=https://sandbox.carrier.example
+BLKIT_HTTP_CARRIER_TOKEN_FILE=/run/secrets/carrier-token
+```
+
+`carrier` becomes `CARRIER` in the setting names. The base URL must
+be a bare HTTPS origin, with an optional port. The independent credential
+origin must match it. Separate allowed origins with commas. The worker appends
+the fixed path from the process. The example calls
+`https://sandbox.carrier.example/quotes`. Redirects are disabled.
+The encoded URL is limited to 8 KiB. JSON bodies and responses each have
+a 1 MiB limit. Return uncompressed `application/json` or `application/*+json`.
+
+Mount a private file containing one nonempty bearer token. Keep secrets out of
+source control, process inputs and logs. Restart workers after rotating a token.
+Anonymous services need only the base URL and allowlist. A separate API needs
+no carrier configuration.
+
+Use `--env-file PATH` on the executing binary. Process environment settings
+override that file by name. There is no implicit file, service fallback or
+environment selection. Deploy the same worker binary with separate staging
+and production settings, secrets and databases. Restrict outbound network
+access to approved destinations. Missing configuration prevents worker startup.
+
+## Reconcile an interrupted call
+
+BLKit saves a reservation before each send and commits the outcome before
+dispatching dependent work. A worker can stop between those operations.
+A reservation alone cannot tell you whether the carrier received the request.
+
+1. Record the instance ID, process version, business reference and last known
+   attempt. Keep the original checkpoint and deployment settings.
+2. Check the provider's records using your business reference. For a POST with
+   provider deduplication, correlate the operation with its idempotency key.
+   Include an agreed business reference in a real booking request.
+3. If the provider accepted the operation, reconcile its result with your
+   business record. If the outcome is still unknown, keep it in manual review.
+   Only reissue an action after confirming it is safe to do so.
+
+A worker restart consumes the process recovery budget. The carrier example
+has no process retry policy, so losing its worker while running can leave it
+failed. If process recovery is enabled, an interrupted single-attempt POST
+takes the uncertain route even when the worker stopped before transmission.
+An eligible deduplicated POST reuses its original key and payload. A changed
+destination or transport prevents replay. Restore the original configuration
+and investigate before retrying. Token rotation on the same origin is supported.
+
+Cancelling a process cannot undo a request that reached a provider. Submitting
+a new instance creates a new operation with a different key.

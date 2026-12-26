@@ -1,3 +1,5 @@
+#[path = "support/http.rs"]
+mod http_handoff;
 #[path = "../../test-support/managed_runtime.rs"]
 mod managed_runtime;
 #[path = "../../../crates/blkit-cli/tests/support/postgres.rs"]
@@ -1014,6 +1016,7 @@ async fn distributed_takeover_keeps_prior_cycle_activation_committed() {
     let visited = Arc::new(std::sync::Mutex::new(Vec::new()));
     let entered = Arc::new(AtomicBool::new(false));
     let release = Arc::new(AtomicBool::new(false));
+    let _release_on_drop = ReleaseOnDrop(&release, &release);
     let slow: Evaluate = {
         let (visited, entered, release) = (visited.clone(), entered.clone(), release.clone());
         Arc::new(move |_, values| {
@@ -1037,12 +1040,14 @@ async fn distributed_takeover_keeps_prior_cycle_activation_committed() {
         })
     };
     let control = DistributedControl::new(store.clone());
+    let (db, connection) = tokio_postgres::connect(&url, NoTls).await.unwrap();
+    tokio::spawn(async move { connection.await.unwrap() });
     let first = DistributedWorker::new(
         store.clone(),
         "cycle-first",
         vec![distributed_cycle_graph(slow)],
         1,
-        120,
+        5000,
     )
     .unwrap();
     first.advertise().await.unwrap();
@@ -1053,14 +1058,12 @@ async fn distributed_takeover_keeps_prior_cycle_activation_committed() {
     let owner = tokio::spawn(async move { first.run_once().await });
     tokio::time::timeout(Duration::from_secs(3), async {
         loop {
-            let item = control.status(&id).await.unwrap().unwrap();
-            if entered.load(Ordering::SeqCst)
-                && item
-                    .instance
-                    .checkpoint
-                    .as_ref()
-                    .is_some_and(|checkpoint| checkpoint.completed["work"] == json!(1))
-            {
+            if entered.load(Ordering::SeqCst) {
+                // Reading first could pair an old snapshot (no work yet)
+                // with the second visit starting while the query was in flight.
+                let item = control.status(&id).await.unwrap().unwrap();
+                let checkpoint = item.instance.checkpoint.unwrap();
+                assert_eq!(checkpoint.completed.get("work"), Some(&json!(1)));
                 break;
             }
             tokio::time::sleep(Duration::from_millis(5)).await;
@@ -1069,8 +1072,19 @@ async fn distributed_takeover_keeps_prior_cycle_activation_committed() {
     .await
     .unwrap();
     owner.abort();
+    assert!(owner.await.unwrap_err().is_cancelled());
+    // Expire only the observed owner after it stops. A short lease could
+    // expire during setup before either visit has been checkpointed.
+    assert_eq!(
+        db.execute(
+            "UPDATE instances SET lease_until=0 WHERE id=$1 AND owner_id='cycle-first' AND generation=1",
+            &[&id],
+        )
+        .await
+        .unwrap(),
+        1
+    );
     release.store(true, Ordering::SeqCst);
-    tokio::time::sleep(Duration::from_millis(150)).await;
     assert_eq!(control.reconcile_once().await.unwrap(), 1);
     let second = DistributedWorker::new(
         store.clone(),

@@ -136,6 +136,12 @@ pub fn transpile(source: &str) -> Result<String, String> {
 }
 
 pub fn transpile_diagnostic(source: &str, source_name: &str) -> Result<String, CompilerError> {
+    if crate::project::is_fixture(source_name) {
+        return Err(format!(
+            "{source_name}: cannot compile a development fixture as application source"
+        )
+        .into());
+    }
     let parsed = parse_source(source, source_name)?;
     semantic::validate(&parsed.program).map_err(|error| {
         validation_error(
@@ -161,7 +167,17 @@ pub(crate) fn validation_error<'a>(
             .filter(|(token, _)| !matches!(token, Token::Newline | Token::Indent))
             .collect();
         let part = |index: usize| -> &str { &source[tokens[index].1.clone()] };
-        if let Some(unknown) = message
+        if let Some(peer) = message
+            .strip_prefix("http_request ")
+            .and_then(|m| m.split_once(": "))
+            .map(|p| p.0)
+        {
+            for (index, (_, span)) in tokens.iter().enumerate().skip(1) {
+                if part(index - 1) == "http_request" && part(index) == peer {
+                    matches.push((name, span.clone()));
+                }
+            }
+        } else if let Some(unknown) = message
             .strip_prefix("unknown type: ")
             .or_else(|| message.strip_suffix(" requires a type argument"))
         {
@@ -381,6 +397,7 @@ pub struct Program {
     pub processes: Vec<Process>,
     pub tasks: Vec<Process>,
     pub decisions: Vec<decision::DecisionModel>,
+    pub http_services: BTreeMap<String, bool>,
     pub peer_nodes: Vec<graph::Peer>,
     pub external_tasks: BTreeMap<String, ExternalTask>,
 }
@@ -449,7 +466,7 @@ type ProgramParseError<'a> =
 enum Declaration {
     Record(Record),
     Enum(Enum),
-    Body(String, String, Vec<BodyItem>),
+    Body(String, String, SimpleSpan, Vec<BodyItem>),
 }
 
 fn text(source: &str, span: SimpleSpan) -> &str {
@@ -612,6 +629,31 @@ fn body_parser<'a>(
                 ))
             },
         );
+        // HTTP mappings end at the closing brace, without a semicolon.
+        let mapping = token
+            .filter(move |(t, span)| {
+                *t == Token::Identifier && matches!(text(source, *span), "body" | "query")
+            })
+            .then(token.filter(|(t, _)| *t == Token::OpenBrace))
+            .then(
+                token
+                    .filter(|(t, _)| {
+                        !matches!(t, Token::CloseBrace | Token::OpenBrace | Token::Semicolon)
+                    })
+                    .repeated()
+                    .collect::<Vec<_>>(),
+            )
+            .then(token.filter(|(t, _)| *t == Token::CloseBrace))
+            .map(|(((key, open), values), close)| {
+                let mut tokens = vec![key, open];
+                tokens.extend(
+                    values
+                        .into_iter()
+                        .filter(|(t, _)| !matches!(t, Token::Indent | Token::Newline)),
+                );
+                tokens.push(close);
+                Some(BodyItem::Statement(tokens, close.1))
+            });
         let statement = fragment
             .repeated()
             .at_least(1)
@@ -667,7 +709,9 @@ fn body_parser<'a>(
             empty()
                 .map(|()| (Vec::new(), Vec::new()))
                 .foldl_with(
-                    choice((nested, statement)).padded_by(layout).repeated(),
+                    choice((nested, mapping, statement))
+                        .padded_by(layout)
+                        .repeated(),
                     move |(mut items, mut columns): (Vec<BodyItem>, Vec<String>), item, extra| {
                         if let Some(item) = item {
                             if extra.state().0 >= MAX_PARSE_DIAGNOSTICS {
@@ -676,6 +720,9 @@ fn body_parser<'a>(
                             }
                             let kind = &extra.ctx().0;
                             let checked = match &item {
+                                _ if matches!(kind.as_str(), "http_service" | "http_request") => {
+                                    Ok(None)
+                                }
                                 BodyItem::Statement(tokens, terminator)
                                     if matches!(
                                         kind.as_str(),
@@ -874,6 +921,8 @@ fn program_parser<'a>(
         word(source, "pause_for").to("pause_for"),
         word(source, "pause_until").to("pause_until"),
         word(source, "subprocess").to("subprocess"),
+        word(source, "http_request").to("http_request"),
+        word(source, "http_service").to("http_service"),
     ));
     let braced = kind
         .then(name(source))
@@ -885,7 +934,7 @@ fn program_parser<'a>(
                 .ignored()
                 .or(end().filter(move |_| truncated)),
         )
-        .map(|((kind, name, _), body)| Declaration::Body(kind, name, body));
+        .map(|((kind, name, span), body)| Declaration::Body(kind, name, span, body));
     outer_layout
         .ignore_then(namespace)
         .then_ignore(outer_layout)
@@ -908,6 +957,7 @@ fn program_parser<'a>(
                 processes: Vec::new(),
                 tasks: Vec::new(),
                 decisions: Vec::new(),
+                http_services: BTreeMap::new(),
                 peer_nodes: Vec::new(),
                 external_tasks: BTreeMap::new(),
             };
@@ -924,7 +974,17 @@ fn program_parser<'a>(
                 match declaration {
                     Declaration::Record(record) => program.records.push(record),
                     Declaration::Enum(item) => program.enums.push(item),
-                    Declaration::Body(kind, name, body) => match kind.as_str() {
+                    Declaration::Body(kind, name, span, body) => match kind.as_str() {
+                        "http_service" | "http_request" => {
+                            graph::http::declaration(
+                                source,
+                                &kind,
+                                name,
+                                span,
+                                &body,
+                                &mut program,
+                            )?;
+                        }
                         "decision_task" => match decision::parse_tokens(source, &name, &body) {
                             Ok(Some(item)) => program.decisions.push(item),
                             Ok(None) => {}

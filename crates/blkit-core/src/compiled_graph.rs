@@ -5,6 +5,7 @@ use std::{
 
 use crate::compiled_scope::Definitions;
 pub use crate::compiled_scope::{Executable, IntoExecutables};
+pub(crate) mod http;
 mod recovery;
 mod work;
 use crate::evaluation::{AsyncEvaluate, Cancel, Evaluate};
@@ -598,6 +599,7 @@ pub struct LoopPolicy<D: GraphData> {
 }
 
 pub enum GraphNodeKind<D: GraphData> {
+    Http(crate::outbound::Http<D>),
     Start,
     Subprocess {
         process: &'static str,
@@ -663,6 +665,7 @@ pub struct BatchPosition<V> {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 enum Role<V> {
+    Http(http::Phase),
     Task,
     Loop { iterations: u32, started_at_ms: i64 },
     Batch(BatchPosition<V>),
@@ -1593,7 +1596,10 @@ impl<D: GraphData> GraphDefinition<D> {
             .enumerate()
             .filter(|(_, link)| {
                 link.source == source
-                    && (!matches!(kind, GraphNodeKind::Subprocess { .. }) || link.label.is_none())
+                    && (!matches!(
+                        kind,
+                        GraphNodeKind::Subprocess { .. } | GraphNodeKind::Http(_)
+                    ) || link.label.is_none())
             })
             .collect();
         let selected: Vec<usize> = match kind {
@@ -1698,6 +1704,12 @@ impl<D: GraphData> GraphDefinition<D> {
                         schema: schema.clone(),
                     },
                 );
+                state.inner.ready.push(token);
+                Ok(())
+            }
+            GraphNodeKind::Http(_) => {
+                let token =
+                    Self::activation(state, origin, Role::Http(http::Phase::Ready), path, values);
                 state.inner.ready.push(token);
                 Ok(())
             }

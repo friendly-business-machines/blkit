@@ -105,7 +105,11 @@ fn init_help_explains_destination_and_no_vcs_without_side_effects() {
 #[test]
 fn subcommand_help_and_version_do_not_run_projects() {
     let directory = DiscoveryDirectory::new("subcommand-help");
-    for command in [["transpile", "--help"], ["update", "--help"]] {
+    for command in [
+        ["transpile", "--help"],
+        ["update", "--help"],
+        ["run", "--help"],
+    ] {
         let result = directory.command().args(command).output().unwrap();
         assert!(
             result.status.success(),
@@ -135,7 +139,7 @@ fn completions_expose_init_and_no_vcs_without_side_effects() {
             String::from_utf8_lossy(&result.stderr)
         );
         let script = String::from_utf8(result.stdout).unwrap();
-        for requirement in ["init", "transpile", "update"] {
+        for requirement in ["init", "transpile", "update", "run"] {
             assert!(script.contains(requirement), "{shell} omits {requirement}");
         }
         let flag = if shell == "fish" {
@@ -144,6 +148,8 @@ fn completions_expose_init_and_no_vcs_without_side_effects() {
             "--no-vcs"
         };
         assert!(script.contains(flag), "{shell} omits {flag}");
+        let mode = if shell == "fish" { "-l mock" } else { "--mock" };
+        assert!(script.contains(mode), "{shell} omits {mode}");
         let legacy_option = if shell == "fish" { "-l vcs" } else { "--vcs" };
         assert!(
             !script.contains(legacy_option),

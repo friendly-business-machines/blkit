@@ -15,16 +15,19 @@ deadpool-postgres = { version = "0.14.2", default-features = false, optional = t
 dotenv-ng = { version = "1.0", default-features = false, optional = true }
 futures-util = { version = "0.3", optional = true }
 http = { version = "1", optional = true }
+mime = { version = "0.3", optional = true }
 object_store = { version = "=0.14.2", default-features = false, optional = true }
 opentelemetry-appender-tracing = { version = "0.33", optional = true }
 opentelemetry-otlp = { version = "0.33", default-features = false, features = ["logs", "http-proto", "reqwest-blocking-client"], optional = true }
 opentelemetry_sdk = { version = "0.33", default-features = false, features = ["logs"], optional = true }
 regex = "1"
+reqwest = { version = "0.13.5", default-features = false, features = ["rustls-no-provider"], optional = true }
 rust_decimal = { version = "1.39", features = ["maths", "serde-str"] }
 rustls = { version = "0.23", default-features = false, features = ["std", "tls12", "ring"], optional = true }
 rustls-native-certs = { version = "0.8", optional = true }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["arbitrary_precision"] }
+sha2 = { version = "0.11", optional = true }
 serde_path_to_error = "0.1"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time", "net"], optional = true }
 tokio-postgres = { version = "0.7.18", optional = true }
@@ -36,6 +39,7 @@ unicode-segmentation = "1"
 uuid = { version = "1", features = ["v4"], optional = true }
 
 [dev-dependencies]
+tempfile = "3.27.0"
 async-trait = "0.1"
 futures-util = "0.3"
 log = "0.4"
@@ -75,7 +79,9 @@ default = []
 attachment-local = ["dep:object_store", "object_store/fs", "dep:tokio", "dep:uuid"]
 attachment-cloud = ["dep:object_store", "object_store/aws", "object_store/gcp", "object_store/azure", "dep:tokio", "dep:uuid", "dep:futures-util"]
 api-server = ["dep:axum", "dep:async-stream", "dep:tracing"]
-worker = ["dep:tokio", "dep:uuid"]
+worker = ["dep:tokio", "dep:uuid", "dep:sha2"]
+mock-http = ["worker"]
+outbound-http = ["worker", "dep:reqwest", "dep:rustls", "dep:rustls-native-certs", "dep:dotenv-ng", "dep:mime"]
 local-persistence = ["dep:turso", "dep:tokio"]
 remote-persistence = ["dep:deadpool-postgres", "dep:tokio-postgres", "dep:tokio", "dep:tracing", "dep:uuid", "dep:tokio-postgres-rustls", "dep:rustls", "dep:rustls-native-certs", "dep:dotenv-ng"]
 logging = ["dep:http", "dep:tracing", "dep:tracing-subscriber", "dep:opentelemetry-otlp", "dep:opentelemetry_sdk", "dep:opentelemetry-appender-tracing"]

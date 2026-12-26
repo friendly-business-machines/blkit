@@ -3983,6 +3983,7 @@ fn rust_type(ty: &Type) -> String {
 
 mod decision;
 mod graph;
+mod http;
 
 pub fn generate(program: &Program) -> Result<String, String> {
     let mut out = format!(

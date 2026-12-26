@@ -188,3 +188,5 @@ Increase the remote surcharge to 3.00. Only the surcharge and total change. Repe
 A surprising weight often means the dimensions arrived in millimetres. Convert each dimension before multiplying. A one-gram excess above a whole kilogram also moves the quote to the next kilogram.
 
 [Diagnose an instance](../diagnose.md) · [Browse all examples](index.md)
+
+For rates maintained by another system, [request a quote from a carrier](../http.md).

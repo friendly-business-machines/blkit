@@ -2802,3 +2802,27 @@ fn project_requires_at_least_one_discovered_source() {
 
 #[path = "support/user_guides.rs"]
 mod user_guides;
+
+#[path = "support/outbound_http.rs"]
+mod outbound_http;
+
+#[path = "../../blkit-core/tests/fixtures/https.rs"]
+mod https_provider;
+
+#[tokio::test]
+async fn generated_remote_shipping_quote_uses_worker_credentials_only() {
+    let (_cloud, endpoint) = seaweed::start().await;
+    let database = Postgres::default()
+        .with_tag("17.6-alpine")
+        .start()
+        .await
+        .unwrap();
+    let host = std::env::var("BLKIT_TESTCONTAINERS_HOST")
+        .unwrap_or(database.get_host().await.unwrap().to_string());
+    let url = format!(
+        "postgres://postgres:postgres@{host}:{}/postgres",
+        database.get_host_port_ipv4(5432).await.unwrap()
+    );
+    managed_runtime::prepare(&url).await;
+    outbound_http::live_shipping(Some((&url, &endpoint))).await;
+}

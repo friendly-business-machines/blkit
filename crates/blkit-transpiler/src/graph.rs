@@ -1,3 +1,4 @@
+pub mod http;
 use crate::{
     Type,
     expr::{self, Expr},
@@ -11,6 +12,7 @@ pub struct Peer {
 
 #[derive(Debug)]
 pub enum PeerKind {
+    Http(Box<http::Request>),
     Start {
         outputs: Vec<(String, Type)>,
     },
@@ -420,7 +422,10 @@ pub fn parse_source(
                     }
                     (target, None, false, Some(label.to_owned()), None)
                 } else if let Some((target, outcome)) = target.split_once(" on ") {
-                    if !matches!(outcome, "error" | "cancel" | "terminate") {
+                    if !matches!(
+                        outcome,
+                        "error" | "cancel" | "terminate" | "http_failure" | "uncertain"
+                    ) {
                         return Err(format!("invalid subprocess outcome: {outcome}"));
                     }
                     (target, None, false, None, Some(outcome.to_owned()))
@@ -492,6 +497,7 @@ pub(crate) fn route_expression(
                 program.peer_nodes.iter().find(|peer| peer.name == *source)
             {
                 match &peer.kind {
+                    PeerKind::Http(request) => Some(request.outputs.as_slice()),
                     PeerKind::Start { outputs }
                     | PeerKind::InputRequest { outputs, .. }
                     | PeerKind::Join { outputs, .. }
@@ -1241,7 +1247,10 @@ pub(crate) fn parse_source_tokens(
                     Some(FlowModifier::Else) => (true, None, None),
                     Some(FlowModifier::Label(label)) => (false, Some(label), None),
                     Some(FlowModifier::Outcome(outcome))
-                        if matches!(outcome.as_str(), "error" | "cancel" | "terminate") =>
+                        if matches!(
+                            outcome.as_str(),
+                            "error" | "cancel" | "terminate" | "http_failure" | "uncertain"
+                        ) =>
                     {
                         (false, None, Some(outcome))
                     }

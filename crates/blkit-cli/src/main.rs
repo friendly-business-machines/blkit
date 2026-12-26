@@ -11,6 +11,7 @@ use clap_complete::Shell;
 use indicatif::ProgressBar;
 
 mod init;
+mod runner;
 
 #[derive(Parser)]
 #[command(
@@ -49,6 +50,14 @@ enum Operation {
         /// Skip Git repository initialization
         #[arg(long)]
         no_vcs: bool,
+    },
+    /// Run a temporary local API with mock HTTP responses
+    Run {
+        /// Use all *.mock.bl fixtures and never call live services
+        #[arg(long, required = true)]
+        mock: bool,
+        /// Project directory (defaults to the current directory)
+        project_dir: Option<PathBuf>,
     },
     Transpile {
         project_dir: Option<PathBuf>,
@@ -202,6 +211,15 @@ fn main() {
             project_dir,
             no_vcs,
         }) => init::initialize(project_dir.as_deref(), no_vcs),
+        Some(Operation::Run { project_dir, .. }) => {
+            let directory = project_dir.as_deref().unwrap_or_else(|| Path::new("."));
+            runner::run_mock(directory).map_err(|error| CliError {
+                operation: "run --mock",
+                path: directory.to_owned(),
+                details: error.to_string(),
+                related: vec![error.into()],
+            })
+        }
         Some(Operation::Transpile { project_dir }) => project("transpile", project_dir.as_deref()),
         Some(Operation::Update { project_dir }) => project("update", project_dir.as_deref()),
         None => {

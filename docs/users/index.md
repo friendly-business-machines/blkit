@@ -11,7 +11,7 @@ customer sees.
 
 BLKit checks the types and connections when you transpile. Your application
 still needs to supply accurate business data, enforce access controls and
-carry out external actions such as booking a carrier.
+[configure external services](http.md) such as a carrier.
 
 ## Build your application
 

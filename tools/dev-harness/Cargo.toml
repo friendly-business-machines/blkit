@@ -35,11 +35,13 @@ blkit-transpiler = { version = "=0.1.0", path = "../../crates/blkit-transpiler" 
 
 [dev-dependencies]
 blkit-cli = { path = "../../crates/blkit-cli" }
+blkit-core = { path = "../../crates/blkit-core", features = ["outbound-http","mock-http"] }
 blkit-transpiler = { version = "=0.1.0", path = "../../crates/blkit-transpiler" }
 http-body-util = "0.1"
 tempfile = "3.27.0"
 testcontainers-modules = { version = "=0.15.0", features = ["postgres"] }
 tokio-postgres = "0.7.18"
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
 tower = { version = "0.5", features = ["util"] }
 tracing = "0.1"
 turso = { version = "=0.7.2", default-features = false }

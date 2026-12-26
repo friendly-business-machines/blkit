@@ -22,6 +22,8 @@ mod compiled_scope;
 pub mod dictionary;
 #[cfg(feature = "remote-persistence")]
 pub mod distributed;
+#[cfg(any(feature = "remote-persistence", feature = "outbound-http"))]
+mod environment;
 pub mod evaluation;
 pub mod list_ops;
 #[cfg(feature = "logging")]
@@ -32,6 +34,7 @@ pub mod logging;
 ))]
 pub mod multipart;
 pub mod number_ops;
+pub mod outbound;
 #[cfg(feature = "remote-persistence")]
 pub mod postgres_config;
 #[cfg(feature = "remote-persistence")]

@@ -1045,7 +1045,7 @@ async fn child_retry_resumes_without_using_parent_attempt() {
         let hits = hits.clone();
         Arc::new(move |input, _| {
             if hits.fetch_add(1, Ordering::SeqCst) == 0 {
-                Err("transient child failure".into())
+                Err("mock provider unavailable".into())
             } else {
                 Ok(input.clone())
             }
@@ -3316,7 +3316,7 @@ async fn execution_failure_retries_from_committed_checkpoint_not_from_input() {
             if c_hits.fetch_add(1, Ordering::SeqCst) == 0 {
                 for _ in 0..200 {
                     if release_c.load(Ordering::SeqCst) {
-                        return Err("retry me".into());
+                        return Err("mock scheduled task failure".into());
                     }
                     std::thread::sleep(Duration::from_millis(5));
                 }
@@ -3364,7 +3364,10 @@ async fn execution_failure_retries_from_committed_checkpoint_not_from_input() {
     assert_eq!(waiting.attempt, 1);
     assert!(waiting.first_failure_at.is_some());
     assert!(waiting.next_eligible_at.unwrap() >= waiting.first_failure_at.unwrap() + 100);
-    assert_eq!(waiting.error.as_deref(), Some("retry me"));
+    assert_eq!(
+        waiting.error.as_deref(),
+        Some("mock scheduled task failure")
+    );
     tokio::time::timeout(Duration::from_secs(3), async {
         while store.get(&id).await.unwrap().unwrap().status != "completed" {
             tokio::time::sleep(Duration::from_millis(5)).await;

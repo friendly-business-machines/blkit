@@ -80,6 +80,15 @@ pub(super) async fn run_named(
             let Some(state) = saved.checkpoint else {
                 break;
             };
+            // Restored children, expired deadlines and completed routes may
+            // require a checkpoint before any new task is dispatched.
+            {
+                let mut running = context.state.lock().await;
+                if running.status != "retry-waiting" || context.begin_attempt().await.is_err() {
+                    break;
+                }
+                running.status = "running";
+            }
             checkpoint = state;
         }
         match graph
@@ -89,6 +98,10 @@ pub(super) async fn run_named(
         {
             Ok(NamedOutcome::Completed(value)) => {
                 let _ = context.complete(value).await;
+                break;
+            }
+            Ok(NamedOutcome::FixtureFailure(error)) => {
+                let _ = context.fail_attempt(None, &error.0).await;
                 break;
             }
             Ok(NamedOutcome::Terminal(terminal)) => {
@@ -129,6 +142,16 @@ pub(super) async fn run_named(
     }
 }
 
+enum Finished<D: GraphData> {
+    Task(crate::compiled_graph::Completion<D, ()>),
+    Http(
+        Result<
+            crate::compiled_graph::http::ResultTicket<D>,
+            crate::outbound::outcome::FixtureFailure,
+        >,
+    ),
+}
+
 struct ReadyWork<'a, D: GraphData> {
     path: Vec<u64>,
     activation: u64,
@@ -136,6 +159,7 @@ struct ReadyWork<'a, D: GraphData> {
     graph: &'a GraphDefinition<D>,
     state: &'a LiveState<D>,
     cancel: Cancel,
+    http: Option<&'a crate::outbound::Http<D>>,
 }
 
 fn collect_ready<'a, D: GraphData>(
@@ -173,6 +197,17 @@ fn collect_ready<'a, D: GraphData>(
             )?;
             continue;
         }
+        let http = match &node.kind {
+            GraphNodeKind::Http(call) => Some(call),
+            _ => None,
+        };
+        if http.is_some()
+            && state
+                .http_waits()
+                .any(|(id, at)| id == activation && at > crate::store::now_ms())
+        {
+            continue;
+        }
         let cancel = match &node.kind {
             GraphNodeKind::InputRequest { .. } => continue,
             GraphNodeKind::TaskWithCancel(_, cancel) => cancel.clone(),
@@ -185,6 +220,7 @@ fn collect_ready<'a, D: GraphData>(
             graph,
             state,
             cancel,
+            http,
         });
     }
     Ok(())
@@ -208,6 +244,21 @@ pub(super) fn input_pending<D: GraphData>(
     Ok(work.is_empty())
 }
 
+fn child_deadline<V, F>(
+    mut state: &crate::compiled_graph::Checkpoint<V, F>,
+    path: &[u64],
+) -> Option<i64> {
+    let mut deadline = None;
+    for id in path {
+        let Some(child) = state.children.get(id) else {
+            return Some(i64::MIN);
+        };
+        deadline = deadline.into_iter().chain(child.deadline_at_ms).min();
+        state = &child.checkpoint;
+    }
+    deadline
+}
+
 pub(super) async fn execute_named<D: GraphData>(
     graph: &GraphDefinition<D>,
     input: &D::Value,
@@ -215,6 +266,7 @@ pub(super) async fn execute_named<D: GraphData>(
     permits: &Arc<Semaphore>,
     context: &Context,
     definitions: &Definitions<D>,
+    transport: &crate::outbound::Transport,
 ) -> Result<NamedOutcome, String> {
     checkpoint.ensure_supported()?;
     let mut tasks = JoinSet::new();
@@ -325,6 +377,36 @@ pub(super) async fn execute_named<D: GraphData>(
                 return Ok(NamedOutcome::InputPending);
             }
         }
+        // Detect contention before the first reservation, even when there
+        // is only one permit or the provider replies immediately.
+        #[cfg(feature = "mock-http")]
+        if let crate::outbound::Transport::Mock(mock) = transport
+            && work
+                .iter()
+                .filter(|item| item.http.is_some())
+                .nth(1)
+                .is_some()
+        {
+            let mut sequences = HashSet::new();
+            for item in &work {
+                if let Some(call) = item.http
+                    && let Ok(request) = call.prepare(
+                        item.input,
+                        item.graph.activation_values(item.state, item.activation)?,
+                        true,
+                    )
+                    && let Some((sequence, location)) = mock.sequence(&request)
+                    && !sequences.insert(sequence)
+                {
+                    return Ok(NamedOutcome::FixtureFailure(
+                        crate::outbound::outcome::FixtureFailure(format!(
+                            "mock {}: {location}: concurrent calls to a shared mock sequence",
+                            request.peer
+                        )),
+                    ));
+                }
+            }
+        }
         for ReadyWork {
             path,
             activation,
@@ -332,6 +414,7 @@ pub(super) async fn execute_named<D: GraphData>(
             graph: owner,
             state: live,
             cancel,
+            http,
         } in work
         {
             if in_flight.contains(&(path.clone(), activation)) {
@@ -342,10 +425,10 @@ pub(super) async fn execute_named<D: GraphData>(
                 Err(tokio::sync::TryAcquireError::NoPermits)
                     if tasks.is_empty() && !nested_pending(graph, &checkpoint, definitions)? =>
                 {
-                    if let Some(wake) = nested_wake(graph, &checkpoint, definitions)? {
+                    if let Some(wake) = future_wake(graph, &checkpoint, definitions)? {
                         tokio::select! {
                             permit = permits.clone().acquire_owned() => permit.map_err(|error| error.to_string())?,
-                            _ = tokio::time::sleep(Duration::from_millis(wake.saturating_sub(crate::store::now_ms()) as u64)) => continue 'drive,
+                            _ = tokio::time::sleep(Duration::from_millis(wake.saturating_sub(crate::store::now_ms()).max(0) as u64)) => continue 'drive,
                         }
                     } else {
                         permits
@@ -362,7 +445,7 @@ pub(super) async fn execute_named<D: GraphData>(
             if owner.elapsed_loop(live, crate::store::now_ms()) {
                 continue 'drive;
             }
-            let work = owner.bind_work::<()>(child_input, live, activation, path.clone(), None)?;
+
             let mut state = context.state.lock().await;
             if !matches!(state.status, "pending" | "running" | "retry-waiting") {
                 return Err("instance cancelled".into());
@@ -372,6 +455,53 @@ pub(super) async fn execute_named<D: GraphData>(
                 context.begin_attempt().await?;
                 state.status = "running";
             }
+            if http.is_some() {
+                drop(state);
+                let mut next = checkpoint.fork();
+                let target = nested_state::<D>(&mut next, &path)?;
+                let dispatch =
+                    owner.reserve_http(child_input, target, activation, &context.id, transport);
+                if dispatch.is_ok() {
+                    context.checkpoint(&next.snapshot()?).await?;
+                    checkpoint = next;
+                }
+                // Route a committed unhandled failure through the ordinary
+                // child retry machinery without reserving another attempt.
+                if let Some(dispatch) = dispatch.transpose() {
+                    let deadline = context
+                        .http_deadline()
+                        .await?
+                        .into_iter()
+                        .chain(child_deadline(&checkpoint, &path))
+                        .min();
+                    // Cancellation and lost claims must be observable while
+                    // the reservation write is pending. Register the hook under
+                    // the same lock as this final lifecycle check.
+                    let mut state = context.state.lock().await;
+                    if state.status != "running" {
+                        return Err("instance cancelled".into());
+                    }
+                    let key = state.next;
+                    state.next += 1;
+                    in_flight.insert((path.clone(), activation));
+                    scopes.insert(key, (path, activation));
+                    let handle = tasks.spawn(async move {
+                        let _permit = permit;
+                        let result = match dispatch {
+                            Ok(call) => Ok(Finished::Http(call.send(deadline).await)),
+                            Err(error) => Err(error),
+                        };
+                        (key, result)
+                    });
+                    task_ids.insert(handle.id(), key);
+                    state
+                        .in_flight
+                        .insert(key, Arc::new(move || handle.abort()));
+                }
+                // Recollect from the committed snapshot before reserving a sibling.
+                continue 'drive;
+            }
+            let work = owner.bind_work::<()>(child_input, live, activation, path.clone(), None)?;
             let key = state.next;
             state.next += 1;
             state.in_flight.insert(key, cancel);
@@ -381,7 +511,7 @@ pub(super) async fn execute_named<D: GraphData>(
             if work.asynchronous() {
                 let handle = tasks.spawn(async move {
                     let _permit = permit;
-                    (key, work.execute_async().await)
+                    (key, work.execute_async().await.map(Finished::Task))
                 });
                 task_ids.insert(handle.id(), key);
                 let abort: Cancel = Arc::new(move || handle.abort());
@@ -394,7 +524,7 @@ pub(super) async fn execute_named<D: GraphData>(
             } else {
                 let handle = tasks.spawn_blocking(move || {
                     let _permit = permit;
-                    (key, work.execute())
+                    (key, work.execute().map(Finished::Task))
                 });
                 task_ids.insert(handle.id(), key);
             }
@@ -420,11 +550,11 @@ pub(super) async fn execute_named<D: GraphData>(
                 tokio::task::yield_now().await;
                 continue;
             }
-        } else if let Some(wake) = nested_wake(graph, &checkpoint, definitions)? {
+        } else if let Some(wake) = future_wake(graph, &checkpoint, definitions)? {
             tokio::select! {
                 done = tasks.join_next_with_id() => done.ok_or("graph has no ready tasks")?,
                 _ = context.response_notified() => continue 'drive,
-                _ = tokio::time::sleep(Duration::from_millis(wake.saturating_sub(crate::store::now_ms()) as u64)) => continue 'drive,
+                _ = tokio::time::sleep(Duration::from_millis(wake.saturating_sub(crate::store::now_ms()).max(0) as u64)) => continue 'drive,
             }
         } else {
             tokio::select! {
@@ -454,6 +584,10 @@ pub(super) async fn execute_named<D: GraphData>(
         }
         drop(state);
         let mut current_graph = graph;
+        if child_deadline(&checkpoint, &path).is_some_and(|at| at <= crate::store::now_ms()) {
+            continue 'drive;
+        }
+        let mut current_input = input;
         let mut current_state = &checkpoint;
         let mut graphs = vec![graph];
         for id in &path {
@@ -463,6 +597,7 @@ pub(super) async fn execute_named<D: GraphData>(
                 .ok_or("missing child activation")?;
             current_graph = compiled_child(current_graph, &child.process, definitions)?;
             graphs.push(current_graph);
+            current_input = &child.input;
             current_state = &child.checkpoint;
         }
         if current_graph.elapsed_loop(current_state, crate::store::now_ms()) {
@@ -502,7 +637,19 @@ pub(super) async fn execute_named<D: GraphData>(
             }
         };
         let mut next = checkpoint.fork();
-        current_graph.accept(nested_state::<D>(&mut next, &path)?, &path, result)?;
+        let target = nested_state::<D>(&mut next, &path)?;
+        match result {
+            Finished::Task(result) => current_graph.accept(target, &path, result)?,
+            Finished::Http(Err(error)) => return Ok(NamedOutcome::FixtureFailure(error)),
+            Finished::Http(Ok(result)) => current_graph.accept_http(
+                current_input,
+                target,
+                activation,
+                &context.id,
+                transport,
+                result,
+            )?,
+        }
         let mut ended = Vec::new();
         let advanced = resolve_children(graph, input, &mut next, definitions, &[], &mut ended)?;
         signal_child_scopes(context, &ended, &mut scopes, &mut in_flight).await;

@@ -21,6 +21,7 @@ nav = [
     { "Australian personal income tax calculator" = "examples/tax.md" },
   ] },
   { "Model rules" = "model.md" },
+  { "Call a carrier API" = "http.md" },
   { "Test and diagnose" = "diagnose.md" },
   { "Build and operate" = "operate.md" },
 ]

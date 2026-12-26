@@ -5,9 +5,20 @@ use std::{
 };
 use toml_edit::{DocumentMut, Item};
 
-use crate::{Program, codegen, compiler, graph::NodeKind, identifier, type_ref, validate};
+use crate::{
+    Program, codegen, compiler,
+    graph::{NodeKind, PeerKind},
+    identifier, type_ref, validate,
+};
 
 pub use crate::compiler::ExternalTask;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HttpSupport {
+    Disabled,
+    Live,
+    Mock,
+}
 
 #[derive(Debug)]
 pub struct Project {
@@ -139,7 +150,7 @@ impl Project {
             }
         }
         let mut sources = Vec::new();
-        discover(&root, &mut sources).map_err(|e| e.to_string())?;
+        discover(&root, &mut sources, |name| !is_fixture(name)).map_err(|e| e.to_string())?;
         sources.sort();
         if sources.is_empty() && build_target != "api-only" {
             return Err("no .bl files found in project".into());
@@ -287,6 +298,7 @@ impl Project {
                 .chain(parsed.enums.iter().map(|d| &d.name))
                 .chain(parsed.tasks.iter().map(|d| &d.name))
                 .chain(parsed.decisions.iter().map(|d| &d.name))
+                .chain(parsed.http_services.keys())
                 .chain(parsed.peer_nodes.iter().map(|d| &d.name))
                 .chain(parsed.processes.iter().map(|d| &d.name));
             match groups.entry(key) {
@@ -311,6 +323,7 @@ impl Project {
                     merged.enums.extend(parsed.enums);
                     merged.tasks.extend(parsed.tasks);
                     merged.decisions.extend(parsed.decisions);
+                    merged.http_services.extend(parsed.http_services);
                     merged.peer_nodes.extend(parsed.peer_nodes);
                     merged.processes.extend(parsed.processes);
                 }
@@ -330,12 +343,13 @@ impl Project {
                 })
         });
         let extensions = if needs_extensions {
-            self.prepare_manifest()?;
+            self.prepare_manifest(HttpSupport::Disabled)?;
             self.extensions()?
         } else {
             BTreeMap::new()
         };
         let mut programs = Vec::new();
+        let mut services = BTreeMap::new();
         for (_, (mut program, _, paths)) in groups {
             for task in program
                 .processes
@@ -370,6 +384,18 @@ impl Project {
                     sources.iter().map(|(name, text)| (name.as_str(), *text)),
                 )
             })?;
+            for (name, bearer) in &program.http_services {
+                if services
+                    .insert(name.clone(), *bearer)
+                    .is_some_and(|previous| previous != *bearer)
+                {
+                    return Err(format!(
+                        "conflicting HTTP authentication for {name} in {}",
+                        paths[0].0.display()
+                    )
+                    .into());
+                }
+            }
             programs.push(program);
         }
         Ok(programs)
@@ -386,7 +412,7 @@ impl Project {
 
     pub fn update(&self) -> Result<(), String> {
         // Explicit updates must resolve new requirements before reading locked extension metadata.
-        let package = self.prepare_manifest()?;
+        let package = self.prepare_manifest(self.http_support(&self.programs()?))?;
         let result = std::process::Command::new("cargo")
             .args(["update", "--manifest-path"])
             .arg(package.join("Cargo.toml"))
@@ -402,10 +428,76 @@ impl Project {
         Ok(())
     }
 
+    fn http_support(&self, programs: &[Program]) -> HttpSupport {
+        if matches!(self.build_target.as_str(), "api-only" | "crate") {
+            return HttpSupport::Disabled;
+        }
+        // All processes in each scope are compiled, including subprocess targets.
+        for program in programs {
+            let requests: std::collections::BTreeSet<_> = program
+                .peer_nodes
+                .iter()
+                .filter(|peer| matches!(peer.kind, PeerKind::Http(_)))
+                .map(|peer| &peer.name)
+                .collect();
+            if program
+                .processes
+                .iter()
+                .filter_map(|process| process.source_graph.as_ref())
+                .flat_map(|graph| &graph.flows)
+                .any(|(_, target)| requests.contains(target))
+            {
+                return HttpSupport::Live;
+            }
+        }
+        HttpSupport::Disabled
+    }
+
+    /// Generate an isolated local application under a caller-owned temporary directory.
+    /// Return the generated package name for use with shared Cargo targets.
+    pub fn write_mock_runner(
+        mut self,
+        directory: &Path,
+    ) -> Result<String, compiler::CompilerError> {
+        if fs::read_dir(directory)
+            .map_err(|error| error.to_string())?
+            .next()
+            .is_some()
+        {
+            return Err("the temporary project directory must be empty".into());
+        }
+        let mut paths = Vec::new();
+        discover(&self.root, &mut paths, |name| name.ends_with(".mock.bl"))
+            .map_err(|error| error.to_string())?;
+        paths.sort();
+        for dependency in self.dependencies.values_mut() {
+            if let Some(path) = &mut dependency.path {
+                *path = self.root.join(&*path);
+            }
+        }
+        self.name = directory
+            .file_name()
+            .and_then(|name| name.to_str())
+            .filter(|name| identifier(name))
+            .ok_or("invalid temporary package name")?
+            .to_ascii_lowercase();
+        self.root = directory.to_owned();
+        self.build_target = "server".into();
+        self.persistence = None;
+        let programs = self.programs_diagnostic()?;
+        if !programs.iter().any(|program| !program.processes.is_empty()) {
+            return Err("no executable processes found in project".into());
+        }
+        let fixtures = crate::mocks::compile(&programs, &paths)?;
+        self.generate_application(&programs, HttpSupport::Mock)?;
+        fs::write(directory.join("fixtures.json"), fixtures).map_err(|error| error.to_string())?;
+        Ok(self.name)
+    }
+
     fn generate(&self) -> Result<PathBuf, compiler::CompilerError> {
         if self.build_target == "api-only" {
             self.programs_diagnostic()?;
-            let package = self.prepare_manifest()?;
+            let package = self.prepare_manifest(HttpSupport::Disabled)?;
             let source = package.join("src");
             let bin = source.join("bin");
             fs::create_dir_all(&bin).map_err(|e| e.to_string())?;
@@ -434,11 +526,19 @@ impl Project {
             return Ok(package);
         }
         let programs = self.programs_diagnostic()?;
+        self.generate_application(&programs, self.http_support(&programs))
+    }
+
+    fn generate_application(
+        &self,
+        programs: &[Program],
+        http: HttpSupport,
+    ) -> Result<PathBuf, compiler::CompilerError> {
         let generated: Vec<_> = programs
             .iter()
             .map(codegen::generate)
             .collect::<Result<_, _>>()?;
-        let package = self.prepare_manifest()?;
+        let package = self.prepare_manifest(http)?;
         let source_dir = package.join("src");
         let mut lib = String::new();
         for (index, rust) in generated.into_iter().enumerate() {
@@ -463,6 +563,7 @@ impl Project {
         let bin_dir = source_dir.join("bin");
         fs::create_dir_all(&bin_dir).map_err(|e| e.to_string())?;
         let (source, name) = match (self.build_target.as_str(), self.persistence.as_deref()) {
+            _ if http == HttpSupport::Mock => (Some(MOCK_SOURCE), "mock"),
             ("worker" | "worker-only" | "api-worker-split", _) => (Some(WORKER_SOURCE), "worker"),
             ("server", _) | ("api-worker", Some("local")) => (
                 Some(SERVER_SOURCE),
@@ -493,14 +594,31 @@ impl Project {
         if let (Some(source), Some(active)) = (source, active) {
             write_generated(
                 bin_dir.join(active),
-                source.replace("PROJECT_CRATE", &self.name.replace('-', "_")),
+                source
+                    .replace(
+                        "REMOTE_HTTP",
+                        if http == HttpSupport::Live {
+                            REMOTE_HTTP
+                        } else {
+                            ""
+                        },
+                    )
+                    .replace(
+                        "LOCAL_HTTP",
+                        if http == HttpSupport::Live {
+                            LOCAL_HTTP
+                        } else {
+                            ""
+                        },
+                    )
+                    .replace("PROJECT_CRATE", &self.name.replace('-', "_")),
             )
             .map_err(|e| e.to_string())?;
         }
         Ok(package)
     }
 
-    fn prepare_manifest(&self) -> Result<PathBuf, String> {
+    fn prepare_manifest(&self, http: HttpSupport) -> Result<PathBuf, String> {
         let package = self.root.join(".blkit");
         let source_dir = package.join("src");
         fs::create_dir_all(&source_dir).map_err(|e| e.to_string())?;
@@ -508,7 +626,7 @@ impl Project {
             .map_err(|e| e.to_string())?;
         let local = Path::new(env!("CARGO_MANIFEST_DIR")).join("../blkit-core");
         let local = local.canonicalize().unwrap_or(local);
-        let features = match (self.build_target.as_str(), self.persistence.as_deref()) {
+        let mut features = match (self.build_target.as_str(), self.persistence.as_deref()) {
             ("api-only", _) => vec!["api-server", "remote-persistence", "attachment-cloud"],
             ("worker" | "worker-only", _) => {
                 vec![
@@ -546,6 +664,14 @@ impl Project {
             }
             _ => vec![],
         };
+        match http {
+            HttpSupport::Disabled => {}
+            HttpSupport::Live => features.push("outbound-http"),
+            HttpSupport::Mock => {
+                features.retain(|feature| *feature != "logging");
+                features.push("mock-http");
+            }
+        }
         let mut manifest = format!(
             "[package]\nname = {:?}\nversion = \"0.0.0\"\nedition = \"2024\"\n[dependencies]\nblkit-core = {{ version = \"={}\", {}default-features = false, features = {:?} }}\n",
             self.name,
@@ -637,6 +763,11 @@ fn write_generated(path: PathBuf, contents: impl AsRef<[u8]>) -> std::io::Result
     fs::write(path, contents)
 }
 
+const REMOTE_HTTP: &str = r#"let definitions = blkit_core::outbound::with_remote_config(definitions, &config)
+        .map_err(|error| { eprintln!("{error}"); ExecutableError::operation(ExecutableOperation::Worker) })?;"#;
+const LOCAL_HTTP: &str = r#"let definitions = blkit_core::outbound::with_live(definitions, env_file)
+        .map_err(|error| { eprintln!("{error}"); "invalid HTTP service configuration" })?;"#;
+
 const API_SOURCE: &str = r#"use std::{env, sync::Arc, time::Duration};
 use blkit_core::{attachment_store::{AttachmentRole, AttachmentStore, RemoteAttachmentConfig}, distributed::DistributedControl, postgres_config::{DatabaseRole, EffectivePostgresConfig}, remote_executable::{ExecutableError, ExecutableOperation, RemoteArgs, RemoteExecutable}, server::router_distributed_with_attachments};
 
@@ -692,6 +823,8 @@ async fn main() -> Result<(), ExecutableError> {
     let (api_database, worker_database) = config.resolve_combined(&options)?;
     let api_pool_max = config.api_pool_max()?;
     let worker_pool_max = config.worker_pool_max()?;
+    let definitions = PROJECT_CRATE::named_graph_definitions();
+    REMOTE_HTTP
     let attachment_config = RemoteAttachmentConfig::from_lookup(|name| config.get(name).map(|value| value.map(str::to_owned)))
         .map_err(|_| ExecutableError::operation(ExecutableOperation::Attachments))?;
     if let Some(warning) = options.warning() { eprintln!("{warning}"); }
@@ -705,7 +838,7 @@ async fn main() -> Result<(), ExecutableError> {
         .map_err(|_| ExecutableError::operation(ExecutableOperation::Database))?;
     let worker_store = worker_database.connect_store(worker_pool_max).await
         .map_err(|_| ExecutableError::operation(ExecutableOperation::Database))?;
-    let worker = DistributedWorker::new(worker_store, &format!("worker-{}", std::process::id()), PROJECT_CRATE::named_graph_definitions(), args.max_tasks, args.lease_ms)
+    let worker = DistributedWorker::new(worker_store, &format!("worker-{}", std::process::id()), definitions, args.max_tasks, args.lease_ms)
         .map_err(|_| ExecutableError::operation(ExecutableOperation::Worker))?;
     worker.advertise().await.map_err(|_| ExecutableError::operation(ExecutableOperation::Worker))?;
     let control = Arc::new(DistributedControl::new(store));
@@ -748,6 +881,8 @@ async fn main() -> Result<(), ExecutableError> {
     let options = config.connection_options()?;
     let database = config.resolve_role(DatabaseRole::Worker, &options)?;
     let pool_max = config.worker_pool_max()?;
+    let definitions = PROJECT_CRATE::named_graph_definitions();
+    REMOTE_HTTP
     let attachment_config = RemoteAttachmentConfig::from_lookup(|name| config.get(name).map(|value| value.map(str::to_owned)))
         .map_err(|_| ExecutableError::operation(ExecutableOperation::Attachments))?;
     if let Some(warning) = options.warning() { eprintln!("{warning}"); }
@@ -758,7 +893,7 @@ async fn main() -> Result<(), ExecutableError> {
     let store = database.connect_store(pool_max).await
         .map_err(|_| ExecutableError::operation(ExecutableOperation::Database))?;
     let id = format!("worker-{}", std::process::id());
-    let worker = DistributedWorker::new(store, &id, PROJECT_CRATE::named_graph_definitions(), args.max_tasks, args.lease_ms)
+    let worker = DistributedWorker::new(store, &id, definitions, args.max_tasks, args.lease_ms)
         .map_err(|_| ExecutableError::operation(ExecutableOperation::Worker))?;
     worker.advertise().await.map_err(|_| ExecutableError::operation(ExecutableOperation::Worker))?;
     tracing::info!(worker_id = %id, "worker ready");
@@ -777,7 +912,7 @@ use blkit_core::{attachment_store::AttachmentStore, logging::{self, tracing}, ru
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<_> = env::args().collect();
     if args.get(1).is_some_and(|arg| arg == "--help") {
-        println!("usage: server [DATABASE_FILE] [MAX_TASKS] [BIND_ADDRESS]\nDefault: blkit.db 32 127.0.0.1:3000");
+        println!("usage: server [--env-file PATH] [DATABASE_FILE] [MAX_TASKS] [BIND_ADDRESS]\nDefault: blkit.db 32 127.0.0.1:3000");
         return Ok(());
     }
     let _logging = logging::init(concat!(env!("CARGO_PKG_NAME"), "-server"))
@@ -790,13 +925,28 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 async fn run(args: &[String]) -> Result<(), &'static str> {
-    if args.len() > 4 { return Err("usage: server [DATABASE_FILE] [MAX_TASKS] [BIND_ADDRESS]"); }
-    let database = args.get(1).map_or("blkit.db", String::as_str);
-    let limit = args.get(2).map_or(Ok(32), |value| value.parse::<usize>()).map_err(|_| "invalid MAX_TASKS")?;
-    let bind = args.get(3).map_or("127.0.0.1:3000", String::as_str);
+    let mut env_file = None;
+    let mut operands = Vec::new();
+    let mut iter = args.iter().skip(1);
+    while let Some(arg) = iter.next() {
+        if arg == "--env-file" && env_file.is_none() {
+            let path = iter.next().filter(|path| !path.is_empty() && !path.starts_with('-') && !path.contains("://")).ok_or("invalid --env-file PATH")?;
+            env_file = Some(Path::new(path));
+        } else if arg.starts_with("--") {
+            return Err("invalid server option");
+        } else {
+            operands.push(arg);
+        }
+    }
+    if operands.len() > 3 { return Err("usage: server [--env-file PATH] [DATABASE_FILE] [MAX_TASKS] [BIND_ADDRESS]"); }
+    let database = operands.first().map_or("blkit.db", |s| s.as_str());
+    let limit = operands.get(1).map_or(Ok(32), |value| value.parse::<usize>()).map_err(|_| "invalid MAX_TASKS")?;
+    let bind = operands.get(2).map_or("127.0.0.1:3000", |s| s.as_str());
+    let definitions = PROJECT_CRATE::named_graph_definitions();
+    LOCAL_HTTP
     let attachments = AttachmentStore::local(Path::new(database), None).await.map_err(|error| { eprintln!("{error}"); "cannot initialize attachments" })?;
     let store = LocalStore::open(Path::new(database)).await.map_err(|_| "cannot open store")?;
-    let registry = Registry::new(PROJECT_CRATE::named_graph_definitions()).map_err(|_| "invalid process definitions")?;
+    let registry = Registry::new(definitions).map_err(|_| "invalid process definitions")?;
     let engine = Arc::new(Engine::new(registry, store, limit).map_err(|_| "invalid server configuration")?);
     engine.recover().await.map_err(|_| "cannot recover instances")?;
     let listener = tokio::net::TcpListener::bind(bind).await.map_err(|_| "cannot bind server address")?;
@@ -807,7 +957,41 @@ async fn run(args: &[String]) -> Result<(), &'static str> {
 }
 "#;
 
-fn discover(dir: &Path, sources: &mut Vec<PathBuf>) -> std::io::Result<()> {
+const MOCK_SOURCE: &str = r#"use std::{path::Path, sync::Arc};
+use blkit_core::{
+    attachment_store::AttachmentStore,
+    outbound::{mock::Mock, with_mock},
+    runtime::{Engine, Registry, LocalStore},
+    server::router_with_attachments,
+};
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let fixtures = std::fs::read_to_string("fixtures.json")?;
+    let mock = Arc::new(Mock::new(&fixtures)?);
+    let definitions = with_mock(PROJECT_CRATE::named_graph_definitions(), mock);
+    let registry = Registry::new(definitions)?;
+    let database = Path::new("mock.db");
+    let attachments = AttachmentStore::local(database, Some(Path::new("attachments"))).await?;
+    let store = LocalStore::open(database).await?;
+    let engine = Arc::new(Engine::new(registry, store, 32)?);
+    engine.recover().await?;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    println!("Mock mode listening on http://{}", listener.local_addr()?);
+    axum::serve(listener, router_with_attachments(engine, attachments)).await?;
+    Ok(())
+}
+"#;
+
+pub(crate) fn is_fixture(name: &str) -> bool {
+    name.ends_with(".mock.bl") || name.ends_with(".test.bl")
+}
+
+fn discover(
+    dir: &Path,
+    sources: &mut Vec<PathBuf>,
+    include: fn(&str) -> bool,
+) -> std::io::Result<()> {
     for entry in fs::read_dir(dir)? {
         let entry = entry?;
         let name = entry.file_name();
@@ -817,8 +1001,8 @@ fn discover(dir: &Path, sources: &mut Vec<PathBuf>) -> std::io::Result<()> {
         }
         let kind = entry.file_type()?;
         if kind.is_dir() {
-            discover(&entry.path(), sources)?;
-        } else if kind.is_file() && entry.path().extension().is_some_and(|ext| ext == "bl") {
+            discover(&entry.path(), sources, include)?;
+        } else if kind.is_file() && name.ends_with(".bl") && include(&name) {
             sources.push(entry.path());
         }
     }

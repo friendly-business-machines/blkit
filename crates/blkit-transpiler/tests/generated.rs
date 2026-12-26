@@ -431,6 +431,36 @@ fn direct_source_compiles_with_core_without_transpiler_dependency() {
         assert!(!output.status.success(), "invalid transition compiled");
         String::from_utf8(output.stderr).unwrap()
     };
+    let shipping = include_str!("../../../examples/shipping_quote.bl");
+    let two_calls=shipping.replace("process quote_parcel {", r#"http_request other_quote {
+       method GET; service carrier; path "/"; output quote: ShippingQuote;
+    }
+    process other {flow parcel -> other_quote; flow other_quote -> quoted; bind other_quote.quote -> quoted.quote; }
+    process quote_parcel {"#);
+    let http = transpile(&two_calls).unwrap();
+    let errors = probe(&format!(
+        r#"{http}
+fn swap(value: __BlHttp_shipping_quote) -> __BlHttp_other_quote {{value}}
+"#
+    ));
+    assert!(
+        errors.contains("E0308")
+            && errors.contains("__BlHttp_shipping_quote")
+            && errors.contains("__BlHttp_other_quote"),
+        "{errors}"
+    );
+    let errors = probe(&format!(
+        r#"{http}
+fn swap_decoders(a: &mut ::blkit_core::outbound::Http<__BlData>, b: &mut ::blkit_core::outbound::Http<__BlData>) {{
+    std::mem::swap(&mut a.decode, &mut b.decode);
+    std::mem::swap(&mut a.diagnostic, &mut b.diagnostic);
+}}
+"#
+    ));
+    assert!(
+        errors.contains("E0616") && errors.contains("decode") && errors.contains("diagnostic"),
+        "{errors}"
+    );
     let source = r#"namespace typed; version "1";
 start_event start { output amount: Number; }
 decision_task one { input amount: Number; output result: Number = a; literal_expression a { output result: Number; expression amount; } }
@@ -6285,5 +6315,99 @@ assert!(TypedTable::<Many>::try_from(lists.select(&[], &columns).unwrap()).is_er
 let numbers = Table::new(columns.clone(), vec![vec![Cell::Number(Number::ONE)]]).unwrap();
 assert!(TypedTable::<Row>::try_from(numbers.select(&[], &columns).unwrap()).is_ok());
 assert!(TypedTable::<Row>::try_from(Table::new(columns,vec![]).unwrap()).is_ok());"#,
+    );
+}
+
+#[test]
+fn http_shipping_typed_boundary() {
+    compile_and_test_graph(
+        include_str!("../../../examples/shipping_quote.bl"),
+        r##"
+    let graph=named_graph_definitions().remove(0);
+    let input=serde_json::json!({"postcode":"0800","weight":"4.20"});
+    let mut state=graph.checkpoint(&input).unwrap();
+    assert!(graph.run(&input,&mut state).unwrap_err().contains("durable"));
+    assert!(graph.runnable(&state).is_empty());
+    let typed=(graph.decode_input)(input).unwrap();
+    let blkit_core::compiled_graph::GraphNodeKind::Http(call)=&graph.nodes[1].kind else{panic!()};
+    let request=call.prepare(&typed,&__BlFields::default(),false).unwrap();
+    assert_eq!(request.body.unwrap(),br#"{"destination":"0800","weight":"4.20"}"#);
+    let value:__BlValue=call.decode_response(br#"{"amount":"16.00","currency":"AUD"}"#).unwrap().into();
+    let __BlValue::Node_shipping_quote(__BlHttp_shipping_quote::Success(quote))=value else{panic!()};
+    assert_eq!(quote.amount,Number::from(16));
+    for raw in [r#"["16","AUD"]"#,r#"{"amount":"1","amount":"2","currency":"AUD"}"#,r#"{"amount":"1"}"#,r#"{"amount":1,"currency":"AUD"}"#,r#"{"amount":"1","currency":"AUD","extra":null}"#,r#"{"amount":"1","currency":"AUD"} false"#] {
+        assert!(call.decode_response(raw.as_bytes()).is_err(),"{raw}");
+    }
+    "##,
+    );
+}
+
+#[test]
+fn http_wide_request_compiles_with_default_macro_limits() {
+    let mut ports = String::new();
+    let mut binds = String::new();
+    for i in 0..64 {
+        ports.push_str(&format!("input field_{i}: String;\n"));
+        binds.push_str(&format!("bind start.code -> lookup.field_{i};\n"));
+    }
+    let source = format!(
+        r#"namespace delivery; version "1";
+    http_service carrier {{}}
+    start_event start {{ output code: String; }}
+    http_request lookup {{
+        {ports}
+        method GET; service carrier; path "/"; query {{ a: field_0, b: field_0 }}
+        output quote: Number;
+    }}
+    end_event done {{ input quote: Number; }}
+    process locate {{
+        flow start -> lookup; {binds}
+        flow lookup -> done; bind lookup.quote -> done.quote;
+    }}"#
+    );
+    compile_and_test_graph(
+        &source,
+        r#"
+        let graph=named_graph_definitions().remove(0);
+        let typed=(graph.decode_input)(serde_json::json!({"code":"0800"})).unwrap();
+        let blkit_core::compiled_graph::GraphNodeKind::Http(call)=&graph.nodes[1].kind else{panic!()};
+        let request=call.prepare(&typed,&__BlFields::default(),true).unwrap();
+        assert_eq!(request.inputs.as_object().unwrap().len(),64);
+        assert_eq!(request.query,"a=0800&b=0800");
+    "#,
+    );
+}
+
+#[test]
+fn http_get_nested_response_and_encoded_query() {
+    compile_and_test_graph(
+        r#"namespace shipping; version "1";
+    http_service carrier {}
+    Zone = {codes: List<Number?>, note: String?};
+    start_event start { output city: String; output flag: Bool; }
+    http_request lookup {
+        input city: String; input flag: Bool; method GET; service carrier; path "/zones";
+        query { "city name": city, flag: flag }
+        output zones: List<Zone>;
+    }
+    end_event done { input zones: List<Zone>; }
+    process locate {
+        flow start -> lookup; bind start.city -> lookup.city; bind start.flag -> lookup.flag;
+        flow lookup -> done; bind lookup.zones -> done.zones;
+    }"#,
+        r##"
+    let graph=named_graph_definitions().remove(0);
+    let typed=(graph.decode_input)(serde_json::json!({"city":"Å & =","flag":true})).unwrap();
+    let blkit_core::compiled_graph::GraphNodeKind::Http(call)=&graph.nodes[1].kind else{panic!()};
+    let request=call.prepare(&typed,&__BlFields::default(),false).unwrap();
+    assert_eq!(request.query,"city%20name=%C3%85%20%26%20%3D&flag=true");
+    assert!(request.body.is_none());
+    let value:__BlValue=call.decode_response(br#"[{"codes":["1",null],"note":null}]"#).unwrap().into();
+    let __BlValue::Node_lookup(__BlHttp_lookup::Success(zones))=value else{panic!()};
+    assert_eq!(zones[0].codes,vec![Some(Number::ONE),None]);
+    for raw in [r#"[{"codes":[]}]"#,r#"[{"codes":[],"note":null,"note":null}]"#,r#"[{"codes":[true],"note":null}]"#]{
+        assert!(call.decode_response(raw.as_bytes()).is_err());
+    }
+    "##,
     );
 }

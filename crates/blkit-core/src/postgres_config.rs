@@ -4,9 +4,10 @@
 //! Process values overlay it by setting name; neither loading nor resolution changes
 //! the process environment. All paths are relative to the process working directory.
 
-use std::{collections::HashMap, ffi::OsString, fmt, net::IpAddr, path::Path};
+use std::{ffi::OsString, fmt, net::IpAddr, path::Path};
 
 use crate::{
+    environment::Environment,
     postgres_connection::{PostgresConnection, PostgresConnectionOptions},
     postgres_store::PostgresStore,
 };
@@ -36,7 +37,7 @@ impl DatabaseRole {
 /// Immutable settings snapshot. Values are available only through explicit lookup;
 /// `Debug` never prints names or values. Unused roles are not resolved or validated.
 pub struct EffectivePostgresConfig {
-    values: HashMap<OsString, OsString>,
+    pub(crate) values: Environment,
 }
 
 impl fmt::Debug for EffectivePostgresConfig {
@@ -67,29 +68,8 @@ impl EffectivePostgresConfig {
         env_file: Option<&Path>,
         environment: impl IntoIterator<Item = (K, V)>,
     ) -> Result<Self, PostgresConfigError> {
-        let mut values = HashMap::new();
-        if let Some(path) = env_file {
-            let file = std::fs::File::open(path).map_err(|_| {
-                PostgresConfigError("env-file must be readable UTF-8 dotenv data".into())
-            })?;
-            let parsed = dotenv::EnvLoader::with_reader(file)
-                .sequence(dotenv::EnvSequence::InputOnly)
-                .substitution(false)
-                .load()
-                .map_err(|_| {
-                    PostgresConfigError("env-file must be readable, valid UTF-8 dotenv data".into())
-                })?;
-            values.extend(
-                parsed
-                    .into_iter()
-                    .map(|(name, value)| (setting_key(name.into()), OsString::from(value))),
-            );
-        }
-        values.extend(
-            environment
-                .into_iter()
-                .map(|(name, value)| (setting_key(name.into()), value.into())),
-        );
+        let values = Environment::load(env_file, environment)
+            .map_err(|message| PostgresConfigError(message.into()))?;
         Ok(Self { values })
     }
 
@@ -99,14 +79,9 @@ impl EffectivePostgresConfig {
     /// # Errors
     /// Rejects non-UTF-8 values only when looked up, not for unused settings.
     pub fn get(&self, name: &str) -> Result<Option<&str>, PostgresConfigError> {
-        self.values
-            .get(&setting_key(name.into()))
-            .map(|value| {
-                value.to_str().ok_or_else(|| {
-                    PostgresConfigError("requested configuration setting must be UTF-8".into())
-                })
-            })
-            .transpose()
+        self.values.get(name).map_err(|_| {
+            PostgresConfigError("requested configuration setting must be UTF-8".into())
+        })
     }
 
     /// Resolves the API pool limit (default 4) without reading worker settings.
@@ -165,8 +140,8 @@ impl EffectivePostgresConfig {
         options: &PostgresConnectionOptions,
     ) -> Result<RoleDatabase, PostgresConfigError> {
         let (direct, file) = role.settings();
-        let has_direct = self.values.contains_key(&setting_key(direct.into()));
-        let has_file = self.values.contains_key(&setting_key(file.into()));
+        let has_direct = self.values.contains(direct);
+        let has_file = self.values.contains(file);
         if has_direct && has_file {
             return Err(setting_error(
                 direct,
@@ -251,17 +226,6 @@ impl EffectivePostgresConfig {
         }
         api.ensure_same_database(&worker)?;
         Ok((api, worker))
-    }
-}
-
-fn setting_key(name: OsString) -> OsString {
-    #[cfg(windows)]
-    {
-        name.to_ascii_uppercase()
-    }
-    #[cfg(not(windows))]
-    {
-        name
     }
 }
 

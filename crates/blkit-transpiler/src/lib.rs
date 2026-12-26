@@ -4,6 +4,7 @@ pub mod decision;
 pub mod expr;
 pub mod graph;
 mod lexer;
+pub mod mocks;
 pub mod project;
 mod semantic;
 

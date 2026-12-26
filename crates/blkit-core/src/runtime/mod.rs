@@ -77,6 +77,9 @@ impl Registry {
     pub fn new(definitions: impl IntoExecutables) -> Result<Self, String> {
         let mut named = HashMap::new();
         for definition in definitions.executables() {
+            if !definition.scope.configured() {
+                return Err("HTTP requires a configured durable worker".into());
+            }
             let key = (
                 definition.namespace.into(),
                 definition.version.into(),
@@ -175,6 +178,7 @@ struct Running {
 #[cfg(feature = "remote-persistence")]
 #[derive(Clone)]
 struct Claim {
+    deadline_at_ms: Option<i64>,
     store: PostgresStore,
     worker_id: String,
     generation: i64,
@@ -248,6 +252,24 @@ impl Context {
             } else {
                 store.finish(&self.id, status, result, None).await
             };
+        }
+        Err("missing instance store".into())
+    }
+
+    async fn http_deadline(&self) -> Result<Option<i64>, String> {
+        #[cfg(feature = "remote-persistence")]
+        if let Some(claim) = &self.claim {
+            return Ok(claim.deadline_at_ms);
+        }
+        #[cfg(feature = "local-persistence")]
+        if let Some(store) = &self.store {
+            // A first-claim deadline is assigned by begin_attempt in storage.
+            let active = store
+                .get(&self.id)
+                .await?
+                .filter(|item| item.status == "running")
+                .ok_or("instance not running")?;
+            return Ok(active.deadline_at_ms);
         }
         Err("missing instance store".into())
     }
@@ -468,7 +490,9 @@ impl Engine {
                     self.registry
                         .get(&instance.namespace, &instance.version, &instance.process)
                 {
-                    graph.scope.validate(checkpoint)?;
+                    graph
+                        .scope
+                        .validate(&instance.id, &instance.input, checkpoint)?;
                 }
             }
         }
@@ -884,6 +908,7 @@ use scheduler::run_named;
 use subprocess::*;
 
 pub(crate) enum NamedOutcome {
+    FixtureFailure(crate::outbound::outcome::FixtureFailure),
     Completed(Value),
     Terminal(GraphTerminal),
     Waiting(i64),
