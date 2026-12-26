@@ -2805,6 +2805,8 @@ mod user_guides;
 
 #[path = "support/outbound_http.rs"]
 mod outbound_http;
+#[path = "support/process_cases.rs"]
+mod process_cases;
 
 #[path = "../../blkit-core/tests/fixtures/https.rs"]
 mod https_provider;

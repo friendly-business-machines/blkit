@@ -888,6 +888,27 @@ impl<V, F> Checkpoint<V, F> {
         self.selected.clear();
         self.route_progress.clear();
     }
+
+    /// Only committed transitions record the answer in this root's history.
+    #[cfg(feature = "mock-http")]
+    pub fn consumed_root_reply(&self, peer: &str, id: &str) -> bool {
+        id.parse::<u64>()
+            .ok()
+            .and_then(|id| self.history.get(&id))
+            .is_some_and(|(name, _)| name == peer)
+    }
+
+    /// Outstanding requests at this root peer, excluding nested instances.
+    /// Test drivers use these IDs without adding peer names to public requests.
+    #[cfg(feature = "mock-http")]
+    pub fn root_request_ids(&self, peer: &str) -> Vec<String> {
+        self.ready
+            .iter()
+            .filter(|token| token.node == peer && self.requests.contains_key(&token.id))
+            .map(|token| token.id.to_string())
+            .collect()
+    }
+
     pub fn requests(&self) -> Vec<InputRequest> {
         if self.finish.is_some() {
             return Vec::new();

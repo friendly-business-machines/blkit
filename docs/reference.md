@@ -57,7 +57,7 @@ The process decodes its external input into typed Rust fields. Decisions exchang
 
 Start inputs are **always** JSON objects keyed by output port, even with one port; `"7"` alone is invalid. A normal end with multiple input ports returns a JSON object keyed by port.
 
-The `blkit` CLI accepts `blkit init [PROJECT_DIR] [--no-vcs]` to scaffold a standalone project, `blkit SOURCE.bl OUTPUT.rs` for one file, `blkit transpile [PROJECT_DIR]` to generate a Rust Cargo project, and `blkit update [PROJECT_DIR]` to refresh its lockfile. Project commands default to the current directory. `blkit build` is no longer supported: compile the generated project yourself with Cargo. Run `blkit --help`, `blkit init --help`, or `blkit transpile --help` for usage, `blkit --version` for the CLI version, or `blkit --completions bash` to print shell completion (also supports `elvish`, `fish`, `powershell`, and `zsh`). From this checkout, replace `blkit` with `cargo run -p blkit-cli --` in these examples. Build only the distributable CLI with `cargo build -p blkit-cli --release --bin blkit` (or `cargo build --release` using the workspace default); this does not compile the development graph or binaries. Project `transpile` and `update` show a temporary spinner on an interactive stderr terminal; errors include the file or project path on stderr. Redirected stderr, `NO_COLOR`, and `CLICOLOR=0` disable styling and animation, so scripts receive plain diagnostics. Completion scripts go to stdout without progress output.
+The `blkit` CLI accepts `blkit init [PROJECT_DIR] [--no-vcs]` to scaffold a standalone project, `blkit SOURCE.bl OUTPUT.rs` for one file, `blkit transpile [PROJECT_DIR]` to generate a Rust Cargo project, [`blkit test [PROJECT_DIR] [--case NAME]`](#test-a-project) to run process tests, and `blkit update [PROJECT_DIR]` to refresh its lockfile. Project commands default to the current directory. Compile the generated project with Cargo. BLKit no longer supports `blkit build`. Run `blkit --help`, `blkit init --help`, or `blkit transpile --help` for usage, `blkit --version` for the CLI version, or `blkit --completions bash` to print shell completion (also supports `elvish`, `fish`, `powershell`, and `zsh`). From this checkout, replace `blkit` with `cargo run -p blkit-cli --` in these examples. Build only the distributable CLI with `cargo build -p blkit-cli --release --bin blkit` (or `cargo build --release` using the workspace default). This skips the development graph and binaries. Project `transpile` and `update` show a temporary spinner on an interactive stderr terminal. Errors include the file or project path on stderr. Redirected stderr, `NO_COLOR`, and `CLICOLOR=0` disable styling and animation, so scripts receive plain diagnostics. Completion scripts go to stdout without progress output.
 
 ### Domain types and names
 
@@ -145,6 +145,99 @@ process example {
 With input `{"amount":"7"}`, the process returns `["7"]`. Replacing
 `original()` in the loop with `amount` returns `["1"]`.
 
+## Test a project
+
+Run `blkit test [PROJECT_DIR] [--case NAME]` in the project directory or give
+the directory containing `blkit.toml`. See `blkit test --help` for usage.
+The [process testing guide](users/testing.md) runs
+[`approve_order`](users/testing.md#check-an-approval) against
+[`examples/input_request.bl`](../examples/input_request.bl) and checks
+[`carrier_retry` and `unsupported_destination`](users/testing.md#verify-carrier-retries-and-rejection)
+against the [shipping project](users/http.md#create-a-project).
+
+BLKit discovers `*.test.bl` files recursively, skipping hidden entries and
+`target/`. It validates the entire suite before applying the exact,
+case-sensitive name filter. Keep business declarations in application
+sources. Only `*.test.bl` and `*.mock.bl` have special treatment under
+`tests/`. Ordinary `.bl` files there contribute to the application.
+
+### Test file grammar
+
+Start with the application's namespace and version. Give each case a
+project-wide unique name. In this grammar, brackets mark optional parts,
+`*` means zero or more and `+` means one or more.
+
+```text
+file    = namespace NAME ; version STRING ; case+
+case    = test NAME {
+            process NAME ;
+            (use_mock STRING ;)*
+            [timeout STRING ;]
+            input OBJECT
+            (reply NAME OBJECT)*
+            expect outcome ;
+            (expect calls NAME COUNT ;)*
+          }
+outcome = completed VALUE | business_error NAME | cancelled NAME
+        | terminated NAME | failed
+```
+
+- Resolve the process in the test file's namespace and version. Use one
+  input object with the exact start fields, including `{}` for no fields.
+  Each reply supplies the named root request peer's output fields.
+  The runner waits for a unique outstanding request from that peer and
+  submits replies in declaration order. All replies must be consumed.
+- Write literal Booleans, strings, numbers, `null` for nullable values,
+  lists and dictionaries. BLKit checks types recursively. A single output
+  port takes its value directly. Multiple ports require a record matching
+  one whole normal end shape. Decimal equality uses numeric value, list
+  equality preserves order and dictionary equality requires exactly the
+  same keys and typed values. Use numbers without quotes for both named
+  fields and entries in a `Dictionary<Number>`. A mixed `Dictionary` keeps
+  a number distinct from a string with the same digits. As with process
+  starts through the API, mixed dictionaries in start inputs cannot
+  contain `null`. Use an exactly representable decimal mantissa for
+  scientific notation in cases and mock matchers.
+- For a business error, cancellation or termination, match both the status
+  and the declared terminal name. A subprocess can propagate an unhandled
+  terminal to its parent. Only a process execution failure satisfies
+  `expect failed;`. A fixture error, runner failure or expired case deadline
+  fails the case regardless of the expected outcome.
+- Set a positive duration such as `timeout "10s";` to override the default
+  30 seconds from case launch. Compilation time and process deadlines are
+  independent of this limit.
+
+### Fixtures and call counts
+
+Resolve each `use_mock` path from the test file's directory. It must resolve
+to a discoverable `*.mock.bl` file inside the project. Selecting the same
+file twice in a case, even through different paths, is an error. Each case
+sees only its explicit selections. With no selections it has no responses.
+Missing, conflicting or exhausted [mock scripts](users/http.md#write-other-scripts)
+fail the case even if a handler recovers. The runner never sends live
+business requests.
+
+Each `expect calls` names a distinct HTTP request peer in the case's scope
+and takes an exact nonnegative integer. Count all attempted sends for the
+peer across activations, including retries and attempts that time out.
+A scheduled retry counts only once sent. Use zero to check a skipped call.
+
+### Execution and exit status
+
+Cargo builds one temporary runner from the generated Rust per invocation.
+It may need access to dependencies. Cases run serially in project-relative
+path order and then declaration order. Each gets a fresh local store, request
+identities, fixture positions and call counts, including for remote deployment
+targets. Tests leave deployment output, lockfiles and application data intact.
+
+A completed run prints `PASS NAME` or `FAIL NAME` for each case and
+`N passed, M failed, K selected` on stdout. A failed assertion allows later
+cases to run. Stderr reports the failure category, case, file and available
+source location. Mismatches identify a differing field or call counts
+without disclosing payloads. Exit status is zero only when at least one
+case ran and every selected case passed. Missing executable sources, no
+cases, an unmatched name, invalid tests and build errors all exit nonzero.
+
 ## Build a blkit project
 
 Put a `blkit.toml` at the root of your project; you do not need to author a Rust project or list of `.bl` files. For example:
@@ -184,7 +277,7 @@ process route {
 }
 ```
 
-Run `blkit transpile` from the directory containing `blkit.toml` (or `blkit transpile /path/to/project`; from a blkit checkout, `cargo run -p blkit-cli -- transpile /path/to/project`). This generates `.blkit/Cargo.toml` and Rust source, **not a compiled library**. Run `cargo build --manifest-path .blkit/Cargo.toml` yourself, locally or on a build machine with the generated project and its dependencies. The generated library exposes `orders::named_graph_definitions()` and can be used by another Rust crate with `orders = { path = "/path/to/project/.blkit" }` in its `Cargo.toml`. Transpilation discovers `.bl` files recursively, excluding hidden directories, `.blkit/`, and `target/`; files with the same namespace and version share types, decision tasks, events, graph peers, and processes, while different namespace/version pairs remain isolated. Every discovered source must validate. Decision-only transpilation requires no Cargo installation.
+Run `blkit transpile` from the directory containing `blkit.toml` or `blkit transpile /path/to/project` from elsewhere. From a blkit checkout, run `cargo run -p blkit-cli -- transpile /path/to/project`. This generates `.blkit/Cargo.toml` and Rust source. Run `cargo build --manifest-path .blkit/Cargo.toml` yourself, locally or on a build machine with the generated project and its dependencies. The generated library exposes `orders::named_graph_definitions()` and can be used by another Rust crate with `orders = { path = "/path/to/project/.blkit" }` in its `Cargo.toml`. Transpilation discovers `.bl` files recursively, excluding hidden entries, `target/`, `*.test.bl` and `*.mock.bl`. Files with the same namespace and version share types, decision tasks, events, graph peers, and processes, while different namespace/version pairs remain isolated. Every discovered source must validate. Decision-only transpilation requires no Cargo installation.
 
 Run `blkit transpile`, then build the generated project with Cargo. A Rust consumer can start `route` with `Engine::new(Registry::new(orders::named_graph_definitions())?, LocalStore::open("orders.db").await?, 2)?` and `engine.start("orders", "1", "route", serde_json::json!({"input":{"amount":"5"}})).await?`; the result is `{"amount":"5"}`. Legacy generic `task` declarations and crate-backed `node paid = task payments.charge(input)` calls are **not supported** by the new source grammar. Configured Cargo dependencies can still be updated explicitly, but new sources cannot call them until a kind-specific task form is implemented. Remove or redesign these calls before migrating; transpilation rejects them instead of silently resolving an extension.
 

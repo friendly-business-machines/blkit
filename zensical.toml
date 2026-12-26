@@ -22,7 +22,8 @@ nav = [
   ] },
   { "Model rules" = "model.md" },
   { "Call a carrier API" = "http.md" },
-  { "Test and diagnose" = "diagnose.md" },
+  { "Test processes" = "testing.md" },
+  { "Diagnose an instance" = "diagnose.md" },
   { "Build and operate" = "operate.md" },
 ]
 

@@ -17,8 +17,9 @@ still needs to supply accurate business data, enforce access controls and
 
 1. [Run a first project](start.md) and verify the result before and after a rule change.
 2. [Model your rules](model.md) with types, decisions and process bindings.
-3. [Test and diagnose instances](diagnose.md), including human replies.
-4. [Build and operate a service](operate.md) on a local machine or PostgreSQL.
+3. [Test processes](testing.md) with scripted approvals, carrier retries and expected outcomes.
+4. [Diagnose an instance](diagnose.md), including human replies.
+5. [Build and operate a service](operate.md) on a local machine or PostgreSQL.
 
 ## Start from a business problem
 

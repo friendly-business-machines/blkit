@@ -2,27 +2,37 @@
 //! never the fixture parser or the source of unrelated scenarios.
 use crate::{
     CompilerError, Program, Type,
+    fixtures::{Parser, ResultOf},
     graph::{PeerKind, duration},
-    lexer::{Token, lex},
+    lexer::Token,
 };
-use rust_decimal::Decimal;
-use serde_json::{Map, Value, json};
-use std::{fs, ops::Range, path::PathBuf};
+use serde_json::{Value, json};
+use std::{fs, path::PathBuf};
 
 /// Compile only the selected files against the merged application scopes.
 pub fn compile(programs: &[Program], paths: &[PathBuf]) -> Result<String, CompilerError> {
+    compile_in(programs, paths, None)
+}
+
+pub(crate) fn compile_in(
+    programs: &[Program],
+    paths: &[PathBuf],
+    root: Option<&std::path::Path>,
+) -> ResultOf<String> {
     let mut fixtures = Vec::new();
     for path in paths {
         let name = path.to_string_lossy();
         let source = fs::read_to_string(path).map_err(|e| format!("{name}: {e}"))?;
-        let mut tokens = lex(&source).tokens;
-        tokens.retain(|(kind, _)| !matches!(kind, Token::Newline | Token::Indent));
-        let mut parser = Parser {
-            source: &source,
-            tokens: tokens.into_iter(),
-        };
+        let mut parser = Parser::new(&source);
         parser
-            .file(&name, programs, &mut fixtures)
+            .file(
+                &root
+                    .and_then(|base| path.strip_prefix(base).ok())
+                    .unwrap_or(path)
+                    .to_string_lossy(),
+                programs,
+                &mut fixtures,
+            )
             .map_err(|mut error| {
                 // Include the line even in plain CLI diagnostics. Don't echo a line
                 // containing a literal request or response.
@@ -36,87 +46,21 @@ pub fn compile(programs: &[Program], paths: &[PathBuf]) -> Result<String, Compil
     Ok(Value::Array(fixtures).to_string())
 }
 
-type ResultOf<T> = Result<T, CompilerError>;
-struct Parser<'a> {
-    source: &'a str,
-    tokens: std::vec::IntoIter<(Token, Range<usize>)>,
-}
-
-impl<'a> Parser<'a> {
-    fn line(&self, offset: usize) -> usize {
-        self.source[..offset]
-            .bytes()
-            .filter(|b| *b == b'\n')
-            .count()
-            + 1
-    }
-
-    fn span(&self) -> Range<usize> {
-        self.tokens
-            .as_slice()
-            .first()
-            .map_or(self.source.len()..self.source.len(), |(_, s)| s.clone())
-    }
-
-    fn eat(&mut self, word: &str) -> bool {
-        if &self.source[self.span()] == word {
-            self.tokens.next();
-            true
-        } else {
-            false
-        }
-    }
-
-    fn expect(&mut self, word: &str) -> ResultOf<()> {
-        if self.eat(word) {
-            Ok(())
-        } else {
-            Err(CompilerError::located(
-                format!("expected {word}"),
-                self.span(),
-            ))
-        }
-    }
-
-    fn take(&mut self, kind: Token) -> ResultOf<&'a str> {
-        let span = self.span();
-        if self.tokens.next().is_some_and(|(t, _)| t == kind) {
-            Ok(&self.source[span])
-        } else {
-            Err(CompilerError::located(format!("expected {kind:?}"), span))
-        }
-    }
-
+impl Parser<'_> {
     fn file(
         &mut self,
         file: &str,
         programs: &[Program],
         fixtures: &mut Vec<Value>,
     ) -> ResultOf<()> {
-        self.expect("namespace")?;
-        let scope = self.span();
-        let namespace = self.take(Token::Identifier)?;
-        self.expect(";")?;
-        self.expect("version")?;
-        let quoted = self.take(Token::String)?;
-        let version = &quoted[1..quoted.len() - 1];
-        self.expect(";")?;
-        let program = programs
-            .iter()
-            .find(|p| p.namespace == namespace && p.version == version)
-            .ok_or_else(|| CompilerError::located("unknown fixture namespace or version", scope))?;
-        while !self.tokens.as_slice().is_empty() {
+        let program = self.scope(programs)?;
+        let (namespace, version) = (&program.namespace, &program.version);
+        while !self.finished() {
             self.expect("mock")?;
             let span = self.span();
             let name = self.take(Token::Identifier)?;
             let line = self.line(span.start);
-            let column = self.source[..span.start]
-                .rsplit('\n')
-                .next()
-                .unwrap_or_default()
-                .chars()
-                .count()
-                + 1;
+            let column = self.column(span.start);
             let location = format!("{file}:{line}:{column}");
             let Some(PeerKind::Http(http)) = program
                 .peer_nodes
@@ -213,82 +157,6 @@ impl<'a> Parser<'a> {
         };
         Ok(json!({"delay_ms":delay_ms,"result":result}))
     }
-
-    fn object(
-        &mut self,
-        depth: usize,
-        check: impl Fn(&str, &Value, Range<usize>) -> ResultOf<()>,
-    ) -> ResultOf<Map<String, Value>> {
-        self.expect("{")?;
-        let mut object = Map::new();
-        if !self.eat("}") {
-            loop {
-                let span = self.span();
-                let key = if self.source[span.clone()].starts_with('"') {
-                    self.string()?
-                } else {
-                    self.take(Token::Identifier)?.to_owned()
-                };
-                if object.contains_key(&key) {
-                    return Err(CompilerError::located("duplicate fixture field", span));
-                }
-                self.expect(":")?;
-                let value = self.literal(depth + 1)?;
-                check(&key, &value, span)?;
-                object.insert(key, value);
-                if self.eat("}") {
-                    break;
-                }
-                self.expect(",")?;
-            }
-        }
-        Ok(object)
-    }
-
-    fn string(&mut self) -> ResultOf<String> {
-        let span = self.span();
-        serde_json::from_str(self.take(Token::String)?)
-            .map_err(|_| CompilerError::located("invalid JSON string", span))
-    }
-
-    fn literal(&mut self, depth: usize) -> ResultOf<Value> {
-        let span = self.span();
-        if depth > 64 {
-            return Err(CompilerError::located(
-                "fixture literal nested too deeply",
-                span,
-            ));
-        }
-        match &self.source[span.clone()] {
-            "{" => Ok(Value::Object(self.object(depth, |_, _, _| Ok(()))?)),
-            "[" => {
-                self.expect("[")?;
-                let mut values = Vec::new();
-                if !self.eat("]") {
-                    loop {
-                        values.push(self.literal(depth + 1)?);
-                        if self.eat("]") {
-                            break;
-                        }
-                        self.expect(",")?;
-                    }
-                }
-                Ok(Value::Array(values))
-            }
-            _ if self.eat("null") => Ok(Value::Null),
-            _ if self.eat("true") => Ok(Value::Bool(true)),
-            _ if self.eat("false") => Ok(Value::Bool(false)),
-            s if s.starts_with('"') => Ok(Value::String(self.string()?)),
-            _ => {
-                let sign = if self.eat("-") { "-" } else { "" };
-                let number = self.take(Token::Number)?;
-                format!("{sign}{number}")
-                    .parse()
-                    .map(Value::Number)
-                    .map_err(|_| CompilerError::located("invalid number", span))
-            }
-        }
-    }
 }
 
 // Keep Number literals numeric through compilation so even nested matchers can
@@ -297,14 +165,9 @@ fn matches_type(program: &Program, ty: &Type, value: &Value) -> bool {
     match ty {
         Type::Named(n) if n == "String" => value.is_string(),
         Type::Named(n) if n == "Bool" => value.is_boolean(),
-        Type::Named(n) if n == "Number" => value.as_number().is_some_and(|n| {
-            let digits = n.to_string();
-            if digits.contains(['e', 'E']) {
-                Decimal::from_scientific(&digits).is_ok()
-            } else {
-                Decimal::from_str_exact(&digits).is_ok()
-            }
-        }),
+        Type::Named(n) if n == "Number" => value
+            .as_number()
+            .is_some_and(|n| crate::fixtures::decimal(&n.to_string()).is_some()),
         Type::Named(name) => program
             .records
             .iter()
@@ -422,6 +285,7 @@ mod tests {
             "mock quote { when {} timeout; }",
             "mock quote { when {value: true} timeout; }",
             "mock quote { when {weight: 1, weight: 1} timeout; }",
+            "mock quote { when {weight: 0.00000000000000000000000000001e1} timeout; }",
             "mock quote { when {weight: \"SENTINEL\"} timeout; }",
             "mock quote { when {postcode: 1234} timeout; }",
             "mock quote { when {parcels: [{weight: 2, insured: true}]} timeout; }",

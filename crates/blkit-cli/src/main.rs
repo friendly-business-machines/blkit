@@ -59,6 +59,14 @@ enum Operation {
         /// Project directory (defaults to the current directory)
         project_dir: Option<PathBuf>,
     },
+    /// Run isolated *.test.bl cases with mock-only business HTTP
+    Test {
+        /// Project directory (defaults to the current directory)
+        project_dir: Option<PathBuf>,
+        /// Select one exact, case-sensitive name after validating all tests
+        #[arg(long, value_name = "NAME")]
+        case: Option<String>,
+    },
     Transpile {
         project_dir: Option<PathBuf>,
     },
@@ -211,6 +219,17 @@ fn main() {
             project_dir,
             no_vcs,
         }) => init::initialize(project_dir.as_deref(), no_vcs),
+        Some(Operation::Test { project_dir, case }) => {
+            let directory = project_dir.as_deref().unwrap_or_else(|| Path::new("."));
+            match runner::run_tests(directory, case.as_deref()) {
+                Ok(true) => return,
+                Ok(false) => std::process::exit(1),
+                Err(error) => {
+                    eprintln!("test: {error}");
+                    std::process::exit(1);
+                }
+            }
+        }
         Some(Operation::Run { project_dir, .. }) => {
             let directory = project_dir.as_deref().unwrap_or_else(|| Path::new("."));
             runner::run_mock(directory).map_err(|error| CliError {

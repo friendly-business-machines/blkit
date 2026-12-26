@@ -1,0 +1,96 @@
+use blkit_core::{
+    outbound::{mock::Mock, with_mock},
+    runtime::{Engine, LocalStore, Registry},
+};
+use std::{fs, path::Path, sync::Arc, time::Duration};
+
+type Error = Box<dyn std::error::Error>;
+
+// The parent bounds the entire subprocess, including engine startup and shutdown.
+#[tokio::main(worker_threads = 2)]
+async fn main() -> Result<(), Error> {
+    let script: Script = serde_json::from_slice(&fs::read("script.json")?)?;
+    let mock = Arc::new(Mock::new(&script.fixtures)?);
+    let definitions = with_mock(PROJECT_CRATE::named_graph_definitions(), mock.clone());
+    let store = LocalStore::open(Path::new("case.db")).await?;
+    let engine = Engine::new(Registry::new(definitions)?, store, 32)?;
+    let id = engine
+        .start(
+            &script.namespace,
+            &script.version,
+            &script.process,
+            script.input,
+        )
+        .await?;
+    let mut progress = Progress {
+        step: 0,
+        status: String::new(),
+    };
+    let mut submitted = None;
+    let observation = loop {
+        let (instance, outstanding) = engine.snapshot(&id).await?.ok_or("missing case")?;
+        let checkpoint = instance.checkpoint.as_ref();
+        let mut step = progress.step;
+        if let Some(prior) = submitted.as_deref()
+            && checkpoint
+                .is_some_and(|cp| cp.consumed_root_reply(&script.replies[step].peer, prior))
+        {
+            submitted = None;
+            step += 1;
+        }
+        let current = Progress {
+            step,
+            status: instance.status,
+        };
+        if progress != current {
+            progress = current;
+            fs::write("progress.tmp", serde_json::to_vec(&progress)?)?;
+            fs::rename("progress.tmp", "progress.json")?;
+        }
+        if let Some(error) = mock.failure(&id) {
+            break Observation::MockFailure(error);
+        }
+        if matches!(
+            progress.status.as_str(),
+            "completed" | "business-error" | "terminated" | "failed" | "cancelled"
+        ) {
+            let calls = mock.counts(&id, &script.namespace, &script.version);
+            break Observation::Finished {
+                result: instance.result.unwrap_or(Value::Null),
+                terminal: instance.terminal_name,
+                calls,
+            };
+        }
+        // The initial pending checkpoint can precede worker startup.
+        // Once active, a reply may itself interrupt an in-flight sibling.
+        if matches!(
+            progress.status.as_str(),
+            "running" | "waiting-for-input" | "waiting"
+        ) && submitted.is_none()
+            && let Some(reply) = script.replies.get(step)
+            && let Some(cp) = checkpoint
+        {
+            let mut ids = cp.root_request_ids(&reply.peer);
+            ids.retain(|key| outstanding.iter().any(|request| &request.id == key));
+            match ids.as_slice() {
+                [] => {}
+                [key] => {
+                    if engine.respond(&id, key, reply.value.clone()).await.is_err() {
+                        break Observation::Rejected;
+                    }
+                    submitted = Some(key.clone());
+                }
+                _ => break Observation::Ambiguous,
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    };
+    fs::write(
+        "report.json",
+        serde_json::to_vec(&Report {
+            progress,
+            observation,
+        })?,
+    )?;
+    Ok(())
+}

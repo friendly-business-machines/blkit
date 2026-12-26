@@ -18,6 +18,7 @@ enum HttpSupport {
     Disabled,
     Live,
     Mock,
+    Test,
 }
 
 #[derive(Debug)]
@@ -284,7 +285,7 @@ impl Project {
             .map_err(|error| error.to_string())
     }
 
-    fn programs_diagnostic(&self) -> Result<Vec<Program>, compiler::CompilerError> {
+    pub(crate) fn programs_diagnostic(&self) -> Result<Vec<Program>, compiler::CompilerError> {
         type ProjectGroup = (Program, BTreeMap<String, PathBuf>, Vec<(PathBuf, String)>);
         let mut groups: BTreeMap<(String, String), ProjectGroup> = BTreeMap::new();
         for path in &self.sources {
@@ -459,6 +460,37 @@ impl Project {
         mut self,
         directory: &Path,
     ) -> Result<String, compiler::CompilerError> {
+        let mut paths = Vec::new();
+        discover(&self.root, &mut paths, |name| name.ends_with(".mock.bl"))
+            .map_err(|error| error.to_string())?;
+        paths.sort();
+        let programs = self.isolate(directory)?;
+        let fixtures = crate::mocks::compile(&programs, &paths)?;
+        self.generate_application(&programs, HttpSupport::Mock)?;
+        fs::write(directory.join("fixtures.json"), fixtures).map_err(|error| error.to_string())?;
+        Ok(self.name)
+    }
+
+    /// Validate the complete suite before selecting cases or generating a runner.
+    pub fn write_test_runner(
+        mut self,
+        directory: &Path,
+        filter: Option<&str>,
+    ) -> Result<(String, Vec<crate::testing::TestCase>), compiler::CompilerError> {
+        let root = self.root.clone();
+        let programs = self.isolate(directory)?;
+        let mut cases = crate::testing::compile(&root, &programs)?;
+        if let Some(name) = filter {
+            cases.retain(|case| case.name == name);
+            if cases.is_empty() {
+                return Err("no test case matches --case".into());
+            }
+        }
+        self.generate_application(&programs, HttpSupport::Test)?;
+        Ok((self.name, cases))
+    }
+
+    fn isolate(&mut self, directory: &Path) -> Result<Vec<Program>, compiler::CompilerError> {
         if fs::read_dir(directory)
             .map_err(|error| error.to_string())?
             .next()
@@ -466,10 +498,6 @@ impl Project {
         {
             return Err("the temporary project directory must be empty".into());
         }
-        let mut paths = Vec::new();
-        discover(&self.root, &mut paths, |name| name.ends_with(".mock.bl"))
-            .map_err(|error| error.to_string())?;
-        paths.sort();
         for dependency in self.dependencies.values_mut() {
             if let Some(path) = &mut dependency.path {
                 *path = self.root.join(&*path);
@@ -488,10 +516,7 @@ impl Project {
         if !programs.iter().any(|program| !program.processes.is_empty()) {
             return Err("no executable processes found in project".into());
         }
-        let fixtures = crate::mocks::compile(&programs, &paths)?;
-        self.generate_application(&programs, HttpSupport::Mock)?;
-        fs::write(directory.join("fixtures.json"), fixtures).map_err(|error| error.to_string())?;
-        Ok(self.name)
+        Ok(programs)
     }
 
     fn generate(&self) -> Result<PathBuf, compiler::CompilerError> {
@@ -563,6 +588,7 @@ impl Project {
         let bin_dir = source_dir.join("bin");
         fs::create_dir_all(&bin_dir).map_err(|e| e.to_string())?;
         let (source, name) = match (self.build_target.as_str(), self.persistence.as_deref()) {
+            _ if http == HttpSupport::Test => (Some(TEST_SOURCE), "test"),
             _ if http == HttpSupport::Mock => (Some(MOCK_SOURCE), "mock"),
             ("worker" | "worker-only" | "api-worker-split", _) => (Some(WORKER_SOURCE), "worker"),
             ("server", _) | ("api-worker", Some("local")) => (
@@ -667,7 +693,7 @@ impl Project {
         match http {
             HttpSupport::Disabled => {}
             HttpSupport::Live => features.push("outbound-http"),
-            HttpSupport::Mock => {
+            HttpSupport::Mock | HttpSupport::Test => {
                 features.retain(|feature| *feature != "logging");
                 features.push("mock-http");
             }
@@ -957,6 +983,11 @@ async fn run(args: &[String]) -> Result<(), &'static str> {
 }
 "#;
 
+const TEST_SOURCE: &str = concat!(
+    include_str!("testing/protocol.rs"),
+    include_str!("testing/runner.rs.in")
+);
+
 const MOCK_SOURCE: &str = r#"use std::{path::Path, sync::Arc};
 use blkit_core::{
     attachment_store::AttachmentStore,
@@ -987,7 +1018,7 @@ pub(crate) fn is_fixture(name: &str) -> bool {
     name.ends_with(".mock.bl") || name.ends_with(".test.bl")
 }
 
-fn discover(
+pub(crate) fn discover(
     dir: &Path,
     sources: &mut Vec<PathBuf>,
     include: fn(&str) -> bool,

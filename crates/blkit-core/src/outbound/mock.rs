@@ -5,7 +5,7 @@ use rust_decimal::Decimal;
 use serde::Deserialize;
 use serde_json::{Map, Value};
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     sync::{Arc, Mutex},
     time::Duration,
 };
@@ -57,6 +57,7 @@ struct Instance {
     sequences: HashMap<usize, Sequence>,
     attempts: HashSet<(String, u32)>,
     sent: Vec<Invocation>,
+    failure: Option<String>,
 }
 
 /// A single run's isolated mock scripts and invocation history.
@@ -83,6 +84,45 @@ impl Mock {
             .get(instance)
             .map(|ledger| ledger.sent.clone())
             .unwrap_or_default()
+    }
+
+    /// Count actual sends across all activations without copying payloads.
+    pub fn counts(&self, instance: &str, namespace: &str, version: &str) -> BTreeMap<String, u64> {
+        let mut counts = BTreeMap::new();
+        let instances = self
+            .instances
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(ledger) = instances.get(instance) {
+            for call in &ledger.sent {
+                let (scope, rev, name) = &call.peer;
+                if scope == namespace && rev == version {
+                    *counts.entry(name.clone()).or_default() += 1;
+                }
+            }
+        }
+        counts
+    }
+
+    /// Fixture errors are independent of application status, including failure.
+    pub fn failure(&self, instance: &str) -> Option<String> {
+        self.instances
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(instance)?
+            .failure
+            .clone()
+    }
+
+    pub(crate) fn record_failure(&self, instance: String, message: String) -> String {
+        self.instances
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .entry(instance)
+            .or_default()
+            .failure
+            .get_or_insert_with(|| message.clone());
+        message
     }
 
     fn select(&self, request: &Request) -> Result<(usize, &Fixture), String> {
@@ -160,10 +200,15 @@ impl Mock {
     }
 
     pub(crate) async fn send(&self, attempt: Attempt) -> Reply {
+        let instance = attempt.instance.clone();
         let peer = attempt.request.peer;
         let (event, _active) = match self.begin(attempt) {
             Ok(pair) => pair,
-            Err(message) => return Reply::Fixture(format!("mock {peer}: {message}")),
+            Err(message) => {
+                return Reply::Fixture(
+                    self.record_failure(instance, format!("mock {peer}: {message}")),
+                );
+            }
         };
         if event.delay_ms > 0 {
             tokio::time::sleep(Duration::from_millis(event.delay_ms)).await;
@@ -311,6 +356,9 @@ mod tests {
             };
             assert!(message.contains("quote") && !message.contains("0800"));
         }
+        assert!(mock.failure("a").unwrap().contains("ambiguous"));
+        assert!(mock.failure("other").unwrap().contains("no mock"));
+        assert!(mock.failure("clean").is_none());
         let mock = Mock::new(&json!([first]).to_string()).unwrap();
         assert!(matches!(
             mock.send(attempt("a", 1)).await,

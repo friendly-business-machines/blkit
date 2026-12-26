@@ -2,11 +2,13 @@ mod codegen;
 mod compiler;
 pub mod decision;
 pub mod expr;
+mod fixtures;
 pub mod graph;
 mod lexer;
 pub mod mocks;
 pub mod project;
 mod semantic;
+pub mod testing;
 
 pub use blkit_core::{number_ops, temporal};
 

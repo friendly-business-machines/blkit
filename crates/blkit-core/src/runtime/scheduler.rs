@@ -399,9 +399,12 @@ pub(super) async fn execute_named<D: GraphData>(
                     && !sequences.insert(sequence)
                 {
                     return Ok(NamedOutcome::FixtureFailure(
-                        crate::outbound::outcome::FixtureFailure(format!(
-                            "mock {}: {location}: concurrent calls to a shared mock sequence",
-                            request.peer
+                        crate::outbound::outcome::FixtureFailure(mock.record_failure(
+                            context.id.clone(),
+                            format!(
+                                "mock {}: {location}: concurrent calls to a shared mock sequence",
+                                request.peer
+                            ),
                         )),
                     ));
                 }
