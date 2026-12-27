@@ -35,7 +35,7 @@ blkit-transpiler = { version = "=0.1.0", path = "../../crates/blkit-transpiler" 
 
 [dev-dependencies]
 blkit-cli = { path = "../../crates/blkit-cli" }
-blkit-core = { path = "../../crates/blkit-core", features = ["outbound-http","mock-http"] }
+blkit-core = { path = "../../crates/blkit-core", features = ["outbound-http", "mock-http", "mock-inference"] }
 blkit-transpiler = { version = "=0.1.0", path = "../../crates/blkit-transpiler" }
 http-body-util = "0.1"
 tempfile = "3.27.0"

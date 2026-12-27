@@ -1479,6 +1479,7 @@ async fn legacy_adoption_installs_operational_column_grants_and_known_ownership(
         "INSERT INTO public.instances(id) VALUES ('forbidden')",
         "DELETE FROM public.instance_interests",
         "UPDATE public.instance_attachments SET filename='forbidden'",
+        "INSERT INTO public.instance_attachments(instance_id,ordinal,object_key,filename,byte_length) VALUES ('new',1,'other','new',0)",
         "UPDATE public.process_policies SET retry_policy='forbidden'",
     ] {
         assert!(worker.batch_execute(sql).await.is_err());

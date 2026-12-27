@@ -136,6 +136,7 @@ impl<D: GraphData> GraphDefinition<D> {
             GraphNodeKind::AsyncTask(call)
             | GraphNodeKind::AsyncTaskLoop(call, _)
             | GraphNodeKind::AsyncMultiInstance { task: call, .. } => Call::Async(call.clone()),
+            GraphNodeKind::Ai(_) => return Err("AI inference requires a durable worker".into()),
             GraphNodeKind::Http(_) => return Err("HTTP requires a durable worker".into()),
             _ => return Err("activation is not runnable work".into()),
         };

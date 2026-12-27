@@ -184,6 +184,43 @@ pub(crate) fn decimal(digits: &str) -> Option<Decimal> {
     }
 }
 
+pub(crate) fn file_contents(
+    root: Option<&std::path::Path>,
+    source: &std::path::Path,
+    relative: &str,
+    span: std::ops::Range<usize>,
+) -> ResultOf<Vec<u8>> {
+    use std::{fs::File, io::Read, path::Path};
+    let invalid = || {
+        CompilerError::located(
+            "expected a readable project-contained fixture file",
+            span.clone(),
+        )
+    };
+    let root = root
+        .and_then(|path| path.canonicalize().ok())
+        .ok_or_else(invalid)?;
+    if !Path::new(relative).is_relative() {
+        return Err(invalid());
+    }
+    let file = source
+        .with_file_name(relative)
+        .canonicalize()
+        .map_err(|_| invalid())?;
+    if !file.starts_with(root) || !file.is_file() {
+        return Err(invalid());
+    }
+    let mut bytes = Vec::new();
+    let limit = blkit_core::inference::MAX_FILE_BYTES;
+    File::open(file)
+        .and_then(|f| f.take(limit as u64 + 1).read_to_end(&mut bytes))
+        .map_err(|_| invalid())?;
+    if bytes.len() > limit {
+        return Err(CompilerError::located("fixture file too large", span));
+    }
+    Ok(bytes)
+}
+
 #[cfg(test)]
 mod properties {
     use super::*;

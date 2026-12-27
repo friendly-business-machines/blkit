@@ -243,3 +243,58 @@ examples!(
     expense,
     tax
 );
+
+#[cfg(unix)]
+#[test]
+fn offline_inference() {
+    use std::os::unix::fs::PermissionsExt;
+    let page = include_str!("../../../../docs/users/ai.md");
+    let mut files = Vec::new();
+    for name in [
+        "support.bl",
+        "support.mock.bl",
+        "support.test.bl",
+        "review.bl",
+        "review.mock.bl",
+        "review.test.bl",
+    ] {
+        let section = page.split_once(&format!("### {name}\n")).unwrap().1;
+        files.push((name, block(section, "bl")));
+    }
+    let commands = page.split_once("printf '%s' ").unwrap().1;
+    for line in commands.lines().take(2) {
+        let (value, name) = line
+            .trim_start_matches("printf '%s' ")
+            .split_once(" > ")
+            .unwrap();
+        files.push((name, value.trim_matches('\'')));
+    }
+    let root = project(block(page, "toml"), &files);
+    let wrapper = root.join("cargo-wrapper");
+    fs::write(
+        &wrapper,
+        r#"#!/bin/sh
+exec "$PYTHON" "$DRIVER" --nested "$@"
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o700)).unwrap();
+    let cargo = test_cargo::command();
+    let output = Command::new(env!("CARGO_BIN_EXE_blkit"))
+        .arg("test")
+        .arg(&root)
+        .env("CARGO", wrapper)
+        .env("PYTHON", cargo.get_program())
+        .env("DRIVER", cargo.get_args().next().unwrap())
+        .env("CARGO_NET_OFFLINE", "true")
+        .env("CARGO_TARGET_DIR", test_cargo::target())
+        .output()
+        .unwrap();
+    let out = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success(),
+        "{out} {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(out.contains("6 passed, 0 failed, 6 selected"), "{out}");
+}

@@ -143,6 +143,7 @@ pub(super) async fn run_named(
 }
 
 enum Finished<D: GraphData> {
+    Ai(crate::compiled_graph::ai::Ticket),
     Task(crate::compiled_graph::Completion<D, ()>),
     Http(
         Result<
@@ -160,6 +161,7 @@ struct ReadyWork<'a, D: GraphData> {
     state: &'a LiveState<D>,
     cancel: Cancel,
     http: Option<&'a crate::outbound::Http<D>>,
+    ai: bool,
 }
 
 fn collect_ready<'a, D: GraphData>(
@@ -221,6 +223,7 @@ fn collect_ready<'a, D: GraphData>(
             state,
             cancel,
             http,
+            ai: matches!(node.kind, GraphNodeKind::Ai(_)),
         });
     }
     Ok(())
@@ -266,7 +269,10 @@ pub(super) async fn execute_named<D: GraphData>(
     permits: &Arc<Semaphore>,
     context: &Context,
     definitions: &Definitions<D>,
-    transport: &crate::outbound::Transport,
+    (transport, inference): (
+        &crate::outbound::Transport,
+        &crate::inference::worker::Registry,
+    ),
 ) -> Result<NamedOutcome, String> {
     checkpoint.ensure_supported()?;
     let mut tasks = JoinSet::new();
@@ -418,6 +424,7 @@ pub(super) async fn execute_named<D: GraphData>(
             state: live,
             cancel,
             http,
+            ai,
         } in work
         {
             if in_flight.contains(&(path.clone(), activation)) {
@@ -458,12 +465,37 @@ pub(super) async fn execute_named<D: GraphData>(
                 context.begin_attempt().await?;
                 state.status = "running";
             }
-            if http.is_some() {
+            if http.is_some() || ai {
                 drop(state);
                 let mut next = checkpoint.fork();
                 let target = nested_state::<D>(&mut next, &path)?;
-                let dispatch =
-                    owner.reserve_http(child_input, target, activation, &context.id, transport);
+                enum Dispatch<D: GraphData> {
+                    Http(crate::compiled_graph::http::Dispatch<D>),
+                    Ai(crate::compiled_graph::ai::Dispatch),
+                }
+                let dispatch = if ai {
+                    owner
+                        .reserve_ai(child_input, target, activation, &context.id, inference)
+                        .await
+                        .map(|d| d.map(Dispatch::Ai))
+                } else {
+                    owner
+                        .reserve_http(child_input, target, activation, &context.id, transport)
+                        .map(|d| d.map(Dispatch::Http))
+                };
+                #[cfg(feature = "mock-inference")]
+                let mut dispatch = dispatch;
+                #[cfg(feature = "mock-inference")]
+                if let Ok(Some(Dispatch::Ai(call))) = &mut dispatch
+                    && let crate::outbound::Transport::Mock(mock) = transport
+                    && let Err(error) = call.plan(mock, &context.id, &mut next.inner.ai_scripts)
+                {
+                    return Ok(NamedOutcome::FixtureFailure(
+                        crate::outbound::outcome::FixtureFailure(
+                            mock.record_failure(context.id.clone(), error),
+                        ),
+                    ));
+                }
                 if dispatch.is_ok() {
                     context.checkpoint(&next.snapshot()?).await?;
                     checkpoint = next;
@@ -491,7 +523,10 @@ pub(super) async fn execute_named<D: GraphData>(
                     let handle = tasks.spawn(async move {
                         let _permit = permit;
                         let result = match dispatch {
-                            Ok(call) => Ok(Finished::Http(call.send(deadline).await)),
+                            Ok(Dispatch::Http(call)) => {
+                                Ok(Finished::Http(call.send(deadline).await))
+                            }
+                            Ok(Dispatch::Ai(call)) => Ok(Finished::Ai(call.send(deadline).await)),
                             Err(error) => Err(error),
                         };
                         (key, result)
@@ -643,6 +678,43 @@ pub(super) async fn execute_named<D: GraphData>(
         let target = nested_state::<D>(&mut next, &path)?;
         match result {
             Finished::Task(result) => current_graph.accept(target, &path, result)?,
+            Finished::Ai(result) => {
+                let (_node, _observation, written) = current_graph
+                    .accept_ai(
+                        current_input,
+                        target,
+                        activation,
+                        result,
+                        &context.id,
+                        inference,
+                    )
+                    .await?;
+                let activation_key =
+                    crate::compiled_graph::ai::activation_key(path.iter().copied(), activation);
+                if next
+                    .inner
+                    .inference
+                    .insert(activation_key.clone(), _observation)
+                    .is_some()
+                {
+                    inference.discard(&written).await;
+                    return Err("duplicate AI observation".into());
+                }
+                let snapshot = match next.snapshot() {
+                    Ok(snapshot) => snapshot,
+                    Err(error) => {
+                        inference.discard(&written).await;
+                        return Err(error);
+                    }
+                };
+                inference
+                    .settle(&written, context.try_checkpoint(&snapshot).await)
+                    .await?;
+                #[cfg(feature = "logging")]
+                _observation.committed(&context.id, _node, &activation_key);
+                checkpoint = next;
+                continue 'drive;
+            }
             Finished::Http(Err(error)) => return Ok(NamedOutcome::FixtureFailure(error)),
             Finished::Http(Ok(result)) => current_graph.accept_http(
                 current_input,

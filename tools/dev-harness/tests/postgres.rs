@@ -1,3 +1,5 @@
+#[path = "support/ai.rs"]
+mod ai_handoff;
 #[path = "support/http.rs"]
 mod http_handoff;
 #[path = "../../test-support/managed_runtime.rs"]

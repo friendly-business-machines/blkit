@@ -3981,6 +3981,7 @@ fn rust_type(ty: &Type) -> String {
     }
 }
 
+mod ai;
 mod decision;
 mod graph;
 mod http;

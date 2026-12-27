@@ -159,6 +159,15 @@ fn emit_source_graph(
                         "::blkit_core::compiled_graph::GraphNodeKind::InputRequest {{ prompt: {prompt:?}, schema: {schema}, decode_response: ::std::boxed::Box::new(|value| {{ (|| -> ::std::result::Result<__BlValue,String> {{ {decode} }})().map(__BlPort::new) }}) }}"
                     )
                 }
+                PeerKind::Ai(task) => ai::node(
+                    name,
+                    task,
+                    program,
+                    task.inputs
+                        .iter()
+                        .map(|(port, _)| bound_value(graph, name, port, program))
+                        .collect::<Result<_, _>>()?,
+                ),
                 PeerKind::Http(request) => http::node(
                     name,
                     request,
@@ -250,7 +259,7 @@ fn emit_source_graph(
         ));
     }
     out.push_str("], links: vec![\n");
-    for (source, target) in &graph.flows {
+    for (index, (source, target)) in graph.flows.iter().enumerate() {
         let value = if let Some(peer) = program.peer_nodes.iter().find(|peer| peer.name == *target)
         {
             if let PeerKind::End { inputs } = &peer.kind {
@@ -286,10 +295,7 @@ fn emit_source_graph(
         } else {
             "::std::option::Option::None".into()
         };
-        let route = graph
-            .routes
-            .iter()
-            .find(|route| route.source == *source && route.target == *target);
+        let route = graph.routes.iter().find(|route| route.flow_index == index);
         let condition = route
             .and_then(|route| route.condition.as_ref())
             .map(|predicate| {
@@ -376,6 +382,7 @@ fn read_port(graph: &SourceGraph, program: &Program, node: &str, port: &str) -> 
         );
     }
     let record = match peer.map(|p| &p.kind) {
+        Some(PeerKind::Ai(task)) => return ai::read(node, port, task),
         Some(PeerKind::Http(_)) => return http::read(node, port),
         Some(PeerKind::InputRequest { .. }) => true,
         Some(PeerKind::Subprocess { outputs, .. }) => outputs.len() != 1,
@@ -417,7 +424,17 @@ fn bound_value_from(
         .bindings
         .iter()
         .filter(|b| b.target == target && b.input == port && source.is_none_or(|s| s == b.source))
-        .map(|b| read_port(graph, program, &b.source, &b.output))
+        .map(|b| match b.attachment_index() {
+            None=>read_port(graph,program,&b.source,&b.output),
+            Some(index)=>{
+                let node=&b.source;
+                if program.peer_nodes.iter().any(|p|p.name==*node && matches!(p.kind,PeerKind::Start{..})){
+                    format!("::std::option::Option::Some(::blkit_core::inference::Selection::Start({index}))")
+                }else{
+                    format!("values.request_{node}.map(|activation|::blkit_core::inference::Selection::Reply{{peer:{node:?},index:{index},activation}})")
+                }
+            }
+        })
         .collect::<Vec<_>>();
     let selected = match reads.as_slice() {
         [] => return Err(format!("missing binding: {target}.{port}")),
@@ -493,6 +510,7 @@ struct Scope {
     restore_fields: String,
     restore_values: String,
     put: String,
+    mark_reply: String,
     clear: String,
     intersect: String,
     joins: String,
@@ -648,6 +666,7 @@ impl Scope {
             restore_fields,
             restore_values,
             put,
+            mark_reply,
             clear,
             intersect,
             joins,
@@ -683,6 +702,7 @@ impl ::blkit_core::compiled_graph::GraphData for __BlData {{
     type Value = __BlValue;
     type Output<R> = __BlPort<R>;
     type Fields = __BlFields;
+    fn mark_reply(fields:&mut __BlFields,node:&::std::primitive::str,id: ::std::primitive::u64){{ {mark_reply} }}
     fn has_field(fields:&__BlFields,node:&::std::primitive::str,batch: ::std::primitive::bool)->::std::primitive::bool{{
         match (node,batch) {{ {has_field} _=>false }}
     }}
@@ -797,6 +817,10 @@ impl ::blkit_core::compiled_graph::Producer<__BlData> for __BlTask_{name} {{
             continue;
         }
         match &peer.kind {
+            PeerKind::Ai(task) => {
+                ai::emit(out, name, task);
+                scope.slot(name, "Node", &format!("__BlAi_{name}"), "");
+            }
             PeerKind::Http(request) => {
                 http::emit(out, name, request);
                 scope.slot(name, "Node", &format!("__BlHttp_{name}"), "");
@@ -806,6 +830,23 @@ impl ::blkit_core::compiled_graph::Producer<__BlData> for __BlTask_{name} {{
                 writeln!(scope.variants, "Start_{name}(__BlStart_{name}),").unwrap();
             }
             PeerKind::InputRequest { outputs, .. } => {
+                if program
+                    .processes
+                    .iter()
+                    .filter_map(|p| p.source_graph.as_ref())
+                    .flat_map(|g| &g.bindings)
+                    .any(|binding| binding.source == *name && binding.attachment_index().is_some())
+                {
+                    writeln!(scope.fields,r#"#[serde(skip_serializing_if="::std::option::Option::is_none")] request_{name}: ::std::option::Option<::std::primitive::u64>,"#).unwrap();
+                    writeln!(scope.mark_reply,"if node=={name:?}{{fields.request_{name}=::std::option::Option::Some(id);}}").unwrap();
+                    writeln!(
+                        scope.clear,
+                        "if node=={name:?}{{fields.request_{name}=::std::option::Option::None;}}"
+                    )
+                    .unwrap();
+                    writeln!(scope.intersect,"if fields.Node_{name}!=other.Node_{name} || fields.request_{name}!=other.request_{name} {{fields.request_{name}=::std::option::Option::None;fields.Node_{name}=::std::option::Option::None;}}").unwrap();
+                    writeln!(scope.restore_fields,r#"if fields.Node_{name}.is_some()!=fields.request_{name}.is_some() {{return ::std::result::Result::Err("invalid reply binding".into())}}"#).unwrap();
+                }
                 let ty = format!("__BlReply_{name}");
                 emit_record(out, &ty, outputs);
                 scope.slot(name, "Node", &ty, &restore_ports(outputs, true, program));

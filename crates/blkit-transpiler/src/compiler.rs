@@ -169,13 +169,21 @@ pub(crate) fn validation_error<'a>(
         let part = |index: usize| -> &str { &source[tokens[index].1.clone()] };
         if let Some(peer) = message
             .strip_prefix("http_request ")
+            .or_else(|| message.strip_prefix("ai_task "))
             .and_then(|m| m.split_once(": "))
             .map(|p| p.0)
         {
             for (index, (_, span)) in tokens.iter().enumerate().skip(1) {
-                if part(index - 1) == "http_request" && part(index) == peer {
+                if matches!(part(index - 1), "http_request" | "ai_task") && part(index) == peer {
                     matches.push((name, span.clone()));
                 }
+            }
+        } else if let Some(duplicate) = message.strip_prefix("duplicate declaration: ") {
+            if let Some((_, span)) = tokens.iter().enumerate().skip(1).find_map(|(i, t)| {
+                (part(i) == duplicate && matches!(part(i - 1), "ai_service" | "ai_task"))
+                    .then_some(*t)
+            }) {
+                matches.push((name, span.clone()));
             }
         } else if let Some(unknown) = message
             .strip_prefix("unknown type: ")
@@ -398,6 +406,7 @@ pub struct Program {
     pub tasks: Vec<Process>,
     pub decisions: Vec<decision::DecisionModel>,
     pub http_services: BTreeMap<String, bool>,
+    pub ai_services: std::collections::BTreeSet<String>,
     pub peer_nodes: Vec<graph::Peer>,
     pub external_tasks: BTreeMap<String, ExternalTask>,
 }
@@ -720,7 +729,11 @@ fn body_parser<'a>(
                             }
                             let kind = &extra.ctx().0;
                             let checked = match &item {
-                                _ if matches!(kind.as_str(), "http_service" | "http_request") => {
+                                _ if matches!(
+                                    kind.as_str(),
+                                    "http_service" | "http_request" | "ai_service" | "ai_task"
+                                ) =>
+                                {
                                     Ok(None)
                                 }
                                 BodyItem::Statement(tokens, terminator)
@@ -923,6 +936,8 @@ fn program_parser<'a>(
         word(source, "subprocess").to("subprocess"),
         word(source, "http_request").to("http_request"),
         word(source, "http_service").to("http_service"),
+        word(source, "ai_task").to("ai_task"),
+        word(source, "ai_service").to("ai_service"),
     ));
     let braced = kind
         .then(name(source))
@@ -958,6 +973,7 @@ fn program_parser<'a>(
                 tasks: Vec::new(),
                 decisions: Vec::new(),
                 http_services: BTreeMap::new(),
+                ai_services: Default::default(),
                 peer_nodes: Vec::new(),
                 external_tasks: BTreeMap::new(),
             };
@@ -975,6 +991,9 @@ fn program_parser<'a>(
                     Declaration::Record(record) => program.records.push(record),
                     Declaration::Enum(item) => program.enums.push(item),
                     Declaration::Body(kind, name, span, body) => match kind.as_str() {
+                        "ai_service" | "ai_task" => {
+                            graph::ai::declaration(source, &kind, name, span, &body, &mut program)?
+                        }
                         "http_service" | "http_request" => {
                             graph::http::declaration(
                                 source,

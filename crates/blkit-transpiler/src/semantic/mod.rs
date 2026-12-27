@@ -44,6 +44,11 @@ pub fn validate(program: &Program) -> Result<(), String> {
     .collect();
     let mut names = types.clone();
     names.extend(program.http_services.keys().map(String::as_str));
+    for name in &program.ai_services {
+        if !names.insert(name) {
+            return Err(format!("duplicate declaration: {name}"));
+        }
+    }
     let has_graph = program
         .processes
         .iter()
@@ -61,6 +66,12 @@ pub fn validate(program: &Program) -> Result<(), String> {
         }
         for peer in &program.peer_nodes {
             match &peer.kind {
+                PeerKind::Ai(_) => {
+                    for prefix in ["__BlAi_", "__BlAiFiles_", "__BlAiInput_"] {
+                        generated.insert(format!("{prefix}{}", peer.name));
+                    }
+                    continue;
+                }
                 PeerKind::Http(_) => generated.insert(format!("__BlHttp_{}", peer.name)),
                 PeerKind::Start { .. } => generated.insert(format!("__BlStart_{}", peer.name)),
                 PeerKind::InputRequest { .. } => {
@@ -161,6 +172,11 @@ pub fn validate(program: &Program) -> Result<(), String> {
             PeerKind::Start { outputs } | PeerKind::InputRequest { outputs, .. } => {
                 (&[][..], outputs.as_slice())
             }
+            PeerKind::Ai(task) => {
+                task.validate(program)
+                    .map_err(|e| format!("ai_task {}: {e}", peer.name))?;
+                (task.inputs.as_slice(), task.outputs.as_slice())
+            }
             PeerKind::Http(request) => {
                 request
                     .validate(program)
@@ -181,6 +197,9 @@ pub fn validate(program: &Program) -> Result<(), String> {
         };
         for (name, ty) in inputs.iter().chain(outputs) {
             check_name(name)?;
+            if matches!(peer.kind, PeerKind::Ai(_)) && crate::graph::ai::attachment(ty) {
+                continue;
+            }
             resolve(ty, &types, program)?;
         }
     }

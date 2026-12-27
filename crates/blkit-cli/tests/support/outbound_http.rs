@@ -175,6 +175,11 @@ fn interactive_shipping_mock_uses_private_storage_and_no_live_configuration() {
             .0
     };
     let manifest = block("```toml\n");
+    let support = include_str!("../../../../docs/users/ai.md");
+    let mut ai = support
+        .split("```bl\n")
+        .skip(1)
+        .map(|tail| tail.split_once("\n```").unwrap().0);
     let mut sources = guide
         .split("```bl\n")
         .skip(1)
@@ -185,6 +190,8 @@ fn interactive_shipping_mock_uses_private_storage_and_no_live_configuration() {
         manifest,
         &[
             ("shipping.bl", SHIPPING),
+            ("support.bl", ai.next().unwrap()),
+            ("support.mock.bl", ai.next().unwrap()),
             ("ignored.test.bl", SENTINEL),
             ("target/ignored.mock.bl", SENTINEL),
             ("tests/mocks/carrier.mock.bl", sources.next().unwrap()),
@@ -230,6 +237,8 @@ fn interactive_shipping_mock_uses_private_storage_and_no_live_configuration() {
             .env("TMPDIR", &scratch)
             .env("BLKIT_ATTACHMENT_ROOT", root.join("production-attachments"))
             .env("BLKIT_WORKER_DATABASE_URL_FILE", &token)
+            .env("BLKIT_AI_TRIAGE_BASE_URL", &origin)
+            .env("BLKIT_AI_TRIAGE_API_KEY_FILE", &token)
             .env("BLKIT_HTTP_ALLOWED_ORIGINS", &origin)
             .env("BLKIT_HTTP_CARRIER_BASE_URL", &origin)
             .env("BLKIT_HTTP_CARRIER_ORIGIN", &origin)
@@ -253,6 +262,24 @@ fn interactive_shipping_mock_uses_private_storage_and_no_live_configuration() {
         );
         std::thread::sleep(Duration::from_millis(50));
     };
+    let message = http_request(
+        port,
+        "POST",
+        "/processes/support/1/route_message/instances",
+        r#"{"message":"Please resend my receipt"}"#,
+        202,
+    );
+    let status_path = format!("/instances/{}", message["id"].as_str().unwrap());
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        let state = http_request(port, "GET", &status_path, "", 200);
+        if state["status"] == "completed" {
+            assert_eq!(state["result"], "billing");
+            break;
+        }
+        assert!(Instant::now() < deadline, "{state}");
+        std::thread::sleep(Duration::from_millis(50));
+    }
     let run = |postcode: &str| {
         let reply = http_request(
             port,

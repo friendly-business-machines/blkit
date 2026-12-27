@@ -26,7 +26,7 @@ enum MetadataStore {
 /// Only trusted worker-side Rust callers should receive this handle.
 pub struct AttachmentReader {
     metadata: MetadataStore,
-    objects: AttachmentStore,
+    pub(crate) objects: AttachmentStore,
 }
 
 impl AttachmentReader {
@@ -76,6 +76,81 @@ impl AttachmentReader {
                 byte_length: attachment.byte_length,
             })
             .collect())
+    }
+
+    /// Read one authorised upload without materialising an unbounded response.
+    #[cfg(feature = "worker")]
+    pub async fn selected(
+        &self,
+        instance: &str,
+        reply: Option<&str>,
+        index: u32,
+        remaining: usize,
+    ) -> Result<(String, Vec<u8>), crate::inference::Reason> {
+        use crate::inference::Reason;
+        let item = self
+            .attachments(instance, reply)
+            .await
+            .map_err(|_| Reason::Storage)?
+            .into_iter()
+            .find(|file| {
+                file.ordinal == i64::from(index)
+                    && file.instance_id == instance
+                    && file.request_id.as_deref() == reply
+            })
+            .ok_or(Reason::InvalidInput)?;
+        let size = usize::try_from(item.byte_length).map_err(|_| Reason::InvalidInput)?;
+        if size > remaining.min(crate::inference::MAX_FILE_BYTES) {
+            return Err(Reason::RequestLimit);
+        }
+        if !item
+            .object_key
+            .strip_prefix("blkit/attachments/")
+            .is_some_and(|id| uuid::Uuid::parse_str(id).is_ok())
+        {
+            return Err(Reason::InvalidInput);
+        }
+        let key = Path::parse(&item.object_key).map_err(|_| Reason::Storage)?;
+        let media = item.media_type.ok_or(Reason::UnsupportedMedia)?;
+        let bytes = self.bounded(&key, size).await?;
+        if !crate::inference::valid_media(&media, &bytes) {
+            return Err(Reason::UnsupportedMedia);
+        }
+        Ok((media, bytes))
+    }
+
+    #[cfg(feature = "worker")]
+    pub(crate) async fn bounded(
+        &self,
+        key: &Path,
+        size: usize,
+    ) -> Result<Vec<u8>, crate::inference::Reason> {
+        use crate::inference::Reason;
+        let metadata = self
+            .objects
+            .object_store()
+            .head(key)
+            .await
+            .map_err(|_| Reason::Storage)?;
+        if metadata.size != size as u64 {
+            return Err(Reason::InvalidInput);
+        }
+        let mut bytes = Vec::with_capacity(size);
+        while bytes.len() < size {
+            let start = bytes.len();
+            let end = size.min(start + 65536);
+            let chunk = self
+                .objects
+                .object_store()
+                .get_range(key, start as u64..end as u64)
+                .await
+                .map_err(|_| Reason::Storage)?;
+            if chunk.len() != end - start {
+                return Err(Reason::InvalidInput);
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        Ok(bytes)
     }
 
     /// Missing metadata returns `None`; a missing/unreadable stored object is an error, not an absent file.

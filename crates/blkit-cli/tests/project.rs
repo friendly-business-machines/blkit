@@ -2828,3 +2828,119 @@ async fn generated_remote_shipping_quote_uses_worker_credentials_only() {
     managed_runtime::prepare(&url).await;
     outbound_http::live_shipping(Some((&url, &endpoint))).await;
 }
+
+#[test]
+fn ai_inventory_only_in_generated_workers() {
+    let analysis = include_str!("../../../examples/document_analysis.bl");
+    let child = format!(
+        r#"{analysis}
+        subprocess check {{ process check_document; input criteria: String; output result: Analysis; }}
+        process parent {{
+            flow received -> check;
+            bind received.criteria -> check.criteria;
+            flow check -> analysed;
+            bind check.result -> analysed.result;
+        }}"#
+    );
+    let unused = analysis.split_once("process check_document").unwrap().0;
+    for (target, worker) in [
+        ("crate", false),
+        ("api-only", false),
+        ("worker-only", true),
+        ("server", true),
+        ("api-worker-split", true),
+        ("api-worker\"\npersistence = \"local", true),
+        ("api-worker\"\npersistence = \"remote", true),
+    ] {
+        for (source, used) in [(child.as_str(), true), (unused, false)] {
+            let root = project(
+                &MANIFEST.replace("crate", target),
+                &[("analysis.bl", source)],
+            );
+            blkit::project::Project::load(&root)
+                .unwrap()
+                .transpile()
+                .unwrap();
+            let manifest = std::fs::read_to_string(root.join(".blkit/Cargo.toml")).unwrap();
+            assert_eq!(
+                manifest.contains("inference-worker"),
+                used && worker,
+                "{target} {used}"
+            );
+            assert!(!manifest.contains("outbound-http") && !manifest.contains("mock-inference"));
+            if target == "api-worker-split" {
+                let api = std::fs::read_to_string(root.join(".blkit/api/Cargo.toml")).unwrap();
+                assert!(!api.contains("inference-worker") && !api.contains("mock-inference"));
+            }
+            if used && worker {
+                let path = std::fs::read_dir(root.join(".blkit/src/bin"))
+                    .unwrap()
+                    .next()
+                    .unwrap()
+                    .unwrap()
+                    .path();
+                let generated = std::fs::read_to_string(path).unwrap();
+                assert!(generated.contains("inference::worker::"), "{target}");
+            }
+        }
+    }
+}
+
+#[test]
+fn ai_worker_and_reusable_packages_compile() {
+    for target in [
+        "crate",
+        "server",
+        "api-worker-split",
+        "worker-only",
+        "api-worker\"\npersistence = \"remote",
+    ] {
+        let (root, _) = isolated_role_project(
+            &MANIFEST.replace("crate", target),
+            &[(
+                "analysis.bl",
+                include_str!("../../../examples/document_analysis.bl"),
+            )],
+        );
+        blkit::project::Project::load(&root)
+            .unwrap()
+            .transpile()
+            .unwrap();
+        let manifest = root.build_manifest();
+        let output = test_cargo::command()
+            .args(["check", "--workspace", "--offline", "--manifest-path"])
+            .arg(&manifest)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{target}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let deps = test_cargo::command()
+            .args([
+                "tree",
+                "--offline",
+                "--edges",
+                "features",
+                "--manifest-path",
+            ])
+            .arg(&manifest)
+            .output()
+            .unwrap();
+        assert!(
+            deps.status.success(),
+            "{}",
+            String::from_utf8_lossy(&deps.stderr)
+        );
+        let tree = String::from_utf8(deps.stdout).unwrap();
+        assert!(
+            !tree.contains("blkit-core feature \"mock-inference\"")
+                && !tree.contains("blkit-core feature \"outbound-http\"")
+        );
+        assert_eq!(
+            tree.contains("blkit-core feature \"inference-worker\""),
+            target != "crate"
+        );
+    }
+}

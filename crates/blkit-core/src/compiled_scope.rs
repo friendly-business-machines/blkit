@@ -24,6 +24,8 @@ pub struct Executable {
 pub(crate) struct Process<D: GraphData> {
     #[cfg(feature = "worker")]
     pub transport: crate::outbound::Transport,
+    #[cfg(feature = "worker")]
+    pub inference: crate::inference::worker::Registry,
     pub graph: Arc<GraphDefinition<D>>,
     pub definitions: Arc<Definitions<D>>,
 }
@@ -73,6 +75,8 @@ impl<D: GraphData> IntoExecutables for Vec<GraphDefinition<D>> {
                 scope: Box::new(Process {
                     #[cfg(feature = "worker")]
                     transport: crate::outbound::Transport::Disabled,
+                    #[cfg(feature = "worker")]
+                    inference: Default::default(),
                     graph,
                     definitions: definitions.clone(),
                 }),

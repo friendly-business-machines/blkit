@@ -972,3 +972,204 @@ fn http_routes_clear_incompatible_outputs_and_reject_invalid_handlers() {
         include_str!("../../../examples/subprocess.bl").replace("on error", "on http_failure");
     assert!(validate(&parse(&child).unwrap()).is_err());
 }
+
+const AI_FLOW: &str = r#"namespace documents;
+version "1";
+
+Analysis = {review: Bool, explanation: String};
+ai_service analysis_service {}
+start_event received { output criteria: String; }
+
+ai_task analyse_document {
+  service analysis_service;
+  input criteria: String;
+  input document: Attachment;
+  prompt "Check the document against the supplied criteria and explain whether it meets them.";
+  timeout "45s";
+  output analysis: Analysis;
+  output report: Attachment from analysis.explanation as markdown;
+}
+
+end_event analysed { input result: Analysis; }
+error_event manual_review {}
+
+process check_document {
+  flow received -> analyse_document;
+  bind received.criteria -> analyse_document.criteria;
+  bind received.attachments[0] -> analyse_document.document;
+  flow analyse_document -> analysed;
+  bind analyse_document.analysis -> analysed.result;
+  flow analyse_document -> manual_review on ai_failure;
+  flow analyse_document -> manual_review on ai_refusal;
+  flow analyse_document -> manual_review on ai_uncertain;
+}
+"#;
+
+#[test]
+fn ai_explicit_attachments_and_distinct_routes_to_one_target() {
+    validate(&parse(AI_FLOW).unwrap()).unwrap();
+    let reply = AI_FLOW.replace("error_event manual_review",r#"input_request details { prompt "Explain."; output attachments: String; } error_event manual_review"#)
+        .replace("flow received -> analyse_document;", "flow received -> details; flow details -> analyse_document;")
+        .replace("received.attachments[0]", "details.attachments[1]")
+        .replace("received.criteria","details.attachments");
+    validate(&parse(&reply).unwrap()).unwrap();
+    let next = AI_FLOW.replace("error_event manual_review",r#"ai_task second { service analysis_service; input file: Attachment; prompt "Read."; output answer: Analysis; } error_event manual_review"#)
+        .replace("flow analyse_document -> analysed;", "flow analyse_document -> second; bind analyse_document.report -> second.file; flow second -> analysed;")
+        .replace("analyse_document.analysis ->","second.answer ->");
+    validate(&parse(&next).unwrap()).unwrap();
+    for file in [
+        "received.attachments[-1]",
+        "received.attachments[1.0]",
+        "received.attachments[1e2]",
+        "received.attachments[x]",
+        "received.attachments[4294967296]",
+        "received.criteria",
+        "received.file[0]",
+        "analyse_document.report",
+    ] {
+        assert!(
+            parse(&AI_FLOW.replace("received.attachments[0]", file))
+                .and_then(|p| validate(&p))
+                .is_err(),
+            "{file}"
+        );
+    }
+}
+
+#[test]
+fn ai_rejects_invalid_rendering_scopes_and_mixed_outcomes() {
+    for (a, b) in [
+        (
+            "analysis.explanation as markdown",
+            "analysis.review as text",
+        ),
+        (
+            "analysis.explanation as markdown",
+            "analysis.explanation as json",
+        ),
+        (
+            "analysis.explanation as markdown",
+            "other.explanation as markdown",
+        ),
+        ("analysis.explanation as markdown", "analysis as text"),
+        ("review: Bool", "review: List<Analysis>"),
+        ("on ai_failure", "on http_failure"),
+        ("on ai_failure", "on ai_refusal"),
+        ("on ai_failure", "on error"),
+        ("analyse_document.analysis ->", "analyse_document.status ->"),
+        (
+            "flow received -> analyse_document;",
+            "flow received -> analyse_document on ai_uncertain;",
+        ),
+        (
+            "flow analyse_document -> analysed;",
+            "flow analyse_document -> analysed on ai_failure;",
+        ),
+        (
+            "flow analyse_document -> manual_review on ai_failure;",
+            "flow analyse_document -> manual_review;",
+        ),
+        ("received.attachments[0]", "outsider.attachments[0]"),
+    ] {
+        let invalid = AI_FLOW.replace(a, b);
+        assert_ne!(AI_FLOW, invalid);
+        assert!(parse(&invalid).and_then(|p| validate(&p)).is_err(), "{b}");
+    }
+}
+
+#[test]
+fn ai_diagnostics_and_results_are_exclusive_across_repeated_visits() {
+    let source = AI_FLOW
+        .replace("input result: Analysis;", "input result: String;")
+        .replace("analyse_document.analysis ->", "analyse_document.reason ->");
+    assert!(validate(&parse(&source).unwrap()).is_err());
+    let refusal = source
+        .replace("-> analysed;", "-> analysed on ai_refusal;")
+        .replace("-> manual_review on ai_refusal;", "-> completed;")
+        .replace(
+            "error_event manual_review",
+            "error_event completed {} error_event manual_review",
+        );
+    validate(&parse(&refusal).unwrap()).unwrap();
+    let cycle = AI_FLOW.replace("process check_document {",r#"pause_for again { duration "1s"; } process check_document { deadline queued "5s";"#)
+        .replace("flow analyse_document -> analysed;", "flow analyse_document -> again; flow again -> analyse_document; flow analyse_document -> analysed on ai_refusal;")
+        .replace("flow analyse_document -> manual_review on ai_refusal;", "");
+    assert!(
+        validate(&parse(&cycle).unwrap())
+            .unwrap_err()
+            .contains("unavailable")
+    );
+}
+
+#[test]
+fn ai_cannot_select_a_parent_upload_from_a_child() {
+    let child = format!("{AI_FLOW}
+        start_event parent_start {{ output criteria: String; }}
+        subprocess call {{ process check_document; input criteria: String; output result: Analysis; }}
+        process parent {{
+            flow parent_start -> call;
+            bind parent_start.criteria -> call.criteria;
+            flow call -> analysed;
+            bind call.result -> analysed.result;
+        }}");
+    validate(&parse(&child).unwrap()).unwrap();
+    let leak = child.replace("received.attachments[0]", "parent_start.attachments[0]");
+    assert!(
+        validate(&parse(&leak).unwrap())
+            .unwrap_err()
+            .contains("outside process")
+    );
+    let merged = AI_FLOW.replace(
+        "-> manual_review on ai_failure",
+        "-> analysed on ai_failure",
+    );
+    assert!(
+        validate(&parse(&merged).unwrap())
+            .unwrap_err()
+            .contains("unavailable")
+    );
+}
+
+#[test]
+fn ai_missing_business_output_is_reported_for_manually_modified_programs() {
+    let mut program = parse(AI_FLOW).unwrap();
+    for peer in &mut program.peer_nodes {
+        if let PeerKind::Ai(task) = &mut peer.kind {
+            task.outputs.clear();
+        }
+    }
+    assert!(validate(&program).is_err());
+}
+
+#[test]
+fn ai_refusal_cannot_share_a_join_binding_with_success() {
+    let valid=XOR.replace("decision_task high { input amount: Number; output result: Number = value; literal_expression value { output result: Number; expression amount; } }",
+    r#"ai_service estimations {} ai_task high { service estimations; input amount: Number; prompt "Estimate."; output result: Number; }"#);
+    validate(&parse(&valid).unwrap()).unwrap();
+    reject(
+        &valid.replace(
+            "flow high -> chosen;",
+            "flow high -> chosen; flow high -> chosen on ai_refusal;",
+        ),
+        "unavailable",
+    );
+}
+
+#[test]
+fn ai_shared_record_expansion_is_bounded_before_codegen() {
+    let mut records = "Base = {value: String};\n".to_owned();
+    let mut ty = "Base".to_owned();
+    for name in "ABCDEFGHIJKLMNOP".chars() {
+        records.push_str(&format!(
+            "Layer{name} = {{left: List<{ty}>, right: List<{ty}>}};\n"
+        ));
+        ty = format!("Layer{name}");
+    }
+    let source = AI_FLOW
+        .replace("Analysis = {review: Bool, explanation: String};", &records)
+        .replace("Analysis", &ty)
+        .replace("analysis.explanation as markdown", "analysis as json");
+    let parsed = parse(&source).unwrap();
+    let error = validate(&parsed).unwrap_err();
+    assert!(error.contains("schema"), "{error}");
+}

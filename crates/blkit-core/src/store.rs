@@ -573,19 +573,30 @@ impl Store {
         id: &str,
         checkpoint: &GraphCheckpoint,
     ) -> Result<(), String> {
+        self.try_commit_checkpoint(id, checkpoint)
+            .await?
+            .then_some(())
+            .ok_or_else(|| format!("instance not active: {id}"))
+    }
+
+    pub(crate) async fn try_commit_checkpoint(
+        &self,
+        id: &str,
+        checkpoint: &GraphCheckpoint,
+    ) -> Result<bool, String> {
         let value = serde_json::to_string(checkpoint).map_err(|e| e.to_string())?;
         let mut conn = self.0.connect().map_err(|e| e.to_string())?;
         let tx = conn.transaction().await.map_err(|e| e.to_string())?;
         let affected = tx.execute("UPDATE instances SET checkpoint=?1, updated_at=?2 WHERE id=?3 AND status IN ('pending', 'running') AND (deadline_at_ms IS NULL OR deadline_at_ms>?4)", turso::params![value, now(), id, now_ms()]).await.map_err(|e| e.to_string())?;
         if affected != 1 {
-            return Err(format!("instance not active: {id}"));
+            return Ok(false);
         }
         let changed = Self::sync_requests(&tx, id, checkpoint).await?;
         tx.commit().await.map_err(|e| e.to_string())?;
         if changed {
             self.changed(id);
         }
-        Ok(())
+        Ok(true)
     }
 
     pub async fn set_input_wait(

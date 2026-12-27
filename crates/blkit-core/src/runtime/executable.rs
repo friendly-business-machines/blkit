@@ -6,7 +6,9 @@ type Attempt<'a> = Pin<Box<dyn Future<Output = Result<NamedOutcome, String>> + S
 pub(crate) trait WorkerProcess {
     fn children(&self) -> Vec<&str>;
     fn services(&self) -> Vec<crate::outbound::Service>;
-    fn configured(&self) -> bool;
+    fn contracts(&self) -> Vec<crate::inference::Contract>;
+    fn install_inference(&mut self, registry: crate::inference::worker::Registry);
+    fn check_configuration(&self) -> Result<(), String>;
     #[cfg(any(feature = "outbound-http", feature = "mock-http"))]
     fn install(&mut self, transport: crate::outbound::Transport);
     #[cfg(feature = "local-persistence")]
@@ -49,9 +51,29 @@ impl<D: GraphData> WorkerProcess for Process<D> {
             })
             .collect()
     }
-    fn configured(&self) -> bool {
-        self.services().is_empty()
-            || !matches!(self.transport, crate::outbound::Transport::Disabled)
+    fn contracts(&self) -> Vec<crate::inference::Contract> {
+        self.graph
+            .nodes
+            .iter()
+            .filter_map(|node| match &node.kind {
+                GraphNodeKind::Ai(call) => Some(*call.contract()),
+                _ => None,
+            })
+            .collect()
+    }
+    fn install_inference(&mut self, registry: crate::inference::worker::Registry) {
+        self.inference = registry;
+    }
+    fn check_configuration(&self) -> Result<(), String> {
+        for contract in self.contracts() {
+            self.inference.resolve(&contract)?;
+        }
+        if !self.services().is_empty()
+            && matches!(self.transport, crate::outbound::Transport::Disabled)
+        {
+            return Err("HTTP requires a configured durable worker".into());
+        }
+        Ok(())
     }
     #[cfg(any(feature = "outbound-http", feature = "mock-http"))]
     fn install(&mut self, transport: crate::outbound::Transport) {
@@ -76,6 +98,8 @@ impl<D: GraphData> WorkerProcess for Process<D> {
     ) -> Result<(), String> {
         let live = self.restore(state)?;
         let input = (self.graph.decode_input)(input.clone())?;
+        self.graph
+            .validate_ai(&input, &live, instance, &self.definitions, &live.inference)?;
         self.graph
             .validate_http(&input, &live, instance, &self.transport, &self.definitions)
     }
@@ -128,6 +152,13 @@ impl<D: GraphData> WorkerProcess for Process<D> {
         Box::pin(async move {
             let input = (self.graph.decode_input)(input.clone())?;
             let live = self.restore(&state)?;
+            self.graph.validate_ai(
+                &input,
+                &live,
+                &context.id,
+                &self.definitions,
+                &live.inference,
+            )?;
             self.graph.validate_http(
                 &input,
                 &live,
@@ -142,7 +173,7 @@ impl<D: GraphData> WorkerProcess for Process<D> {
                 permits,
                 context,
                 &self.definitions,
-                &self.transport,
+                (&self.transport, &self.inference),
             )
             .await
         })

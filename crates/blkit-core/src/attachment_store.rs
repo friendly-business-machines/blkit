@@ -63,6 +63,35 @@ impl AttachmentStore {
         self.0.as_ref()
     }
 
+    #[cfg(all(feature = "mock-http", feature = "attachment-local"))]
+    pub async fn stage_fixture(
+        &self,
+        id: &str,
+        request: Option<&str>,
+        ordinal: i64,
+        media: &str,
+        content: &[u8],
+    ) -> Result<crate::Attachment, String> {
+        if content.len() > crate::inference::MAX_FILE_BYTES
+            || !crate::inference::valid_media(media, content)
+        {
+            return Err("invalid fixture upload".into());
+        }
+        let key = Self::new_key();
+        self.object_store()
+            .put(&key, content.to_vec().into())
+            .await
+            .map_err(|_| "fixture upload failed")?;
+        Ok(crate::Attachment {
+            instance_id: id.into(),
+            request_id: request.map(str::to_owned),
+            ordinal,
+            object_key: key.to_string(),
+            filename: "fixture".into(),
+            media_type: Some(media.into()),
+            byte_length: content.len() as i64,
+        })
+    }
     pub fn new_key() -> Path {
         Path::from(format!("blkit/attachments/{}", uuid::Uuid::new_v4()))
     }
@@ -171,10 +200,29 @@ impl AttachmentStore {
     }
 
     async fn probe_write(&self) -> Result<(), String> {
+        self.probe_at(Self::new_key(), object_store::PutMode::Overwrite)
+            .await
+    }
+    #[cfg(all(
+        any(feature = "attachment-local", feature = "attachment-cloud"),
+        any(feature = "local-persistence", feature = "remote-persistence")
+    ))]
+    #[cfg(feature = "worker")]
+    pub(crate) async fn probe_generated(&self) -> Result<(), String> {
+        let key = Path::from(format!("blkit/generated/probes/{}", uuid::Uuid::new_v4()));
+        tokio::time::timeout(
+            std::time::Duration::from_secs(15),
+            self.probe_at(key, object_store::PutMode::Create),
+        )
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .ok_or_else(|| "private file storage unavailable".into())
+    }
+    async fn probe_at(&self, key: Path, mode: object_store::PutMode) -> Result<(), String> {
         const PROBE_CONTENT: &[u8] = b"attachment readiness";
-        let key = Self::new_key();
         self.object_store()
-            .put(&key, PutPayload::from_static(PROBE_CONTENT))
+            .put_opts(&key, PutPayload::from_static(PROBE_CONTENT), mode.into())
             .await
             .map_err(|e| format!("attachment write probe: {e}"))?;
         let read = async {
@@ -423,6 +471,14 @@ mod tests {
                 .await
                 .expect_err("invalid body must fail readiness");
             assert!(error.contains("attachment read probe"), "{error}");
+            #[cfg(all(
+                feature = "worker",
+                any(feature = "local-persistence", feature = "remote-persistence")
+            ))]
+            assert_eq!(
+                store.probe_generated().await.unwrap_err(),
+                "private file storage unavailable"
+            );
             assert!(
                 store.object_store().list(None).next().await.is_none(),
                 "probe object was not deleted"

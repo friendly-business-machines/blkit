@@ -5,6 +5,7 @@ use std::{
 
 use crate::compiled_scope::Definitions;
 pub use crate::compiled_scope::{Executable, IntoExecutables};
+pub(crate) mod ai;
 pub(crate) mod http;
 mod recovery;
 mod work;
@@ -53,6 +54,8 @@ pub trait GraphData: Send + Sync + 'static {
     ) -> Result<(), String>;
     fn restore_value(expected: Payload<'_>, value: &mut Self::Value) -> Result<(), String>;
     fn put(fields: &mut Self::Fields, node: &str, value: Self::Value) -> Result<(), String>;
+    /// Associate selected reply inputs with the accepted activation, never client data.
+    fn mark_reply(_fields: &mut Self::Fields, _node: &str, _id: u64) {}
     fn has_field(fields: &Self::Fields, node: &str, batch: bool) -> bool;
     fn clear(fields: &mut Self::Fields, node: &str);
     fn intersect(fields: &mut Self::Fields, other: &Self::Fields);
@@ -599,6 +602,7 @@ pub struct LoopPolicy<D: GraphData> {
 }
 
 pub enum GraphNodeKind<D: GraphData> {
+    Ai(crate::inference::Inference<D>),
     Http(crate::outbound::Http<D>),
     Start,
     Subprocess {
@@ -665,6 +669,7 @@ pub struct BatchPosition<V> {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 enum Role<V> {
+    Ai(ai::Phase),
     Http(http::Phase),
     Task,
     Loop { iterations: u32, started_at_ms: i64 },
@@ -813,6 +818,13 @@ pub struct Checkpoint<V, F> {
     // Committed history grows with visits. Consider per-generation compaction for long-lived cycles.
     #[serde(default)]
     history: HashMap<u64, (String, V)>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(crate) inference: BTreeMap<String, crate::inference::Observation>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    generated: BTreeMap<u64, Vec<crate::inference::FileRef>>,
+    #[cfg(feature = "mock-inference")]
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(crate) ai_scripts: BTreeMap<String, usize>,
     #[serde(default)]
     multi: HashMap<u64, MultiProgress<V, F>>,
     #[serde(default)]
@@ -837,6 +849,10 @@ impl<V, F: Default> Default for Checkpoint<V, F> {
             selected: HashMap::new(),
             route_progress: HashMap::new(),
             history: HashMap::new(),
+            inference: Default::default(),
+            generated: Default::default(),
+            #[cfg(feature = "mock-inference")]
+            ai_scripts: Default::default(),
             multi: HashMap::new(),
             children: HashMap::new(),
             requests: BTreeMap::new(),
@@ -1548,6 +1564,10 @@ impl<D: GraphData> GraphDefinition<D> {
         }
         D::put(&mut token.values, &token.node, value.clone())?;
         D::put(&mut next.inner.completed, &token.node, value)?;
+        if matches!(token.role, Role::Request) {
+            D::mark_reply(&mut token.values, &token.node, id);
+            D::mark_reply(&mut next.inner.completed, &token.node, id);
+        }
         if let Some(policy) =
             self.nodes
                 .iter()
@@ -1619,7 +1639,9 @@ impl<D: GraphData> GraphDefinition<D> {
                 link.source == source
                     && (!matches!(
                         kind,
-                        GraphNodeKind::Subprocess { .. } | GraphNodeKind::Http(_)
+                        GraphNodeKind::Subprocess { .. }
+                            | GraphNodeKind::Http(_)
+                            | GraphNodeKind::Ai(_)
                     ) || link.label.is_none())
             })
             .collect();
@@ -1725,6 +1747,18 @@ impl<D: GraphData> GraphDefinition<D> {
                         schema: schema.clone(),
                     },
                 );
+                state.inner.ready.push(token);
+                Ok(())
+            }
+            GraphNodeKind::Ai(call) => {
+                if call.node() != node.name
+                    || call.contract().namespace != self.namespace
+                    || call.contract().version != self.version
+                {
+                    return Err("AI producer or scope mismatch".into());
+                }
+                let token =
+                    Self::activation(state, origin, Role::Ai(ai::Phase::Ready), path, values);
                 state.inner.ready.push(token);
                 Ok(())
             }

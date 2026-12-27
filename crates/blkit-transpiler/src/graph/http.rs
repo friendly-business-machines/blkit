@@ -33,7 +33,7 @@ pub fn valid_path(path: &str) -> bool {
         })
 }
 
-fn service_name(name: &str) -> bool {
+pub(super) fn service_name(name: &str) -> bool {
     name.starts_with(|c: char| c.is_ascii_lowercase())
         && name
             .bytes()

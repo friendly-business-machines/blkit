@@ -622,4 +622,4 @@ mod executor {
 }
 
 #[cfg(feature = "worker")]
-pub(crate) use executor::ResultTicket;
+pub(crate) use executor::{Dispatch, ResultTicket};

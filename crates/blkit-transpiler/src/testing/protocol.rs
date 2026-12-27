@@ -5,7 +5,13 @@ use serde_json::Value;
 use std::collections::BTreeMap;
 
 #[derive(Serialize, Deserialize)]
+pub struct Upload {
+    pub media: String,
+    pub content: Vec<u8>,
+}
+#[derive(Serialize, Deserialize)]
 pub struct Script {
+    pub files: Vec<Upload>,
     pub namespace: String,
     pub version: String,
     pub process: String,
@@ -16,6 +22,7 @@ pub struct Script {
 
 #[derive(Serialize, Deserialize)]
 pub struct Reply {
+    pub files: Vec<Upload>,
     pub peer: String,
     pub value: Value,
 }

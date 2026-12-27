@@ -165,7 +165,7 @@ async fn separate_postgres_worker_reads_shared_objects_by_scope_and_reports_miss
                 ordinal: 0,
                 object_key: key.to_string(),
                 filename: filename.into(),
-                media_type: None,
+                media_type: Some("text/plain".into()),
                 byte_length: bytes.len() as i64,
             })
             .await
@@ -193,6 +193,12 @@ async fn separate_postgres_worker_reads_shared_objects_by_scope_and_reports_miss
         Some(b"second".to_vec())
     );
     assert_eq!(worker.read("one", Some("other"), 0).await.unwrap(), None);
+    assert_eq!(
+        worker.selected("one", Some("reply"), 0, 6).await.unwrap().1,
+        b"second"
+    );
+    assert!(worker.selected("one", Some("other"), 0, 6).await.is_err());
+    assert!(worker.selected("one", None, 0, 4).await.is_err());
     std::fs::remove_file(directory.join("attachments").join(start_key.to_string())).unwrap();
     let error = worker.read("one", None, 0).await.unwrap_err();
     assert!(error.contains("attachment object missing"), "{error}");

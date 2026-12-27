@@ -14,11 +14,16 @@ use crate::{
 pub use crate::compiler::ExternalTask;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum HttpSupport {
-    Disabled,
-    Live,
+enum Mode {
+    Production,
     Mock,
     Test,
+}
+
+#[derive(Clone, Copy, Default)]
+struct Services {
+    http: bool,
+    ai: bool,
 }
 
 #[derive(Debug)]
@@ -300,6 +305,7 @@ impl Project {
                 .chain(parsed.tasks.iter().map(|d| &d.name))
                 .chain(parsed.decisions.iter().map(|d| &d.name))
                 .chain(parsed.http_services.keys())
+                .chain(&parsed.ai_services)
                 .chain(parsed.peer_nodes.iter().map(|d| &d.name))
                 .chain(parsed.processes.iter().map(|d| &d.name));
             match groups.entry(key) {
@@ -325,6 +331,7 @@ impl Project {
                     merged.tasks.extend(parsed.tasks);
                     merged.decisions.extend(parsed.decisions);
                     merged.http_services.extend(parsed.http_services);
+                    merged.ai_services.extend(parsed.ai_services);
                     merged.peer_nodes.extend(parsed.peer_nodes);
                     merged.processes.extend(parsed.processes);
                 }
@@ -344,7 +351,7 @@ impl Project {
                 })
         });
         let extensions = if needs_extensions {
-            self.prepare_manifest(HttpSupport::Disabled)?;
+            self.prepare_manifest(Mode::Production, Services::default())?;
             self.extensions()?
         } else {
             BTreeMap::new()
@@ -413,7 +420,7 @@ impl Project {
 
     pub fn update(&self) -> Result<(), String> {
         // Explicit updates must resolve new requirements before reading locked extension metadata.
-        let package = self.prepare_manifest(self.http_support(&self.programs()?))?;
+        let package = self.prepare_manifest(Mode::Production, self.services(&self.programs()?))?;
         let result = std::process::Command::new("cargo")
             .args(["update", "--manifest-path"])
             .arg(package.join("Cargo.toml"))
@@ -429,29 +436,28 @@ impl Project {
         Ok(())
     }
 
-    fn http_support(&self, programs: &[Program]) -> HttpSupport {
+    fn services(&self, programs: &[Program]) -> Services {
+        let mut services = Services::default();
         if matches!(self.build_target.as_str(), "api-only" | "crate") {
-            return HttpSupport::Disabled;
+            return services;
         }
-        // All processes in each scope are compiled, including subprocess targets.
+        // Each child is compiled as a definition in its own right.
         for program in programs {
-            let requests: std::collections::BTreeSet<_> = program
-                .peer_nodes
-                .iter()
-                .filter(|peer| matches!(peer.kind, PeerKind::Http(_)))
-                .map(|peer| &peer.name)
-                .collect();
-            if program
+            let used: std::collections::HashSet<_> = program
                 .processes
                 .iter()
-                .filter_map(|process| process.source_graph.as_ref())
-                .flat_map(|graph| &graph.flows)
-                .any(|(_, target)| requests.contains(target))
-            {
-                return HttpSupport::Live;
+                .filter_map(|p| p.source_graph.as_ref())
+                .flat_map(|g| g.flows.iter().map(|(_, target)| target))
+                .collect();
+            for peer in program.peer_nodes.iter().filter(|p| used.contains(&p.name)) {
+                match &peer.kind {
+                    PeerKind::Http(_) => services.http = true,
+                    PeerKind::Ai(_) => services.ai = true,
+                    _ => {}
+                }
             }
         }
-        HttpSupport::Disabled
+        services
     }
 
     /// Generate an isolated local application under a caller-owned temporary directory.
@@ -464,9 +470,10 @@ impl Project {
         discover(&self.root, &mut paths, |name| name.ends_with(".mock.bl"))
             .map_err(|error| error.to_string())?;
         paths.sort();
+        let root = self.root.clone();
         let programs = self.isolate(directory)?;
-        let fixtures = crate::mocks::compile(&programs, &paths)?;
-        self.generate_application(&programs, HttpSupport::Mock)?;
+        let fixtures = crate::mocks::compile_in(&programs, &paths, Some(&root))?;
+        self.generate_application(&programs, Mode::Mock)?;
         fs::write(directory.join("fixtures.json"), fixtures).map_err(|error| error.to_string())?;
         Ok(self.name)
     }
@@ -486,7 +493,7 @@ impl Project {
                 return Err("no test case matches --case".into());
             }
         }
-        self.generate_application(&programs, HttpSupport::Test)?;
+        self.generate_application(&programs, Mode::Test)?;
         Ok((self.name, cases))
     }
 
@@ -522,7 +529,7 @@ impl Project {
     fn generate(&self) -> Result<PathBuf, compiler::CompilerError> {
         if self.build_target == "api-only" {
             self.programs_diagnostic()?;
-            let package = self.prepare_manifest(HttpSupport::Disabled)?;
+            let package = self.prepare_manifest(Mode::Production, Services::default())?;
             let source = package.join("src");
             let bin = source.join("bin");
             fs::create_dir_all(&bin).map_err(|e| e.to_string())?;
@@ -551,19 +558,28 @@ impl Project {
             return Ok(package);
         }
         let programs = self.programs_diagnostic()?;
-        self.generate_application(&programs, self.http_support(&programs))
+        self.generate_application(&programs, Mode::Production)
     }
 
     fn generate_application(
         &self,
         programs: &[Program],
-        http: HttpSupport,
+        mode: Mode,
     ) -> Result<PathBuf, compiler::CompilerError> {
         let generated: Vec<_> = programs
             .iter()
             .map(codegen::generate)
             .collect::<Result<_, _>>()?;
-        let package = self.prepare_manifest(http)?;
+        let mut services = self.services(programs);
+        // Offline suites may select a mock for a declared but unreachable peer.
+        if mode != Mode::Production {
+            services.ai |= programs.iter().any(|p| {
+                p.peer_nodes
+                    .iter()
+                    .any(|node| matches!(node.kind, PeerKind::Ai(_)))
+            });
+        }
+        let package = self.prepare_manifest(mode, services)?;
         let source_dir = package.join("src");
         let mut lib = String::new();
         for (index, rust) in generated.into_iter().enumerate() {
@@ -588,8 +604,8 @@ impl Project {
         let bin_dir = source_dir.join("bin");
         fs::create_dir_all(&bin_dir).map_err(|e| e.to_string())?;
         let (source, name) = match (self.build_target.as_str(), self.persistence.as_deref()) {
-            _ if http == HttpSupport::Test => (Some(TEST_SOURCE), "test"),
-            _ if http == HttpSupport::Mock => (Some(MOCK_SOURCE), "mock"),
+            _ if mode == Mode::Test => (Some(TEST_SOURCE), "test"),
+            _ if mode == Mode::Mock => (Some(MOCK_SOURCE), "mock"),
             ("worker" | "worker-only" | "api-worker-split", _) => (Some(WORKER_SOURCE), "worker"),
             ("server", _) | ("api-worker", Some("local")) => (
                 Some(SERVER_SOURCE),
@@ -623,7 +639,7 @@ impl Project {
                 source
                     .replace(
                         "REMOTE_HTTP",
-                        if http == HttpSupport::Live {
+                        if services.http && mode == Mode::Production {
                             REMOTE_HTTP
                         } else {
                             ""
@@ -631,12 +647,18 @@ impl Project {
                     )
                     .replace(
                         "LOCAL_HTTP",
-                        if http == HttpSupport::Live {
+                        if services.http && mode == Mode::Production {
                             LOCAL_HTTP
                         } else {
                             ""
                         },
                     )
+                    .replace("REMOTE_AI", if services.ai { REMOTE_AI } else { "" })
+                    .replace("AI_COMBINED", if services.ai { AI_COMBINED } else { "" })
+                    .replace("AI_SPLIT", if services.ai { AI_SPLIT } else { "" })
+                    .replace("AI_LOCAL", if services.ai { AI_LOCAL } else { "" })
+                    .replace("LOCAL_AI", if services.ai { LOCAL_AI } else { "" })
+                    .replace("MOCK_AI", if services.ai { MOCK_AI } else { "" })
                     .replace("PROJECT_CRATE", &self.name.replace('-', "_")),
             )
             .map_err(|e| e.to_string())?;
@@ -644,7 +666,7 @@ impl Project {
         Ok(package)
     }
 
-    fn prepare_manifest(&self, http: HttpSupport) -> Result<PathBuf, String> {
+    fn prepare_manifest(&self, mode: Mode, services: Services) -> Result<PathBuf, String> {
         let package = self.root.join(".blkit");
         let source_dir = package.join("src");
         fs::create_dir_all(&source_dir).map_err(|e| e.to_string())?;
@@ -690,12 +712,21 @@ impl Project {
             }
             _ => vec![],
         };
-        match http {
-            HttpSupport::Disabled => {}
-            HttpSupport::Live => features.push("outbound-http"),
-            HttpSupport::Mock | HttpSupport::Test => {
+        match mode {
+            Mode::Production => {
+                if services.http {
+                    features.push("outbound-http")
+                }
+                if services.ai {
+                    features.push("inference-worker")
+                }
+            }
+            Mode::Mock | Mode::Test => {
                 features.retain(|feature| *feature != "logging");
                 features.push("mock-http");
+                if services.ai {
+                    features.push("mock-inference");
+                }
             }
         }
         let mut manifest = format!(
@@ -789,6 +820,13 @@ fn write_generated(path: PathBuf, contents: impl AsRef<[u8]>) -> std::io::Result
     fs::write(path, contents)
 }
 
+const AI_COMBINED: &str = r#"let definitions=ai.with_reader(blkit_core::attachment_reader::AttachmentReader::remote(worker_store.clone(),_worker_attachments)).install(definitions).await.map_err(|_| ExecutableError::operation(ExecutableOperation::Worker))?;"#;
+const AI_SPLIT: &str = r#"let definitions=ai.with_reader(blkit_core::attachment_reader::AttachmentReader::remote(store.clone(),_attachments)).install(definitions).await.map_err(|_| ExecutableError::operation(ExecutableOperation::Worker))?;"#;
+const AI_LOCAL: &str = r#"let definitions=ai.with_reader(blkit_core::attachment_reader::AttachmentReader::local(store.clone(),attachments.clone())).install(definitions).await.map_err(|_|"invalid AI file storage")?;"#;
+const REMOTE_AI: &str = r#"let ai = blkit_core::inference::worker::live(&definitions)
+        .map_err(|_| ExecutableError::operation(ExecutableOperation::Worker))?;"#;
+const LOCAL_AI: &str = r#"let ai = blkit_core::inference::worker::live(&definitions)
+        .map_err(|error| { eprintln!("{error}"); "invalid AI service configuration" })?;"#;
 const REMOTE_HTTP: &str = r#"let definitions = blkit_core::outbound::with_remote_config(definitions, &config)
         .map_err(|error| { eprintln!("{error}"); ExecutableError::operation(ExecutableOperation::Worker) })?;"#;
 const LOCAL_HTTP: &str = r#"let definitions = blkit_core::outbound::with_live(definitions, env_file)
@@ -851,6 +889,7 @@ async fn main() -> Result<(), ExecutableError> {
     let worker_pool_max = config.worker_pool_max()?;
     let definitions = PROJECT_CRATE::named_graph_definitions();
     REMOTE_HTTP
+    REMOTE_AI
     let attachment_config = RemoteAttachmentConfig::from_lookup(|name| config.get(name).map(|value| value.map(str::to_owned)))
         .map_err(|_| ExecutableError::operation(ExecutableOperation::Attachments))?;
     if let Some(warning) = options.warning() { eprintln!("{warning}"); }
@@ -864,6 +903,7 @@ async fn main() -> Result<(), ExecutableError> {
         .map_err(|_| ExecutableError::operation(ExecutableOperation::Database))?;
     let worker_store = worker_database.connect_store(worker_pool_max).await
         .map_err(|_| ExecutableError::operation(ExecutableOperation::Database))?;
+    AI_COMBINED
     let worker = DistributedWorker::new(worker_store, &format!("worker-{}", std::process::id()), definitions, args.max_tasks, args.lease_ms)
         .map_err(|_| ExecutableError::operation(ExecutableOperation::Worker))?;
     worker.advertise().await.map_err(|_| ExecutableError::operation(ExecutableOperation::Worker))?;
@@ -909,6 +949,7 @@ async fn main() -> Result<(), ExecutableError> {
     let pool_max = config.worker_pool_max()?;
     let definitions = PROJECT_CRATE::named_graph_definitions();
     REMOTE_HTTP
+    REMOTE_AI
     let attachment_config = RemoteAttachmentConfig::from_lookup(|name| config.get(name).map(|value| value.map(str::to_owned)))
         .map_err(|_| ExecutableError::operation(ExecutableOperation::Attachments))?;
     if let Some(warning) = options.warning() { eprintln!("{warning}"); }
@@ -919,6 +960,7 @@ async fn main() -> Result<(), ExecutableError> {
     let store = database.connect_store(pool_max).await
         .map_err(|_| ExecutableError::operation(ExecutableOperation::Database))?;
     let id = format!("worker-{}", std::process::id());
+    AI_SPLIT
     let worker = DistributedWorker::new(store, &id, definitions, args.max_tasks, args.lease_ms)
         .map_err(|_| ExecutableError::operation(ExecutableOperation::Worker))?;
     worker.advertise().await.map_err(|_| ExecutableError::operation(ExecutableOperation::Worker))?;
@@ -970,8 +1012,10 @@ async fn run(args: &[String]) -> Result<(), &'static str> {
     let bind = operands.get(2).map_or("127.0.0.1:3000", |s| s.as_str());
     let definitions = PROJECT_CRATE::named_graph_definitions();
     LOCAL_HTTP
+    LOCAL_AI
     let attachments = AttachmentStore::local(Path::new(database), None).await.map_err(|error| { eprintln!("{error}"); "cannot initialize attachments" })?;
     let store = LocalStore::open(Path::new(database)).await.map_err(|_| "cannot open store")?;
+    AI_LOCAL
     let registry = Registry::new(definitions).map_err(|_| "invalid process definitions")?;
     let engine = Arc::new(Engine::new(registry, store, limit).map_err(|_| "invalid server configuration")?);
     engine.recover().await.map_err(|_| "cannot recover instances")?;
@@ -983,6 +1027,7 @@ async fn run(args: &[String]) -> Result<(), &'static str> {
 }
 "#;
 
+const MOCK_AI: &str = "let definitions=blkit_core::inference::worker::offline(definitions,store.clone(),attachments.clone()).await?;";
 const TEST_SOURCE: &str = concat!(
     include_str!("testing/protocol.rs"),
     include_str!("testing/runner.rs.in")
@@ -1001,10 +1046,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let fixtures = std::fs::read_to_string("fixtures.json")?;
     let mock = Arc::new(Mock::new(&fixtures)?);
     let definitions = with_mock(PROJECT_CRATE::named_graph_definitions(), mock);
-    let registry = Registry::new(definitions)?;
     let database = Path::new("mock.db");
     let attachments = AttachmentStore::local(database, Some(Path::new("attachments"))).await?;
     let store = LocalStore::open(database).await?;
+    MOCK_AI
+    let registry = Registry::new(definitions)?;
     let engine = Arc::new(Engine::new(registry, store, 32)?);
     engine.recover().await?;
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;

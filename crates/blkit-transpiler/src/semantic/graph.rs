@@ -40,16 +40,17 @@ struct Availability<'a> {
     incoming: HashMap<&'a str, Vec<Incoming<'a>>>,
     parallel_joins: HashMap<&'a str, &'a str>,
     and_joins: HashSet<&'a str>,
-    http: HashSet<&'a str>,
+    outbound: HashSet<&'a str>,
 }
 
 impl<'a> Availability<'a> {
     fn new(graph: &'a SourceGraph, start: &'a str, program: &'a Program) -> Self {
         let mut incoming: HashMap<&str, Vec<Incoming<'_>>> = HashMap::new();
-        for (source, target) in &graph.flows {
-            let exceptional = graph.routes.iter().any(|route| {
-                route.source == *source && route.target == *target && route.outcome.is_some()
-            });
+        for (index, (source, target)) in graph.flows.iter().enumerate() {
+            let exceptional = graph
+                .routes
+                .iter()
+                .any(|route| route.flow_index == index && route.outcome.is_some());
             incoming.entry(target).or_default().push(Incoming {
                 source,
                 exceptional,
@@ -91,10 +92,10 @@ impl<'a> Availability<'a> {
             incoming,
             parallel_joins,
             and_joins,
-            http: program
+            outbound: program
                 .peer_nodes
                 .iter()
-                .filter(|p| matches!(p.kind, PeerKind::Http(_)))
+                .filter(|p| matches!(p.kind, PeerKind::Http(_) | PeerKind::Ai(_)))
                 .map(|p| p.name.as_str())
                 .collect(),
         }
@@ -103,7 +104,7 @@ impl<'a> Availability<'a> {
     fn output<'b>(&self, source: &'b str, port: &str) -> (&'b str, bool) {
         (
             source,
-            self.http.contains(source) && matches!(port, "reason" | "status"),
+            self.outbound.contains(source) && matches!(port, "reason" | "status"),
         )
     }
 
@@ -219,6 +220,14 @@ fn check_route_type(
     let (expression, refs) = crate::graph::route_expression(expression, graph, program)?;
     let mut env = HashMap::new();
     for (index, (source, port, ty)) in refs.iter().enumerate() {
+        if crate::graph::ai::attachment(ty)
+            && program
+                .peer_nodes
+                .iter()
+                .any(|p| p.name == *source && matches!(p.kind, PeerKind::Ai(_)))
+        {
+            return Err("attachments cannot be used in expressions".into());
+        }
         if !(source == at && phase == ReadPhase::LoopCondition)
             && availability
                 .missing(at, &[availability.output(source, port)])
@@ -324,7 +333,10 @@ pub(super) fn check_source_graph(
             && !peer.is_some_and(|peer| {
                 matches!(
                     peer.kind,
-                    PeerKind::Split { .. } | PeerKind::Subprocess { .. } | PeerKind::Http(_)
+                    PeerKind::Split { .. }
+                        | PeerKind::Subprocess { .. }
+                        | PeerKind::Http(_)
+                        | PeerKind::Ai(_)
                 )
             })
         {
@@ -483,6 +495,29 @@ pub(super) fn check_source_graph(
                 }
             }
             PeerKind::PauseUntil { .. } => {}
+            PeerKind::Ai(_) => {
+                let mut seen = HashSet::new();
+                for route in graph.routes.iter().filter(|r| r.source == peer.name) {
+                    let outcome = route.outcome.as_deref();
+                    if !matches!(outcome, Some("ai_failure" | "ai_refusal" | "ai_uncertain"))
+                        || !seen.insert(outcome)
+                    {
+                        return Err(format!(
+                            "ai_task {}: invalid or duplicate outcome",
+                            peer.name
+                        ));
+                    }
+                }
+                if graph
+                    .flows
+                    .iter()
+                    .filter(|(from, _)| *from == peer.name)
+                    .count()
+                    != seen.len() + 1
+                {
+                    return Err(format!("ai_task {}: expected one success flow", peer.name));
+                }
+            }
             PeerKind::Http(request) => {
                 let mut seen = HashSet::new();
                 for route in graph.routes.iter().filter(|r| r.source == peer.name) {
@@ -687,7 +722,11 @@ pub(super) fn check_source_graph(
             .iter()
             .find(|peer| peer.name == route.source);
         if let Some(outcome) = route.outcome.as_deref() {
-            if matches!(outcome, "http_failure" | "uncertain") {
+            if outcome.starts_with("ai_") {
+                if !split.is_some_and(|p| matches!(p.kind, PeerKind::Ai(_))) {
+                    return Err(format!("{outcome} requires ai_task"));
+                }
+            } else if matches!(outcome, "http_failure" | "uncertain") {
                 if !split.is_some_and(|peer| matches!(peer.kind, PeerKind::Http(_))) {
                     return Err(format!("{outcome} requires http_request"));
                 }
@@ -714,6 +753,7 @@ pub(super) fn check_source_graph(
     let outputs = |name: &str| -> Option<Vec<(String, Type)>> {
         if let Some(peer) = program.peer_nodes.iter().find(|peer| peer.name == name) {
             return match &peer.kind {
+                PeerKind::Ai(task) => Some(task.outputs.clone()),
                 PeerKind::Http(request) => Some(request.outputs.clone()),
                 PeerKind::Start { outputs }
                 | PeerKind::InputRequest { outputs, .. }
@@ -740,6 +780,7 @@ pub(super) fn check_source_graph(
     let inputs = |name: &str| -> Option<Vec<(String, Type)>> {
         if let Some(peer) = program.peer_nodes.iter().find(|peer| peer.name == name) {
             return match &peer.kind {
+                PeerKind::Ai(task) => Some(task.inputs.clone()),
                 PeerKind::Http(request) => Some(request.inputs.clone()),
                 PeerKind::End { inputs }
                 | PeerKind::Join { inputs, .. }
@@ -784,14 +825,31 @@ pub(super) fn check_source_graph(
                 binding.source, binding.target
             ));
         }
-        let output = outputs(&binding.source)
-            .and_then(|ports| ports.into_iter().find(|(name, _)| name == &binding.output))
-            .ok_or_else(|| {
-                format!(
-                    "unknown binding output: {}.{}",
-                    binding.source, binding.output
-                )
-            })?;
+        let output = if binding.attachment_index().is_some() {
+            if !program.peer_nodes.iter().any(|p| {
+                p.name == binding.source
+                    && matches!(
+                        p.kind,
+                        PeerKind::Start { .. } | PeerKind::InputRequest { .. }
+                    )
+            }) || !program
+                .peer_nodes
+                .iter()
+                .any(|p| p.name == binding.target && matches!(p.kind, PeerKind::Ai(_)))
+            {
+                return Err("attachment selectors require a start or reply and an AI input".into());
+            }
+            (binding.output.clone(), Type::Named("Attachment".into()))
+        } else {
+            outputs(&binding.source)
+                .and_then(|ports| ports.into_iter().find(|(name, _)| name == &binding.output))
+                .ok_or_else(|| {
+                    format!(
+                        "unknown binding output: {}.{}",
+                        binding.source, binding.output
+                    )
+                })?
+        };
         let input = inputs(&binding.target)
             .and_then(|ports| ports.into_iter().find(|(name, _)| name == &binding.input))
             .ok_or_else(|| {
@@ -831,12 +889,15 @@ pub(super) fn check_source_graph(
             .peer_nodes
             .iter()
             .any(|peer| peer.name == binding.target && matches!(peer.kind, PeerKind::Join { .. }))
-            && !availability.incoming[binding.target.as_str()]
-                .iter()
-                .any(|edge| {
-                    (edge.source, edge.exceptional)
-                        == availability.output(&binding.source, &binding.output)
-                })
+            && {
+                // The emitted edge expression is shared by all routes from this peer.
+                let (source, exceptional) = availability.output(&binding.source, &binding.output);
+                let mut incoming = availability.incoming[binding.target.as_str()]
+                    .iter()
+                    .filter(|edge| edge.source == source)
+                    .peekable();
+                incoming.peek().is_none() || incoming.any(|edge| edge.exceptional != exceptional)
+            }
         {
             return Err(format!(
                 "binding source unavailable at join {}.{}",
@@ -866,9 +927,18 @@ pub(super) fn check_source_graph(
                         Missing::Exceptional
                             if candidates
                                 .iter()
-                                .any(|(source, _)| availability.http.contains(source)) =>
+                                .any(|(source, _)| availability.outbound.contains(source)) =>
                         {
-                            "HTTP output unavailable on this route"
+                            if candidates.iter().any(|(source, _)| {
+                                program
+                                    .peer_nodes
+                                    .iter()
+                                    .any(|p| p.name == *source && matches!(p.kind, PeerKind::Ai(_)))
+                            }) {
+                                "AI output unavailable on this route"
+                            } else {
+                                "HTTP output unavailable on this route"
+                            }
                         }
                         Missing::Exceptional => {
                             "subprocess output unavailable on exceptional route"

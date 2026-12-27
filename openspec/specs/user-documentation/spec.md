@@ -103,3 +103,10 @@ The site SHALL include a dedicated end-to-end guide for each of the following pr
 - **THEN** the guide identifies the income year, cites the Australian Taxation Office rate schedule and shows the income, rate and tax in each band and the total basic income tax
 - **AND** the reader can verify the tax-free threshold and every rate change, compare the same income across two years and identify unsupported inputs
 - **AND** the result states that it excludes offsets, Medicare levy and surcharge, study loan repayments and withholding, so it cannot determine a refund or balance owing
+
+### Requirement: Authors can learn inference offline
+The user site SHALL show how to run inference with typed values alone and with an explicitly selected file. The examples SHALL cover typed results, a generated report, a deterministic review rule, failure paths and offline cases. Explain disclosure of bound data, the limits of structural checks, worker storage permissions and potential billing on uncertain outcomes.
+
+#### Scenario: First run without an account
+- **WHEN** a reader follows either example on a machine with the BLKit toolchain and dependencies
+- **THEN** success and refusal cases run without a provider account, local model, GPU or paid service

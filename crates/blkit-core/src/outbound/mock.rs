@@ -10,6 +10,8 @@ use std::{
     time::Duration,
 };
 
+#[cfg(feature = "mock-inference")]
+pub(crate) mod inference;
 type Peer = (String, String, String);
 
 #[derive(Deserialize)]
@@ -29,7 +31,12 @@ struct Event {
 #[derive(Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum Outcome {
-    Respond { status: u16, body: String },
+    #[cfg(feature = "mock-inference")]
+    Inference(inference::Answer),
+    Respond {
+        status: u16,
+        body: String,
+    },
     Timeout,
     ConnectionFailure,
 }
@@ -217,6 +224,10 @@ impl Mock {
             tokio::task::yield_now().await;
         }
         match &event.result {
+            #[cfg(feature = "mock-inference")]
+            Outcome::Inference(_) => Reply::Fixture(
+                self.record_failure(instance, "AI fixture used by an HTTP request".into()),
+            ),
             Outcome::Timeout => Reply::Timeout(None),
             Outcome::ConnectionFailure => Reply::Connection,
             Outcome::Respond { status, .. } if !(200..300).contains(status) => Reply::Response {

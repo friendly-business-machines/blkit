@@ -1,3 +1,4 @@
+pub mod ai;
 pub mod http;
 use crate::{
     Type,
@@ -13,6 +14,7 @@ pub struct Peer {
 #[derive(Debug)]
 pub enum PeerKind {
     Http(Box<http::Request>),
+    Ai(Box<ai::Task>),
     Start {
         outputs: Vec<(String, Type)>,
     },
@@ -74,6 +76,7 @@ pub struct MultiInstance {
 
 #[derive(Debug)]
 pub struct Route {
+    pub flow_index: usize,
     pub source: String,
     pub target: String,
     pub condition: Option<Expr>,
@@ -88,6 +91,16 @@ pub struct Binding {
     pub output: String,
     pub target: String,
     pub input: String,
+}
+
+impl Binding {
+    pub(crate) fn attachment_index(&self) -> Option<u32> {
+        self.output
+            .strip_prefix("attachments[")?
+            .strip_suffix(']')?
+            .parse()
+            .ok()
+    }
 }
 
 pub fn parse_peer(kind: &str, name: &str, body: &[String]) -> Result<Peer, String> {
@@ -424,7 +437,14 @@ pub fn parse_source(
                 } else if let Some((target, outcome)) = target.split_once(" on ") {
                     if !matches!(
                         outcome,
-                        "error" | "cancel" | "terminate" | "http_failure" | "uncertain"
+                        "error"
+                            | "cancel"
+                            | "terminate"
+                            | "http_failure"
+                            | "uncertain"
+                            | "ai_failure"
+                            | "ai_refusal"
+                            | "ai_uncertain"
                     ) {
                         return Err(format!("invalid subprocess outcome: {outcome}"));
                     }
@@ -444,6 +464,7 @@ pub fn parse_source(
             }
             if condition.is_some() || fallback || label.is_some() || outcome.is_some() {
                 graph.routes.push(Route {
+                    flow_index: graph.flows.len(),
                     source: source.into(),
                     target: target.into(),
                     condition,
@@ -497,6 +518,7 @@ pub(crate) fn route_expression(
                 program.peer_nodes.iter().find(|peer| peer.name == *source)
             {
                 match &peer.kind {
+                    PeerKind::Ai(task) => Some(task.outputs.as_slice()),
                     PeerKind::Http(request) => Some(request.outputs.as_slice()),
                     PeerKind::Start { outputs }
                     | PeerKind::InputRequest { outputs, .. }
@@ -872,7 +894,24 @@ fn graph_statement<'a>(
             }
         });
     let bind = word(source, "bind")
-        .ignore_then(edge(source, dotted.clone(), dotted))
+        .ignore_then(edge(
+            source,
+            dotted
+                .clone()
+                .then(
+                    number(source)
+                        .delimited_by(just(Token::OpenBracket), just(Token::CloseBracket))
+                        .or_not(),
+                )
+                .try_map(|((node, port), index), span| match index {
+                    None => Ok((node, port)),
+                    Some(n) if port == "attachments" && n.parse::<u32>().is_ok() => {
+                        Ok((node, format!("attachments[{n}]")))
+                    }
+                    _ => Err(Rich::custom(span, "invalid attachment selector")),
+                }),
+            dotted,
+        ))
         .map(|((source, output), (target, input))| {
             GraphStatement::Bind(source, output, target, input)
         });
@@ -1239,8 +1278,28 @@ pub(crate) fn parse_source_tokens(
                 });
             }
             GraphStatement::Flow(from, to, condition, tail) => {
-                if graph.flows.iter().any(|(a, b)| a == &from && b == &to) {
-                    return Err(format!("duplicate flow: {from} -> {to}").into());
+                // Distinct AI outcomes may converge on a single review step.
+                for (index, (a, b)) in graph.flows.iter().enumerate() {
+                    if a != &from || b != &to {
+                        continue;
+                    }
+                    let previous = graph
+                        .routes
+                        .iter()
+                        .find(|r| r.flow_index == index)
+                        .and_then(|r| r.outcome.as_deref());
+                    let current = match &tail {
+                        Some(FlowModifier::Outcome(s)) => Some(s.as_str()),
+                        _ => None,
+                    };
+                    if previous == current
+                        || ![previous, current]
+                            .into_iter()
+                            .flatten()
+                            .all(|s| s.starts_with("ai_"))
+                    {
+                        return Err(format!("duplicate flow: {from} -> {to}").into());
+                    }
                 }
                 let (fallback, label, outcome) = match tail {
                     None => (false, None, None),
@@ -1249,7 +1308,14 @@ pub(crate) fn parse_source_tokens(
                     Some(FlowModifier::Outcome(outcome))
                         if matches!(
                             outcome.as_str(),
-                            "error" | "cancel" | "terminate" | "http_failure" | "uncertain"
+                            "error"
+                                | "cancel"
+                                | "terminate"
+                                | "http_failure"
+                                | "uncertain"
+                                | "ai_failure"
+                                | "ai_refusal"
+                                | "ai_uncertain"
                         ) =>
                     {
                         (false, None, Some(outcome))
@@ -1260,6 +1326,7 @@ pub(crate) fn parse_source_tokens(
                 };
                 if condition.is_some() || fallback || label.is_some() || outcome.is_some() {
                     graph.routes.push(Route {
+                        flow_index: graph.flows.len(),
                         source: from.clone(),
                         target: to.clone(),
                         condition,

@@ -573,3 +573,99 @@ fn http_services_resolve_within_project_scope_only() {
             .contains("conflicting HTTP authentication")
     );
 }
+
+const AI: &str = r#"namespace demo; version "1";
+ai_service analysis_service {}
+ai_task analyse {
+    service analysis_service;
+    input criteria: String;
+    prompt "Check supplied criteria.";
+    output analysis: Bool;
+}"#;
+
+#[test]
+fn ai_task_contracts_and_service_scope() {
+    let with_file = AI.replace(
+        "output analysis: Bool;",
+        r#"
+        input document: Attachment;
+        timeout "45s";
+        output analysis: String;
+        output report: Attachment from analysis as markdown;"#,
+    );
+    for source in [AI, &with_file] {
+        validate(&parse(source).unwrap()).unwrap();
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let write = |name: &str, body: &str| std::fs::write(dir.path().join(name), body).unwrap();
+    write(
+        "blkit.toml",
+        "[project]\nname='analysis'\nblkit='0.1.0'\nbuild_target='crate'",
+    );
+    let service = "ai_service analysis_service {}";
+    write("a.bl", &AI.replace(service, ""));
+    let programs = || {
+        blkit::project::Project::load(dir.path())
+            .unwrap()
+            .programs()
+    };
+    assert!(programs().unwrap_err().contains("unknown AI service"));
+    write(
+        "b.bl",
+        r#"namespace demo; version "2"; ai_service analysis_service {}"#,
+    );
+    assert!(programs().unwrap_err().contains("unknown AI service"));
+    let declaration = r#"namespace demo; version "1"; ai_service analysis_service {}"#;
+    write("b.bl", declaration);
+    assert_eq!(programs().unwrap().len(), 1);
+    write("c.bl", declaration);
+    assert!(programs().unwrap_err().contains("duplicate"));
+}
+
+#[test]
+fn ai_invalid_contracts_have_locations() {
+    for (before, after) in [
+        ("service analysis_service;", "service missing;"),
+        (
+            "ai_service analysis_service {}",
+            "ai_service analysis_service {} ai_service analysis_service {}",
+        ),
+        ("ai_service analysis_service {}", "ai_service Bad {}"),
+        ("ai_task analyse", "ai_task analysis_service"),
+        (
+            "service analysis_service;",
+            "service analysis_service; model x;",
+        ),
+        (
+            "service analysis_service;",
+            "service analysis_service; tools all;",
+        ),
+        (
+            "service analysis_service;",
+            "service analysis_service; retry 1;",
+        ),
+        (
+            "service analysis_service;",
+            r#"service analysis_service; timeout "0s";"#,
+        ),
+        ("input criteria: String;", ""),
+        (
+            "input criteria: String;",
+            "input criteria: String; input criteria: String;",
+        ),
+        ("input criteria: String;", "input criteria: Date;"),
+        ("output analysis: Bool;", "output reason: String;"),
+        (
+            "output analysis: Bool;",
+            "output first: Bool; output second: Bool;",
+        ),
+        (r#"prompt "Check supplied criteria.";"#, r#"prompt "   ";"#),
+        (r#"prompt "Check supplied criteria.";"#, "prompt criteria;"),
+        (r#"prompt "Check supplied criteria.";"#, ""),
+    ] {
+        let source = AI.replace(before, after);
+        assert_ne!(AI, source);
+        let error = transpile_diagnostic(&source, "analysis.bl").unwrap_err();
+        assert!(error.span.is_some(), "{after}: {error}");
+    }
+}

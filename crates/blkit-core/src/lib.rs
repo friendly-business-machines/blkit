@@ -25,6 +25,7 @@ pub mod distributed;
 #[cfg(any(feature = "remote-persistence", feature = "outbound-http"))]
 mod environment;
 pub mod evaluation;
+pub mod inference;
 pub mod list_ops;
 #[cfg(feature = "logging")]
 pub mod logging;

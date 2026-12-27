@@ -77,9 +77,7 @@ impl Registry {
     pub fn new(definitions: impl IntoExecutables) -> Result<Self, String> {
         let mut named = HashMap::new();
         for definition in definitions.executables() {
-            if !definition.scope.configured() {
-                return Err("HTTP requires a configured durable worker".into());
-            }
+            definition.scope.check_configuration()?;
             let key = (
                 definition.namespace.into(),
                 definition.version.into(),
@@ -275,18 +273,23 @@ impl Context {
     }
 
     async fn checkpoint(&self, state: &GraphCheckpoint) -> Result<(), String> {
+        self.try_checkpoint(state)
+            .await?
+            .then_some(())
+            .ok_or_else(|| "lost claim before checkpoint".into())
+    }
+
+    async fn try_checkpoint(&self, state: &GraphCheckpoint) -> Result<bool, String> {
         #[cfg(feature = "remote-persistence")]
         if let Some(claim) = &self.claim {
             return claim
                 .store
                 .commit_checkpoint(&self.id, &claim.worker_id, claim.generation, state)
-                .await?
-                .then_some(())
-                .ok_or("lost claim before checkpoint".into());
+                .await;
         }
         #[cfg(feature = "local-persistence")]
         if let Some(store) = &self.store {
-            return store.commit_checkpoint(&self.id, state).await;
+            return store.try_commit_checkpoint(&self.id, state).await;
         }
         Err("missing instance store".into())
     }

@@ -585,6 +585,74 @@ as the three alternatives to see `ambiguous binding: done.value`.
   initialized or completed result. A pre-check that skips every
   iteration returns the initial value.
 
+### AI inference
+
+[`examples/document_analysis.bl`](../examples/document_analysis.bl) checks one
+document against supplied criteria and produces a Markdown report. A task can
+also work entirely with typed values. Only explicitly bound inputs go to the
+inference service.
+
+Declare a logical service with `ai_service analysis_service {}`. Start its name
+with a lowercase ASCII letter and use lowercase letters, digits and underscores.
+An `ai_task` resolves its service within the same namespace and version, even
+when the declaration is in another source file. Choose the backend, model and
+credentials at deployment.
+
+Give each task a literal, nonempty prompt, at least one input and one business
+output. Use String, Bool, Number, lists, named dictionaries or nullable forms.
+The worker checks the response against a closed schema before the next step
+receives the result. Numbers use exact decimal strings. Every dictionary key
+is required, including keys whose values may be null. The default timeout is
+60 seconds. Set a positive duration such as `timeout "45s";` for a shorter call.
+
+- Declare a file input with `input document: Attachment;`. The example selects
+  the first start upload with `bind received.attachments[0] -> analyse_document.document;`.
+  For an input request, use the same syntax on the reply peer. Indexes start at
+  zero. A later task can bind a generated file by its output name.
+- Derive files from checked results. Use `output report: Attachment from analysis.explanation as markdown;`
+  for a required String field. Use `as text` for plain text or
+  `output report: Attachment from analysis as json;` for the complete result.
+  File handles stay private and cannot become process results.
+- Provide exactly one normal flow for the business result and generated files.
+  Handle definite failure, refusal and unknown completion with `on ai_failure`,
+  `on ai_refusal` and `on ai_uncertain`. Each may appear once. Only these
+  paths can read `reason` and nullable `status`. An unhandled outcome fails
+  the process. Avoid resubmitting an uncertain call without checking whether
+  the service charged for it.
+
+#### Inference workers and recovery
+
+The worker checks the services used by every compiled process, including child
+processes, before taking work. A local server, a combined API and worker, or
+the worker in a split deployment needs a binding for each service. A reusable
+crate contains the typed graph without a transport. An API-only package
+does not read inference settings. This release provides an offline adapter.
+Live startup fails if a required adapter is unavailable.
+
+The worker reserves each call durably before submission. Restarting or
+changing the deployment cannot cause an automatic resubmission. An unresolved
+reservation takes the uncertain route, even if the worker stopped just before
+sending. Recovery still requires an eligible process retry. A new visit to
+the same node starts a separate call. Cancellation and deadlines take
+precedence over late replies.
+
+Requests allow up to eight files totalling 8 MiB, a 16 MiB encoded request,
+a 2 MiB response and 4,096 requested output tokens. Generated files share a
+2 MiB limit per invocation. A deployment or adapter can impose smaller limits.
+Usage counts are recorded when available. A missing count is unknown.
+The parent checkpoint retains each child's usage under its full activation
+path. Check the process instance and activation path together when
+reconciling a call.
+
+The compiler checks up to 16,384 expanded type nodes across the business
+inputs and result of one AI task and up to 64 nested records. Each appearance
+of a shared record counts toward the limit. Split large declarations into
+smaller tasks or pass only the fields needed for the decision.
+
+Handwritten workers register an adapter by the tuple of namespace, version
+and service name. Register each scope explicitly even if two scopes share
+an adapter. See [the offline AI guide](users/ai.md) for runnable examples.
+
 ### Outbound HTTP requests
 
 [`examples/shipping_quote.bl`](../examples/shipping_quote.bl) asks a carrier for a quote.
@@ -1010,9 +1078,43 @@ Reruns reconcile the exact managed policy, not unrelated applications. Unexpecte
 
 PostgreSQL attachment metadata is installed by CLI preparation; local Turso creates `instance_attachments` and its partial unique indexes on open, and reopen is safe. Each row contains an instance ID, optional request ID, nonnegative ordinal, opaque object key, display filename, optional media type and nonnegative byte length — **never file bytes**. A reply's `(instance_id, request_id)` must match an existing input request; start files use a NULL request ID. Ordinals are unique within each start or reply scope, including NULL start scope, and listing uses ordinal order. Consuming a response leaves its attachment rows available. Store attachment objects privately under the application-owned prefix `blkit/attachments/`, not under client filenames.
 
-Trusted Rust worker code can construct `blkit_core::attachment_reader::AttachmentReader::local(LocalStore, AttachmentStore)` or `::remote(PostgresStore, AttachmentStore)` with the same durable database and object location as the API. Call `list(instance_id, None)` for ordered start-file metadata or `list(instance_id, Some(request_id))` for reply metadata (including consumed replies); `read(instance_id, request_id, ordinal)` returns `Ok(None)` only when that attachment record is absent, and an error if the referenced object cannot be read. Metadata returned by `list` excludes object keys and file bytes. Remote workers must use the same configured cloud store (`AttachmentStore::remote_from_env(AttachmentRole::Worker)`); the local filesystem store is for single-node deployments only. This Rust interface does not add an HTTP download route or a `.bl` file type.
+Trusted Rust worker code can construct `blkit_core::attachment_reader::AttachmentReader::local(LocalStore, AttachmentStore)` or `::remote(PostgresStore, AttachmentStore)` with the same durable database and object location as the API. Call `list(instance_id, None)` for ordered start-file metadata or `list(instance_id, Some(request_id))` for reply metadata (including consumed replies); `read(instance_id, request_id, ordinal)` returns `Ok(None)` only when that attachment record is absent, and an error if the referenced object cannot be read. Metadata returned by `list` excludes object keys and file bytes. Remote workers must use the same configured cloud store (`AttachmentStore::remote_from_env(AttachmentRole::Worker)`); the local filesystem store is for single-node deployments only. There is no public download route. An `ai_task` can select a file using the `Attachment` ports described in [AI inference](#ai-inference).
 
 ### Attachment storage and backups
+
+#### Generated reports
+
+Keep worker-generated files in the same private store under `blkit/generated/`.
+The worker derives each object name from the instance and producer scope, the
+activation, the output port and a fresh random ID. Checkpoints contain the
+opaque reference, media type, size and checksum. Back up both private prefixes
+with the database. A restore needs the original IDs and byte-for-byte contents.
+
+| Deployment role | Access to `blkit/attachments/` | Access to `blkit/generated/` |
+| --- | --- | --- |
+| API | Upload, read, abort uploads and delete | None |
+| Worker without file outputs | List and read | None |
+| Worker producing reports | List and read | Create, read and delete |
+
+For example, on S3 grant a producing worker GetObject, PutObject and
+DeleteObject on `arn:aws:s3:::MY-BUCKET/blkit/generated/*` in addition to
+its normal upload reads. Keep its ListBucket permission scoped to the upload
+prefix. A combined deployment needs both roles. Before advertising work,
+each producing worker creates, reads and deletes a small private test object.
+A failed check prevents startup. No extra PostgreSQL permissions are needed.
+Keep generated files out of the upload table and out of public storage.
+
+A crash or an unconfirmed database commit can leave private objects. To
+inspect possible orphans, stop admissions and writers, wait for outstanding
+writes to settle, then compare the final object IDs under `blkit/generated/`
+with all generated references in the authoritative checkpoints, including
+nested, suspended and terminal instances. An upload-table export alone
+misses every generated file. Keep anything referenced, recently written,
+needed by a retained backup or still in doubt. Recheck against the database
+before manually deleting a confirmed orphan. Never expire reports by age
+alone.
+
+#### Uploaded files
 
 Provision storage **before** starting a generated binary, including for JSON-only clients. A local `server` or `api-worker` (`persistence = "local"`) creates a writable `attachments/` directory beside its selected database file (default `blkit.db`); for `./orders.db` this is `./attachments/`. To use another persistent filesystem, set `BLKIT_ATTACHMENT_ROOT=/persistent/orders-attachments` on that local process. Keep both the local database file and attachment root on persistent storage; startup fails if the root cannot be written. No cloud settings are needed locally.
 

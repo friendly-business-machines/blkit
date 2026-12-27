@@ -1,5 +1,6 @@
 //! Development-only fixture compiler. The generated application receives a script,
 //! never the fixture parser or the source of unrelated scenarios.
+mod inference;
 use crate::{
     CompilerError, Program, Type,
     fixtures::{Parser, ResultOf},
@@ -32,6 +33,8 @@ pub(crate) fn compile_in(
                     .to_string_lossy(),
                 programs,
                 &mut fixtures,
+                path,
+                root,
             )
             .map_err(|mut error| {
                 // Include the line even in plain CLI diagnostics. Don't echo a line
@@ -52,6 +55,8 @@ impl Parser<'_> {
         file: &str,
         programs: &[Program],
         fixtures: &mut Vec<Value>,
+        path: &std::path::Path,
+        root: Option<&std::path::Path>,
     ) -> ResultOf<()> {
         let program = self.scope(programs)?;
         let (namespace, version) = (&program.namespace, &program.version);
@@ -62,14 +67,27 @@ impl Parser<'_> {
             let line = self.line(span.start);
             let column = self.column(span.start);
             let location = format!("{file}:{line}:{column}");
-            let Some(PeerKind::Http(http)) = program
+            let target = program
                 .peer_nodes
                 .iter()
                 .find(|p| p.name == name)
-                .map(|p| &p.kind)
-            else {
+                .map(|p| &p.kind);
+            if let Some(PeerKind::Ai(task)) = target {
+                let mut script = self.inference_mock(program, task, path, root)?;
+                script["peer"] = json!([namespace, version, name]);
+                script["location"] = json!(location);
+                if fixtures
+                    .iter()
+                    .any(|other| inference::overlaps(other, &script))
+                {
+                    return Err(CompilerError::located("ambiguous AI mock matchers", span));
+                }
+                fixtures.push(script);
+                continue;
+            }
+            let Some(PeerKind::Http(http)) = target else {
                 return Err(CompilerError::located(
-                    "mock target must be a declared http_request",
+                    "mock target must be a declared http_request or ai_task",
                     span,
                 ));
             };

@@ -431,6 +431,31 @@ fn direct_source_compiles_with_core_without_transpiler_dependency() {
         assert!(!output.status.success(), "invalid transition compiled");
         String::from_utf8(output.stderr).unwrap()
     };
+    let source = include_str!("../../../examples/document_analysis.bl");
+    let second = source
+        .split_once("ai_task ")
+        .unwrap()
+        .1
+        .split_once("end_event")
+        .unwrap()
+        .0
+        .replace("analyse_document", "second");
+    let process = source
+        .split_once("process ")
+        .unwrap()
+        .1
+        .replace("check_document", "other")
+        .replace("analyse_document", "second");
+    let ai = transpile(&format!("{source}\nai_task {second}\nprocess {process}")).unwrap();
+    let errors = probe(&format!(
+        "{ai}\nfn swap(value:__BlAi_second)->__BlAi_analyse_document{{value}}"
+    ));
+    assert!(
+        errors.contains("E0308")
+            && errors.contains("__BlAi_analyse_document")
+            && errors.contains("__BlAi_second"),
+        "{errors}"
+    );
     let shipping = include_str!("../../../examples/shipping_quote.bl");
     let two_calls=shipping.replace("process quote_parcel {", r#"http_request other_quote {
        method GET; service carrier; path "/"; output quote: ShippingQuote;
@@ -6408,6 +6433,74 @@ fn http_get_nested_response_and_encoded_query() {
     for raw in [r#"[{"codes":[]}]"#,r#"[{"codes":[],"note":null,"note":null}]"#,r#"[{"codes":[true],"note":null}]"#]{
         assert!(call.decode_response(raw.as_bytes()).is_err());
     }
+    "##,
+    );
+}
+
+#[test]
+fn ai_typed_boundary() {
+    compile_and_test_graph(
+        include_str!("../../../examples/document_analysis.bl"),
+        r##"
+        let graph=named_graph_definitions().remove(0);
+        let input=(graph.decode_input)(serde_json::json!({"criteria":"Require a date"})).unwrap();
+        let blkit_core::compiled_graph::GraphNodeKind::Ai(call)=&graph.nodes[1].kind else{panic!()};
+        let bound=call.prepare(&input,&__BlFields::default()).unwrap();
+        assert_eq!(bound.values,serde_json::json!({"criteria":"Require a date"}));
+        assert_eq!(bound.files.len(),1);
+        let schema:serde_json::Value=serde_json::from_str(call.contract().schema).unwrap();
+        assert_eq!(schema["additionalProperties"],false);
+        assert_eq!(schema["properties"]["result"]["additionalProperties"],false);
+        assert_eq!(schema["properties"]["result"]["properties"]["review"]["type"],"boolean");
+        let answer=call.decode_response(br#"{"result":{"review":false,"explanation":"OK"}}"#).unwrap();
+        assert_eq!(answer.files()[0].bytes,b"OK");
+        assert!(answer.complete(vec![]).is_err());
+        for invalid in [r#"{"result":{"review":false}}"#,r#"{"result":{"review":false,"explanation":"OK","extra":0}}"#,r#"{"result":{"review":false,"review":true,"explanation":"OK"}}"#] {
+            assert!(call.decode_response(invalid.as_bytes()).is_err());
+        }
+        let labels:Vec<_>=graph.links.iter().filter_map(|l|l.label).collect();
+        assert_eq!(labels,["ai_failure","ai_refusal","ai_uncertain"]);
+    "##,
+    );
+}
+
+#[test]
+fn ai_reference_json_report() {
+    let source = include_str!("../../../examples/document_analysis.bl").replace(
+        "analysis.explanation as markdown",
+        "analysis as json; output note: Attachment from analysis.explanation as text",
+    );
+    compile_and_test_graph(
+        &source,
+        r##"
+        let graph=named_graph_definitions().remove(0);
+        let blkit_core::compiled_graph::GraphNodeKind::Ai(call)=&graph.nodes[1].kind else{panic!()};
+        let answer=call.decode_response(br#"{"result":{"review":false,"explanation":"OK"}}"#).unwrap();
+        assert_eq!(answer.files()[0].bytes,br#"{"review":false,"explanation":"OK"}"#);
+        assert_eq!(answer.files()[0].media,"application/json");
+        assert_eq!(answer.files()[1].bytes,b"OK");
+        assert_eq!(answer.files()[1].media,"text/plain");
+    "##,
+    );
+}
+
+#[test]
+fn ai_reply_files_use_the_accepted_activation() {
+    let source=include_str!("../../../examples/document_analysis.bl")
+        .replace("error_event manual_review",r#"input_request details { prompt "Explain."; output attachments: String; } error_event manual_review"#)
+        .replace("flow received -> analyse_document;", "flow received -> details; flow details -> analyse_document;")
+        .replace("received.attachments[0]", "details.attachments[1]");
+    compile_and_test_graph(
+        &source,
+        r##"
+        let graph=named_graph_definitions().remove(0);
+        let input=(graph.decode_input)(serde_json::json!({"criteria":"Require a date"})).unwrap();
+        let blkit_core::compiled_graph::GraphNodeKind::Ai(call)=&graph.nodes[2].kind else{panic!()};
+        let mut fields=__BlFields::default();
+        assert!(call.prepare(&input,&fields).is_err());
+        <__BlData as blkit_core::compiled_graph::GraphData>::mark_reply(&mut fields,"details",27);
+        let bound=call.prepare(&input,&fields).unwrap();
+        assert!(matches!(bound.files[0].1,blkit_core::inference::Selection::Reply{peer:"details",activation:27,index:1}));
     "##,
     );
 }

@@ -143,3 +143,18 @@ and investigate before retrying. Token rotation on the same origin is supported.
 
 Cancelling a process cannot undo a request that reached a provider. Submitting
 a new instance creates a new operation with a different key.
+
+## Deploy a process that produces private reports
+
+A worker that creates an AI report needs permission to create, read and
+delete objects under `blkit/generated/`. Keep upstream uploads read-only for
+that worker. Start the worker before opening admissions and confirm that its
+storage probe succeeds. Workers that only read uploads need no extra grants.
+
+Rehearse a restart between the producing task and the task that reads the
+report. Restore the database and both private object prefixes together in an
+isolated environment. Check that the next task reads the same report. Before removing a suspected orphan, stop admissions and writers, wait for
+pending commits to settle, and compare the object's ID with every saved
+checkpoint and retained backup. Preserve any object whose status is
+uncertain. Keep sensitive business fields out of public results even when
+the original document stays private.

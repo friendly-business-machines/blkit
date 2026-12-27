@@ -1,5 +1,40 @@
 //! Project-local process examples, excluded from deployment generation.
 mod literal;
+pub(crate) fn wire_literal(program: &Program, ty: &Type, value: &Value) -> Option<Value> {
+    Literal::typed(program, false, ty, value).map(Literal::wire)
+}
+fn uploads(
+    p: &mut Parser<'_>,
+    root: &Path,
+    path: &Path,
+    peer: &str,
+) -> ResultOf<Vec<protocol::Upload>> {
+    let mut files = Vec::new();
+    let mut bytes = 0;
+    while p.eat("attach") {
+        let span = p.span();
+        p.expect(peer)?;
+        let relative = p.string()?;
+        let content = crate::fixtures::file_contents(Some(root), path, &relative, span.clone())?;
+        bytes += content.len();
+        if files.len() >= blkit_core::inference::MAX_FILES
+            || bytes > blkit_core::inference::MAX_FILE_BYTES
+        {
+            return Err(CompilerError::located("fixture file limits exceeded", span));
+        }
+        p.expect("as")?;
+        let media = p.string()?;
+        if !blkit_core::inference::valid_media(&media, &content) {
+            return Err(CompilerError::located(
+                "invalid file content or media type",
+                span,
+            ));
+        }
+        p.expect(";")?;
+        files.push(protocol::Upload { media, content });
+    }
+    Ok(files)
+}
 mod protocol;
 use crate::{
     CompilerError, Program, Type,
@@ -264,11 +299,11 @@ fn parse_case(
         .find(|x| x.name == process)
         .and_then(|x| x.source_graph.as_ref())
         .ok_or_else(|| CompilerError::located("unknown process", target.clone()))?;
-    let start = graph
+    let (start_name, start) = graph
         .flows
         .iter()
         .find_map(|(name, _)| match peer(program, graph, name)? {
-            PeerKind::Start { outputs } => Some(outputs),
+            PeerKind::Start { outputs } => Some((name, outputs)),
             _ => None,
         })
         .ok_or_else(|| CompilerError::located("missing start event", target))?;
@@ -287,6 +322,7 @@ fn parse_case(
     };
     p.expect("input")?;
     let input = object(p, program, start, "input", true)?;
+    let files = uploads(p, root, path, start_name)?;
     let mut replies = Vec::new();
     let mut steps = Vec::new();
     while p.eat("reply") {
@@ -303,6 +339,7 @@ fn parse_case(
         steps.push(Reply {
             peer: name.to_owned(),
             value,
+            files: uploads(p, root, path, name)?,
         });
     }
     let outcome_line = p.line(p.span().start);
@@ -319,10 +356,10 @@ fn parse_case(
         if !program
             .peer_nodes
             .iter()
-            .any(|n| n.name == name && matches!(n.kind, PeerKind::Http(_)))
+            .any(|n| n.name == name && matches!(n.kind, PeerKind::Http(_) | PeerKind::Ai(_)))
         {
             return Err(CompilerError::located(
-                "expected an http_request in this scope",
+                "expected an http_request or ai_task in this scope",
                 span,
             ));
         }
@@ -343,6 +380,7 @@ fn parse_case(
         process: process.to_owned(),
         fixtures,
         input,
+        files,
         replies: steps,
     };
     Ok(TestCase {
@@ -464,6 +502,80 @@ test approves { process approval; input {} reply review {approved:true} expect c
         );
         write(root.path(), "orders.bl", APPROVAL);
         root
+    }
+    #[test]
+    fn unused_inference_fixtures_are_valid_in_a_non_ai_runner() {
+        let dir = project();
+        let path = dir.path();
+        let source = include_str!("../../../examples/document_analysis.bl")
+            .split_once("process check_document")
+            .unwrap()
+            .0;
+        write(path, "analysis.bl", source);
+        write(
+            path,
+            "a.mock.bl",
+            r#"namespace documents; version "1"; mock analyse_document { when {criteria:"ok"} refusal; }"#,
+        );
+        let temp = tempfile::Builder::new()
+            .prefix("offline")
+            .tempdir()
+            .unwrap();
+        Project::load(path)
+            .unwrap()
+            .write_mock_runner(temp.path())
+            .unwrap();
+        let manifest = fs::read_to_string(temp.path().join(".blkit/Cargo.toml")).unwrap();
+        let fixtures = fs::read_to_string(temp.path().join("fixtures.json")).unwrap();
+        assert!(manifest.contains("mock-inference") || fixtures == "[]");
+    }
+    #[test]
+    fn ai_fixture_files_and_typed_results_are_checked_before_running() {
+        let dir = project();
+        let path = dir.path();
+        write(
+            path,
+            "analysis.bl",
+            include_str!("../../../examples/document_analysis.bl"),
+        );
+        let file = r#"namespace documents; version "1";
+test checks {process check_document; use_mock "one.mock.bl";
+ input {criteria:"check"} attach received "doc.txt" as "text/plain";
+ expect completed {review:false,explanation:"ok"}; expect calls analyse_document 1;}"#;
+        let mock = r#"namespace documents; version "1";
+mock analyse_document {when {criteria:"check",document:file("doc.txt")}
+respond {result:{review:false,explanation:"ok"}} refusal; timeout; failure; uncertain; respond {raw:"invalid"}}"#;
+        write(path, "t/doc.txt", "private");
+        write(path, "t/check.test.bl", file);
+        write(path, "t/one.mock.bl", mock);
+        let app = Project::load(path).unwrap();
+        assert_eq!(app.test_cases().unwrap().len(), 1);
+        let other = tempfile::tempdir().unwrap();
+        write(other.path(), "private", "secret");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(other.path().join("private"), path.join("t/out")).unwrap();
+        for source in [
+            mock.replace("review:false", "review:42"),
+            mock.replace("criteria:\"check\"", "criteria:true"),
+            mock.replace("doc.txt", "out"),
+            mock.replace("doc.txt", "../../outside"),
+            format!("{mock} mock analyse_document {{when {{criteria:\"check\"}} timeout;}}"),
+        ] {
+            write(path, "t/one.mock.bl", &source);
+            let Err(e) = app.test_cases() else {
+                panic!("accepted bad mock")
+            };
+            assert!(!e.to_string().contains("secret"));
+        }
+        write(path, "t/one.mock.bl", mock);
+        for source in [
+            file.replace("doc.txt", "out"),
+            file.replace("attach received", "attach other"),
+            file.replace("doc.txt", "/tmp/other"),
+        ] {
+            write(path, "t/check.test.bl", &source);
+            assert!(app.test_cases().is_err());
+        }
     }
     #[test]
     fn approval_and_shipping_guides_resolve_together() {

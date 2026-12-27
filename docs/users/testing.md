@@ -192,3 +192,10 @@ and all selected cases passed. Any failed case, empty suite, unmatched filter,
 validation error or build failure gives a nonzero status. A passing offline run checks your
 rules against the scripted replies. Verify the provider's actual contract
 separately in a [test environment](http.md#use-a-real-service).
+
+## Test AI inference
+
+Use [the offline AI examples](ai.md) to match task inputs, attach a file to a
+case and compare a generated report byte for byte. Select each script with
+`use_mock`. A missing fixture or an exhausted sequence fails the case.
+No model installation or service account is required.

@@ -283,6 +283,11 @@ fn isolated_generated_cases_continue_after_failures_without_live_traffic() {
         .0
         .replace("Required equipment ready?", "Paperwork complete?");
     assert_eq!(onboarding.matches("Paperwork complete?").count(), 2);
+    let reply_analysis=include_str!("../../../../examples/document_analysis.bl")
+        .replace("namespace documents;","namespace replydocs;")
+        .replace("error_event manual_review",r#"input_request details {prompt "Please attach both versions."; output note: String;} error_event manual_review"#)
+        .replace("flow received -> analyse_document;","flow received -> details; flow details -> analyse_document;")
+        .replace("received.attachments[0]","details.attachments[1]");
     let shipping = include_str!("../../../../examples/shipping_quote.bl")
         .replace("retry_delay \"1s\"", "retry_delay \"10ms\"")
         .replace("process quote_parcel", "xor_split gate {} error_event too_light {} process quote_parcel")
@@ -297,6 +302,56 @@ fn isolated_generated_cases_continue_after_failures_without_live_traffic() {
                 include_str!("../../../../examples/input_request.bl"),
             ),
             ("orders.bl", PURE),
+            (
+                "analysis.bl",
+                include_str!("../../../../examples/document_analysis.bl"),
+            ),
+            ("tests/text.txt", "private-document"),
+            ("tests/first.txt", "ignored"),
+            ("reply_docs.bl", &reply_analysis),
+            (
+                "tests/alternate.mock.bl",
+                r#"namespace documents; version "1"; mock analyse_document { when {criteria:"ok"} respond {result:{review:true,explanation:"needs review"}} }"#,
+            ),
+            (
+                "tests/attached.mock.bl",
+                r#"namespace replydocs; version "1"; mock analyse_document { when {document:file("text.txt")} respond {result:{review:true,explanation:"second"}} }"#,
+            ),
+            (
+                "tests/attached.test.bl",
+                r#"namespace replydocs; version "1";
+test second_reply_file {
+    process check_document;
+    use_mock "attached.mock.bl";
+    input {criteria:"ok"}
+    reply details {note:"updated"}
+    attach details "first.txt" as "text/plain";
+    attach details "text.txt" as "text/plain";
+    expect completed {review:true,explanation:"second"};
+    expect calls analyse_document 1;
+}"#,
+            ),
+            (
+                "tests/analysis.mock.bl",
+                r#"namespace documents; version "1";
+mock analyse_document { when {criteria:"ok",document:file("text.txt")} respond {result:{review:false,explanation:"ok"}} }
+mock analyse_document { when {criteria:"invalid"} respond {raw:"not json"} }
+mock analyse_document { when {criteria:"refuse"} refusal; }
+mock analyse_document { when {criteria:"late"} uncertain; }
+"#,
+            ),
+            (
+                "tests/analysis.test.bl",
+                r#"namespace documents;version "1";
+test first_analysis {process check_document;use_mock "analysis.mock.bl";input {criteria:"ok"} attach received "text.txt" as "text/plain"; expect completed {review:false,explanation:"ok"}; expect calls analyse_document 1;}
+test isolated_analysis {process check_document;use_mock "alternate.mock.bl";input {criteria:"ok"} attach received "text.txt" as "text/plain"; expect completed {review:true,explanation:"needs review"}; expect calls analyse_document 1;}
+test refused {process check_document;use_mock "analysis.mock.bl";input {criteria:"refuse"} attach received "text.txt" as "text/plain";expect business_error manual_review;expect calls analyse_document 1;}
+test invalid_analysis {process check_document;use_mock "analysis.mock.bl";input {criteria:"invalid"} attach received "text.txt" as "text/plain";expect business_error manual_review;expect calls analyse_document 1;}
+test uncertain {process check_document;use_mock "analysis.mock.bl";input {criteria:"late"} attach received "text.txt" as "text/plain";expect business_error manual_review;expect calls analyse_document 1;}
+test missing_upload {process check_document;input {criteria:"ok"} expect business_error manual_review;expect calls analyse_document 0;}
+test unexpected_ai {process check_document;input {criteria:"ok"} attach received "text.txt" as "text/plain";expect business_error manual_review;}
+"#,
+            ),
             ("onboarding.bl", &onboarding),
             ("shipping.bl", &shipping),
             ("parent.bl", PARENT),
@@ -342,6 +397,8 @@ exec "$PYTHON" "$DRIVER" --nested "$@"
         .env("CARGO_NET_OFFLINE", "true")
         .env("CARGO_TARGET_DIR", test_cargo::target())
         .env("TMPDIR", &scratch)
+        .env("BLKIT_AI_ANALYSIS_SERVICE_BASE_URL", &origin)
+        .env("BLKIT_AI_ANALYSIS_SERVICE_API_KEY_FILE", root.join("token"))
         .env("BLKIT_HTTP_ALLOWED_ORIGINS", &origin)
         .env("BLKIT_HTTP_CARRIER_ORIGIN", &origin)
         .env("BLKIT_HTTP_CARRIER_BASE_URL", &origin)
@@ -364,8 +421,16 @@ FAIL duplicate_request
 FAIL never_consumed
 FAIL stalled
 PASS after_stall
+PASS first_analysis
+PASS isolated_analysis
+PASS refused
+PASS invalid_analysis
+PASS uncertain
+PASS missing_upload
+FAIL unexpected_ai
 FAIL unused
 PASS approved
+PASS second_reply_file
 PASS it_first
 PASS hr_first
 FAIL wrong_peer
@@ -382,7 +447,7 @@ PASS nested_calls
 PASS nested_error
 PASS reply_during_send
 PASS retry_again
-17 passed, 12 failed, 29 selected\n",
+24 passed, 13 failed, 37 selected\n",
         "{stderr}"
     );
     for (name, details) in [
@@ -408,6 +473,7 @@ PASS retry_again
         ),
         ("wrong_event", &["terminal"]),
         ("no_selection", &["mock"]),
+        ("unexpected_ai", &["mock"]),
         ("overlap", &["ambiguous"]),
         ("short_sequence", &["exhausted"]),
     ] {

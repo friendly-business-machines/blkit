@@ -1,10 +1,19 @@
 use blkit_core::{
     outbound::{mock::Mock, with_mock},
+    attachment_store::AttachmentStore,
     runtime::{Engine, LocalStore, Registry},
 };
 use std::{fs, path::Path, sync::Arc, time::Duration};
 
 type Error = Box<dyn std::error::Error>;
+
+async fn upload(store:&AttachmentStore,id:&str,request:Option<&str>,files:&[Upload])->Result<Vec<blkit_core::Attachment>,Error>{
+    let mut attachments=Vec::new();
+    for (ordinal,file) in files.iter().enumerate(){
+        attachments.push(store.stage_fixture(id,request,ordinal as i64,&file.media,&file.content).await?);
+    }
+    Ok(attachments)
+}
 
 // The parent bounds the entire subprocess, including engine startup and shutdown.
 #[tokio::main(worker_threads = 2)]
@@ -13,13 +22,16 @@ async fn main() -> Result<(), Error> {
     let mock = Arc::new(Mock::new(&script.fixtures)?);
     let definitions = with_mock(PROJECT_CRATE::named_graph_definitions(), mock.clone());
     let store = LocalStore::open(Path::new("case.db")).await?;
+    let attachments=AttachmentStore::local(Path::new("case.db"),Some(Path::new("attachments"))).await?;
+    MOCK_AI
     let engine = Engine::new(Registry::new(definitions)?, store, 32)?;
+    let start=upload(&attachments,"case",None,&script.files).await?;
     let id = engine
-        .start(
+        .start_with_attachments("case".to_string(),
             &script.namespace,
             &script.version,
             &script.process,
-            script.input,
+            script.input,&start,
         )
         .await?;
     let mut progress = Progress {
@@ -75,7 +87,8 @@ async fn main() -> Result<(), Error> {
             match ids.as_slice() {
                 [] => {}
                 [key] => {
-                    if engine.respond(&id, key, reply.value.clone()).await.is_err() {
+                    let files=upload(&attachments,&id,Some(key),&reply.files).await?;
+                    if engine.respond_with_attachments(&id, key, reply.value.clone(),&files).await.is_err() {
                         break Observation::Rejected;
                     }
                     submitted = Some(key.clone());

@@ -1,0 +1,30 @@
+namespace documents;
+version "1";
+
+Analysis = {review: Bool, explanation: String};
+ai_service analysis_service {}
+start_event received { output criteria: String; }
+
+ai_task analyse_document {
+  service analysis_service;
+  input criteria: String;
+  input document: Attachment;
+  prompt "Check the document against the supplied criteria and explain whether it meets them.";
+  timeout "45s";
+  output analysis: Analysis;
+  output report: Attachment from analysis.explanation as markdown;
+}
+
+end_event analysed { input result: Analysis; }
+error_event manual_review {}
+
+process check_document {
+  flow received -> analyse_document;
+  bind received.criteria -> analyse_document.criteria;
+  bind received.attachments[0] -> analyse_document.document;
+  flow analyse_document -> analysed;
+  bind analyse_document.analysis -> analysed.result;
+  flow analyse_document -> manual_review on ai_failure;
+  flow analyse_document -> manual_review on ai_refusal;
+  flow analyse_document -> manual_review on ai_uncertain;
+}
