@@ -2803,6 +2803,8 @@ fn project_requires_at_least_one_discovered_source() {
 #[path = "support/user_guides.rs"]
 mod user_guides;
 
+#[path = "support/inference.rs"]
+mod inference;
 #[path = "support/outbound_http.rs"]
 mod outbound_http;
 #[path = "support/process_cases.rs"]

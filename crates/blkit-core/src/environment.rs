@@ -37,6 +37,11 @@ impl Environment {
         self.0.contains_key(&setting_key(name.into()))
     }
 
+    #[cfg(feature = "inference-worker")]
+    pub(crate) fn names(&self) -> impl Iterator<Item = &str> {
+        self.0.keys().filter_map(|name| name.to_str())
+    }
+
     pub(crate) fn get(&self, name: &str) -> Result<Option<&str>, ()> {
         self.0
             .get(&setting_key(name.into()))

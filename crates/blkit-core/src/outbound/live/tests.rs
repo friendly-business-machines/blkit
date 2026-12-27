@@ -3,9 +3,7 @@ use crate::outbound::Request;
 use rustls::pki_types::{CertificateDer, pem::PemObject};
 use std::{path::PathBuf, time::Duration};
 
-#[path = "../../../tests/fixtures/https.rs"]
-mod https;
-use https::Provider;
+use crate::transport::https::Provider;
 
 const BEARER: Service = Service {
     name: "carrier",

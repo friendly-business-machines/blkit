@@ -41,10 +41,10 @@ impl Binding {
     }
 }
 
-type ServiceKey = (&'static str, &'static str, &'static str);
+pub(super) type ServiceKey = (&'static str, &'static str, &'static str);
 
 impl Contract {
-    fn key(&self) -> ServiceKey {
+    pub(super) fn key(&self) -> ServiceKey {
         (self.namespace, self.version, self.service)
     }
 }
@@ -136,6 +136,19 @@ impl std::io::Write for Limit {
         Ok(())
     }
 }
+impl Binding {
+    pub(super) fn check_files(&self, files: &[File]) -> Result<(), Reason> {
+        if files.len() > self.max_files.min(MAX_FILES) {
+            return Err(Reason::InvalidInput);
+        }
+        let size = files.iter().map(|file| file.bytes.len()).sum::<usize>();
+        if size > self.max_file_bytes.min(MAX_FILE_BYTES) {
+            return Err(Reason::RequestLimit);
+        }
+        Ok(())
+    }
+}
+
 impl Request {
     pub fn new(
         contract: &Contract,
@@ -148,14 +161,10 @@ impl Request {
             || contract.prompt.trim().is_empty()
             || contract.timeout.is_zero()
             || contract.reads_files == files.is_empty()
-            || files.len() > binding.max_files.min(MAX_FILES)
         {
             return Err(Reason::InvalidInput);
         }
-        let size = files.iter().map(|file| file.bytes.len()).sum::<usize>();
-        if size > binding.max_file_bytes.min(MAX_FILE_BYTES) {
-            return Err(Reason::RequestLimit);
-        }
+        binding.check_files(&files)?;
         // Account for escaped strings, metadata and inline base64 without allocating encoded files.
         // Each provider also checks its final protocol body before transmission.
         let mut limit = Limit(binding.max_request.min(MAX_REQUEST));
@@ -280,17 +289,51 @@ impl Registry {
     }
 }
 
-/// The offline foundation has no installed live backend. Resolve the entire
-/// inventory before starting a worker so it cannot claim unserviceable work.
+/// Load just the verification service from one supplied file. No process
+/// settings are overlaid and no credentials are opened for another backend.
+///
+/// # Errors
+/// Returns an error if the file cannot be read, the backend does not match,
+/// the service or credentials are invalid, or trust or client setup fails.
 #[cfg(feature = "inference-worker")]
-pub fn live(definitions: &[crate::compiled_graph::Executable]) -> Result<Registry, String> {
-    let registry = Registry::default();
-    for graph in definitions {
-        for contract in graph.scope.contracts() {
-            registry.resolve(&contract)?;
-        }
+pub fn isolated(backend: &str, file: &std::path::Path) -> Result<Arc<dyn Adapter>, String> {
+    let env =
+        crate::environment::Environment::load(Some(file), std::iter::empty::<(&str, &str)>())?;
+    if env.get("BLKIT_AI_VERIFY_BACKEND").ok().flatten() != Some(backend) {
+        return Err("missing or mismatched verification backend".into());
     }
-    Ok(registry)
+    let key = ("verification", "1", "verify");
+    super::live::services([key], &env)?
+        .services
+        .remove(&key)
+        .ok_or_else(|| "missing verification service".into())
+}
+
+/// Resolve only the services in the generated worker's inventory.
+///
+/// # Errors
+/// Returns an error if the settings file cannot be read, required bindings
+/// or credentials are invalid, or trust or client setup fails.
+#[cfg(feature = "inference-worker")]
+pub fn live(
+    definitions: &[crate::compiled_graph::Executable],
+    env_file: Option<&std::path::Path>,
+) -> Result<Registry, String> {
+    let env = crate::environment::Environment::load(env_file, std::env::vars_os())?;
+    super::live::registry(definitions, &env)
+}
+
+/// Use the same immutable settings snapshot as the remote worker.
+///
+/// # Errors
+/// Returns an error for missing or invalid bindings or credentials, or
+/// if trust or client setup fails.
+#[cfg(all(feature = "inference-worker", feature = "remote-persistence"))]
+pub fn remote(
+    definitions: &[crate::compiled_graph::Executable],
+    config: &crate::postgres_config::EffectivePostgresConfig,
+) -> Result<Registry, String> {
+    super::live::registry(definitions, &config.values)
 }
 
 #[cfg(all(

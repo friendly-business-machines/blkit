@@ -35,14 +35,29 @@ pub struct Exchange {
 
 impl Provider {
     pub async fn start() -> Self {
+        Self::with_identity(
+            include_bytes!("postgres-tls/server.pem"),
+            include_bytes!("postgres-tls/server.key"),
+        )
+        .await
+    }
+
+    #[allow(dead_code)]
+    pub async fn inference() -> Self {
+        Self::with_identity(
+            include_bytes!("inference-tls/server.pem"),
+            include_bytes!("inference-tls/server.key"),
+        )
+        .await
+    }
+    async fn with_identity(cert: &[u8], key: &[u8]) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let origin = format!(
             "https://localhost:{}",
             listener.local_addr().unwrap().port()
         );
-        let cert =
-            CertificateDer::from_pem_slice(include_bytes!("postgres-tls/server.pem")).unwrap();
-        let key = PrivateKeyDer::from_pem_slice(include_bytes!("postgres-tls/server.key")).unwrap();
+        let cert = CertificateDer::from_pem_slice(cert).unwrap();
+        let key = PrivateKeyDer::from_pem_slice(key).unwrap();
         let config = ServerConfig::builder_with_provider(ring::default_provider().into())
             .with_safe_default_protocol_versions()
             .unwrap()

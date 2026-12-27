@@ -22,7 +22,11 @@ mod compiled_scope;
 pub mod dictionary;
 #[cfg(feature = "remote-persistence")]
 pub mod distributed;
-#[cfg(any(feature = "remote-persistence", feature = "outbound-http"))]
+#[cfg(any(
+    feature = "remote-persistence",
+    feature = "outbound-http",
+    feature = "inference-worker"
+))]
 mod environment;
 pub mod evaluation;
 pub mod inference;
@@ -57,6 +61,8 @@ pub mod runtime;
 ))]
 pub mod server;
 mod store;
+#[cfg(any(feature = "inference-worker", feature = "outbound-http"))]
+mod transport;
 pub use store::Attachment;
 pub mod string_ops;
 pub mod table;

@@ -823,9 +823,9 @@ fn write_generated(path: PathBuf, contents: impl AsRef<[u8]>) -> std::io::Result
 const AI_COMBINED: &str = r#"let definitions=ai.with_reader(blkit_core::attachment_reader::AttachmentReader::remote(worker_store.clone(),_worker_attachments)).install(definitions).await.map_err(|_| ExecutableError::operation(ExecutableOperation::Worker))?;"#;
 const AI_SPLIT: &str = r#"let definitions=ai.with_reader(blkit_core::attachment_reader::AttachmentReader::remote(store.clone(),_attachments)).install(definitions).await.map_err(|_| ExecutableError::operation(ExecutableOperation::Worker))?;"#;
 const AI_LOCAL: &str = r#"let definitions=ai.with_reader(blkit_core::attachment_reader::AttachmentReader::local(store.clone(),attachments.clone())).install(definitions).await.map_err(|_|"invalid AI file storage")?;"#;
-const REMOTE_AI: &str = r#"let ai = blkit_core::inference::worker::live(&definitions)
+const REMOTE_AI: &str = r#"let ai = blkit_core::inference::worker::remote(&definitions,&config)
         .map_err(|_| ExecutableError::operation(ExecutableOperation::Worker))?;"#;
-const LOCAL_AI: &str = r#"let ai = blkit_core::inference::worker::live(&definitions)
+const LOCAL_AI: &str = r#"let ai = blkit_core::inference::worker::live(&definitions,env_file)
         .map_err(|error| { eprintln!("{error}"); "invalid AI service configuration" })?;"#;
 const REMOTE_HTTP: &str = r#"let definitions = blkit_core::outbound::with_remote_config(definitions, &config)
         .map_err(|error| { eprintln!("{error}"); ExecutableError::operation(ExecutableOperation::Worker) })?;"#;

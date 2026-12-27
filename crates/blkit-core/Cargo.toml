@@ -8,6 +8,7 @@ workspace = true
 
 [dependencies]
 async-stream = { version = "0.3", optional = true }
+base64 = { version = "0.22", optional = true }
 axum = { version = "0.8", optional = true, features = ["multipart"] }
 chrono = { version = "0.4", features = ["serde"] }
 chrono-tz = "0.10"
@@ -81,10 +82,15 @@ attachment-local = ["dep:object_store", "object_store/fs", "dep:tokio", "dep:uui
 attachment-cloud = ["dep:object_store", "object_store/aws", "object_store/gcp", "object_store/azure", "dep:tokio", "dep:uuid", "dep:futures-util"]
 api-server = ["dep:axum", "dep:async-stream", "dep:tracing"]
 worker = ["dep:tokio", "dep:uuid", "dep:sha2"]
-inference-worker = ["worker"]
+inference-worker = ["worker", "dep:reqwest", "dep:rustls", "dep:rustls-native-certs", "dep:dotenv-ng", "dep:mime", "dep:base64"]
 mock-inference = ["mock-http"]
 mock-http = ["worker"]
 outbound-http = ["worker", "dep:reqwest", "dep:rustls", "dep:rustls-native-certs", "dep:dotenv-ng", "dep:mime"]
 local-persistence = ["dep:turso", "dep:tokio"]
 remote-persistence = ["dep:deadpool-postgres", "dep:tokio-postgres", "dep:tokio", "dep:tracing", "dep:uuid", "dep:tokio-postgres-rustls", "dep:rustls", "dep:rustls-native-certs", "dep:dotenv-ng"]
 logging = ["dep:http", "dep:tracing", "dep:tracing-subscriber", "dep:opentelemetry-otlp", "dep:opentelemetry_sdk", "dep:opentelemetry-appender-tracing"]
+
+[[example]]
+name = "verify-inference"
+required-features = ["inference-worker"]
+test = true

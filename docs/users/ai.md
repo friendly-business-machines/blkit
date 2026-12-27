@@ -270,6 +270,9 @@ fixture match. Restore the file before continuing.
   can combine HTTP and inference fixtures. Keep real customer data out
   of your examples.
 
+For deployment, [choose a provider](providers.md) and configure each service
+on the worker. The settings are independent of your process definition.
+
 See [process testing](testing.md) for case selection and
 [operations](operate.md#deploy-a-process-that-produces-private-reports)
 for report storage and backups.

@@ -1,4 +1,6 @@
 //! Typed inference boundary shared by direct consumers and durable workers.
+#[cfg(feature = "inference-worker")]
+mod live;
 #[cfg(feature = "worker")]
 mod storage;
 #[cfg(feature = "worker")]

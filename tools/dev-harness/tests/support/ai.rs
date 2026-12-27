@@ -27,6 +27,8 @@ use testcontainers_modules::{
     testcontainers::{ImageExt, runners::AsyncRunner},
 };
 
+#[path = "../../../test-support/inference.rs"]
+mod deployment;
 #[path = "../../../../crates/blkit-core/tests/fixtures/inference.rs"]
 mod example;
 
@@ -37,16 +39,17 @@ struct Provider {
     release: tokio::sync::Notify,
 }
 
-impl Adapter for Provider {
+struct BoundProvider(Arc<Provider>, Binding);
+impl Adapter for BoundProvider {
     fn binding(&self) -> Binding {
-        Binding::new("fake", "offline", "standard")
+        self.1.clone()
     }
     fn send(&self, request: Request) -> Pin<Box<dyn Future<Output = Reply> + Send + '_>> {
         Box::pin(async move {
-            self.count.fetch_add(1, Ordering::SeqCst);
+            self.0.count.fetch_add(1, Ordering::SeqCst);
             if request.values["message"] != "commit" {
-                self.called.notify_one();
-                self.release.notified().await;
+                self.0.called.notify_one();
+                self.0.release.notified().await;
             }
             let mut reply = Reply::completed(br#"{"result":"done"}"#.to_vec());
             reply.usage = Usage {
@@ -137,13 +140,29 @@ async fn postgres_ai_takeover() {
     EXECUTE FUNCTION cut_ai_claim();
     "#).await.unwrap();
     let adapter = Arc::new(Provider::default());
-    let mut registry =
-        Registry::default().with_reader(AttachmentReader::remote(store.clone(), objects.clone()));
-    registry
-        .insert(("demo", "1", "analysis"), adapter.clone())
-        .unwrap();
     let scenarios = ["before_send", "during", "cancel", "commit"];
     let worker = async |name: &str| {
+        let mut registry = Registry::default()
+            .with_reader(AttachmentReader::remote(store.clone(), objects.clone()));
+        let source = example::graph();
+        let GraphNodeKind::Ai(call) = &source.nodes[1].kind else {
+            panic!()
+        };
+        let identity = deployment::deployment(
+            vec![example::graph()],
+            call.contract(),
+            if name == "first" {
+                "original"
+            } else {
+                "backend"
+            },
+        );
+        registry
+            .insert(
+                ("demo", "1", "analysis"),
+                Arc::new(BoundProvider(adapter.clone(), identity)),
+            )
+            .unwrap();
         let graphs = scenarios
             .iter()
             .map(|&name| {
