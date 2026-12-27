@@ -6,18 +6,11 @@ use super::{FileRef, Reason, Rendered, worker::Registry};
     any(feature = "local-persistence", feature = "remote-persistence")
 ))]
 mod objects {
+    use super::super::hex;
     use super::*;
     use object_store::{ObjectStoreExt, PutMode, path::Path};
     use sha2::{Digest, Sha256};
     use uuid::Uuid;
-    fn hex(bytes: &[u8]) -> String {
-        use std::fmt::Write;
-        let mut out = String::with_capacity(2 * bytes.len());
-        for b in bytes {
-            let _ = write!(out, "{b:02x}");
-        }
-        out
-    }
     impl FileRef {
         fn key(&self) -> Path {
             Path::from(format!(

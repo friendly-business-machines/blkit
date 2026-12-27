@@ -627,7 +627,8 @@ processes, before taking work. A local server, a combined API and worker, or
 the worker in a split deployment needs a binding for each service. A reusable
 crate contains the typed graph without a transport. An API-only package
 does not read inference settings. Use [provider settings](users/providers.md) to select
-a backend and model for each service. Mock workers ignore these settings.
+a backend and model for each service. For Azure OpenAI or Bedrock, use the
+[enterprise deployment guide](users/enterprise.md). Mock workers ignore these settings.
 
 The worker reserves each call durably before submission. Restarting or
 changing the deployment cannot cause an automatic resubmission. An unresolved

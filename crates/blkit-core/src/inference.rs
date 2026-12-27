@@ -9,6 +9,23 @@ use crate::compiled_graph::{GraphData, Producer, Task};
 use serde::{Deserialize, Serialize};
 use std::{sync::Arc, time::Duration};
 
+#[cfg(any(
+    feature = "inference-worker",
+    all(
+        feature = "worker",
+        any(feature = "attachment-local", feature = "attachment-cloud"),
+        any(feature = "local-persistence", feature = "remote-persistence")
+    )
+))]
+fn hex(bytes: &[u8]) -> String {
+    use std::fmt::Write;
+    let mut out = String::with_capacity(2 * bytes.len());
+    for b in bytes {
+        let _ = write!(out, "{b:02x}");
+    }
+    out
+}
+
 pub const MAX_FILES: usize = 8;
 pub const MAX_FILE_BYTES: usize = 8 * 1024 * 1024;
 pub const MAX_REQUEST: usize = 16 * 1024 * 1024;

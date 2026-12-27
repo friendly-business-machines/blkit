@@ -38,6 +38,9 @@ tracing-subscriber = { version = "0.3", features = ["fmt", "std"], optional = tr
 turso = { version = "=0.7.2", default-features = false, optional = true }
 unicode-segmentation = "1"
 uuid = { version = "1", features = ["v4"], optional = true }
+aws-sigv4 = { version = "1.7.2", optional = true }
+aws-credential-types = { version = "1.4.0", optional = true }
+imagesize = { version = "0.15.0", default-features = false, features = ["png", "jpeg"], optional = true }
 
 [dev-dependencies]
 tempfile = "3.27.0"
@@ -82,7 +85,7 @@ attachment-local = ["dep:object_store", "object_store/fs", "dep:tokio", "dep:uui
 attachment-cloud = ["dep:object_store", "object_store/aws", "object_store/gcp", "object_store/azure", "dep:tokio", "dep:uuid", "dep:futures-util"]
 api-server = ["dep:axum", "dep:async-stream", "dep:tracing"]
 worker = ["dep:tokio", "dep:uuid", "dep:sha2"]
-inference-worker = ["worker", "dep:reqwest", "dep:rustls", "dep:rustls-native-certs", "dep:dotenv-ng", "dep:mime", "dep:base64"]
+inference-worker = ["worker", "dep:tracing", "dep:reqwest", "dep:rustls", "dep:rustls-native-certs", "dep:dotenv-ng", "dep:mime", "dep:base64", "dep:aws-credential-types", "dep:aws-sigv4", "dep:imagesize"]
 mock-inference = ["mock-http"]
 mock-http = ["worker"]
 outbound-http = ["worker", "dep:reqwest", "dep:rustls", "dep:rustls-native-certs", "dep:dotenv-ng", "dep:mime"]

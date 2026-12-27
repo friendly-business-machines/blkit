@@ -1,13 +1,11 @@
 //! Live inference configuration. Bind credentials only after destination validation.
-use super::worker::{Adapter, Binding, Reason, Registry, Reply, Request, ServiceKey};
+use super::worker::{
+    Adapter, Binding, CloudIdentity, Reason, Registry, Reply, Request, ServiceKey,
+};
 use crate::environment::Environment;
 use crate::transport::canonical_origin;
 use reqwest::header::{AUTHORIZATION, HeaderMap, HeaderValue};
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    io::Read,
-    path::PathBuf,
-};
+use std::{collections::BTreeMap, io::Read, path::PathBuf};
 use std::{future::Future, pin::Pin, sync::Arc};
 
 const ALLOWED: &str = "BLKIT_AI_ALLOWED_ORIGINS";
@@ -23,11 +21,13 @@ enum Protocol {
     Messages,
     Gemini,
     Grok,
+    Converse,
 }
 
 struct Endpoint {
     binding: Binding,
     headers: HeaderMap,
+    cloud: Option<(CloudIdentity, CredentialFile)>,
     protocol: Protocol,
     images: bool,
     pdf: bool,
@@ -68,13 +68,32 @@ impl<'a> Settings<'a> {
             .ok_or_else(|| format!("{}_{} is required", self.prefix, name))
     }
 
+    fn media(&mut self, protocol: Protocol) -> Result<(bool, bool), String> {
+        let (mut images, mut pdf) = (false, false);
+        if let Some(media) = self.fields.remove("MEDIA") {
+            for kind in media.split(',') {
+                match kind {
+                    "images" if !images => images = true,
+                    "pdf" if !pdf && !matches!(protocol, Protocol::Grok | Protocol::Chat) => {
+                        pdf = true
+                    }
+                    _ => return Err("unsupported AI media setting".into()),
+                }
+            }
+        }
+        Ok((images, pdf))
+    }
+
     fn resolve(
         mut self,
         allowed: &[String],
-        keys: &mut BTreeSet<PathBuf>,
+        credential: CredentialFile,
     ) -> Result<Endpoint, String> {
         let backend = self.required("BACKEND")?;
         let model = self.required("MODEL")?;
+        if matches!(backend, "azure_openai" | "bedrock") {
+            return self.cloud(backend, model, allowed, credential);
+        }
         if model.len() > 256
             || !model.starts_with(|c: char| c.is_ascii_alphanumeric())
             || !model
@@ -115,32 +134,19 @@ impl<'a> Settings<'a> {
             ("xai", XAI) => (Protocol::Grok, "/v1/responses".to_owned(), "bearer"),
             _ => return Err("invalid AI backend or destination".into()),
         };
-        let (mut images, mut pdf) = (false, false);
-        if let Some(media) = self.fields.remove("MEDIA") {
-            for kind in media.split(',') {
-                match kind {
-                    "images" if !images => images = true,
-                    "pdf" if !pdf && !matches!(protocol, Protocol::Grok | Protocol::Chat) => {
-                        pdf = true
-                    }
-                    _ => return Err("unsupported AI media setting".into()),
-                }
-            }
-        }
-        let key = if auth == "none" {
-            None
-        } else {
+        let (images, pdf) = self.media(protocol)?;
+        if auth != "none" {
             if canonical_origin(self.required("KEY_ORIGIN")?).as_ref() != Some(&base) {
                 return Err("invalid AI credential binding".into());
             }
-            Some(self.required("KEY_FILE")?)
-        };
+            self.required("KEY_FILE")?;
+        }
         if !self.fields.is_empty() {
             return Err(format!("unsupported setting for {}", self.prefix));
         }
         let mut headers = HeaderMap::new();
-        if let Some(key) = key {
-            let token = secret(key, keys)?;
+        if auth != "none" {
+            let token = secret(&credential)?;
             let (name, value) = if auth == "bearer" {
                 (AUTHORIZATION, format!("Bearer {token}"))
             } else {
@@ -158,20 +164,62 @@ impl<'a> Settings<'a> {
             binding,
             protocol,
             headers,
+            cloud: None,
             images,
             pdf,
         })
     }
 }
 
-fn secret(path: &str, keys: &mut BTreeSet<PathBuf>) -> Result<String, String> {
-    const INVALID: &str = "invalid AI credential file";
-    let path = std::fs::canonicalize(path).map_err(|_| INVALID)?;
-    if !path.is_file() || !keys.insert(path.clone()) {
-        return Err(INVALID.into());
+// A rotated mount can change its destination after startup. Compare the
+// opened snapshot to the other active bindings before reading any bytes.
+#[derive(Clone)]
+struct CredentialFile {
+    service: ServiceKey,
+    paths: Arc<BTreeMap<ServiceKey, PathBuf>>,
+}
+
+impl CredentialFile {
+    fn open(&self) -> std::io::Result<std::fs::File> {
+        use std::io::ErrorKind;
+        let path = self
+            .paths
+            .get(&self.service)
+            .ok_or(ErrorKind::NotFound)?
+            .canonicalize()?;
+        if !path.is_file() {
+            return Err(ErrorKind::InvalidInput.into());
+        }
+        let file = std::fs::File::open(&path)?;
+        let metadata = file.metadata()?;
+        if !metadata.is_file() {
+            return Err(ErrorKind::InvalidInput.into());
+        }
+        for (service, other) in self.paths.iter() {
+            if *service == self.service {
+                continue;
+            }
+            #[cfg(unix)]
+            let same = {
+                use std::os::unix::fs::MetadataExt;
+                let peer = other.metadata()?;
+                (metadata.dev(), metadata.ino()) == (peer.dev(), peer.ino())
+            };
+            #[cfg(not(unix))]
+            let same = other.canonicalize()? == path;
+            if same {
+                return Err(ErrorKind::InvalidInput.into());
+            }
+        }
+        Ok(file)
     }
+}
+
+fn secret(credential: &CredentialFile) -> Result<String, String> {
+    const INVALID: &str = "invalid AI credential file";
     let mut text = String::new();
-    std::fs::File::open(path)
+    credential
+        .open()
         .and_then(|f| f.take(16387).read_to_string(&mut text))
         .map_err(|_| INVALID)?;
     let token = text
@@ -245,13 +293,31 @@ fn configure(
             .fields
             .insert(field, value);
     }
-    let mut keys = BTreeSet::new();
+    let paths = Arc::new(
+        services
+            .iter()
+            .filter_map(|(key, settings)| {
+                let path = settings
+                    .fields
+                    .get("KEY_FILE")
+                    .or_else(|| settings.fields.get("CREDENTIALS_FILE"))?;
+                Some((*key, PathBuf::from(path)))
+            })
+            .collect::<BTreeMap<_, _>>(),
+    );
     services
         .into_iter()
-        .map(|(key, settings)| Ok((key, settings.resolve(&allowed, &mut keys)?)))
+        .map(|(key, settings)| {
+            let credential = CredentialFile {
+                service: key,
+                paths: paths.clone(),
+            };
+            Ok((key, settings.resolve(&allowed, credential)?))
+        })
         .collect()
 }
 
+mod cloud;
 mod decode;
 mod encode;
 #[cfg(test)]
@@ -296,6 +362,9 @@ struct Live {
 impl Adapter for Live {
     fn binding(&self) -> Binding {
         self.endpoint.binding.clone()
+    }
+    fn cloud_identity(&self) -> Option<&CloudIdentity> {
+        self.endpoint.cloud.as_ref().map(|(identity, _)| identity)
     }
     fn send(&self, request: Request) -> Pin<Box<dyn Future<Output = Reply> + Send + '_>> {
         Box::pin(async move {

@@ -11,14 +11,11 @@ impl Endpoint {
             return Err(Reason::InvalidInput);
         }
         let schema: Value = serde_json::from_str(req.schema).map_err(|_| Reason::InvalidInput)?;
-        if schema["type"] != "object"
-            || !self
-                .protocol
-                .supports(&schema, 1, &mut SchemaSize::default())
-        {
+        if schema["type"] != "object" || !self.supports(&schema, 1, &mut SchemaSize::default()) {
             return Err(Reason::InvalidInput);
         }
         let mut parts = vec![self.protocol.text(req.values.to_string())];
+        let mut documents = 0;
         for (index, file) in req.files.into_iter().enumerate() {
             let mime = file.media.as_str();
             if !valid_media(mime, &file.bytes) {
@@ -33,6 +30,23 @@ impl Endpoint {
             if (pdf && !self.pdf) || (!pdf && !self.images) {
                 return Err(Reason::UnsupportedMedia);
             }
+            if self.protocol == Protocol::Converse {
+                if pdf {
+                    documents += 1;
+                    if documents > 5 || file.bytes.len() > 4_500_000 {
+                        return Err(Reason::RequestLimit);
+                    }
+                } else {
+                    if file.bytes.len() > 3_750_000 {
+                        return Err(Reason::RequestLimit);
+                    }
+                    let size =
+                        imagesize::blob_size(&file.bytes).map_err(|_| Reason::UnsupportedMedia)?;
+                    if !(1..=8000).contains(&size.width) || !(1..=8000).contains(&size.height) {
+                        return Err(Reason::UnsupportedMedia);
+                    }
+                }
+            }
             // A preceding port label associates each inline document with its binding.
             parts.push(self.protocol.text(json!({(file.port):mime}).to_string()));
             let data = STANDARD.encode(file.bytes);
@@ -42,6 +56,18 @@ impl Endpoint {
         let tokens = req.max_tokens;
         let prompt = req.prompt;
         let body = match self.protocol {
+            Protocol::Converse => {
+                let mut body = json!({
+                    "system":[{"text":prompt}],
+                    "messages":[{"role":"user"}],
+                    "inferenceConfig":{"maxTokens":tokens},
+                    "outputConfig":{"textFormat":{"type":"json_schema","structure":{
+                        "jsonSchema":{"name":"answer","schema":req.schema}
+                    }}}
+                });
+                body["messages"][0]["content"] = Value::Array(parts);
+                body
+            }
             Protocol::Responses | Protocol::Grok => {
                 let mut body = json!({"model":model,"store":false,"max_output_tokens":tokens,
                     "text":{"format":{"type":"json_schema","name":"answer","strict":true,"schema":schema}}});
@@ -89,6 +115,7 @@ impl Endpoint {
 
 #[derive(Default)]
 struct SchemaSize {
+    unions: usize,
     properties: usize,
     name_chars: usize,
 }
@@ -115,12 +142,18 @@ impl Protocol {
         match self {
             Self::Responses | Self::Grok => json!({"type":"input_text","text":value}),
             Self::Chat | Self::Messages => json!({"type":"text","text":value}),
-            Self::Gemini => json!({"text":value}),
+            Self::Gemini | Self::Converse => json!({"text":value}),
         }
     }
     fn binary(self, index: usize, mime: &str, data: String, pdf: bool) -> Result<Value, Reason> {
         let uri = || format!("data:{mime};base64,{data}");
         Ok(match self {
+            Self::Converse if pdf => {
+                json!({"document":{"name":format!("document {}",index+1),"format":"pdf","source":{"bytes":data}}})
+            }
+            Self::Converse => {
+                json!({"image":{"format":mime.strip_prefix("image/").ok_or(Reason::UnsupportedMedia)?,"source":{"bytes":data}}})
+            }
             Self::Responses if pdf => {
                 json!({"type":"input_file","filename":format!("file-{index}.pdf"),"file_data":uri()})
             }
@@ -133,17 +166,21 @@ impl Protocol {
             _ => return Err(Reason::UnsupportedMedia),
         })
     }
+}
 
+impl Endpoint {
     // Accept only the compiler's closed-record schema subset. Never remove a constraint.
-    fn supports(self, node: &Value, depth: usize, count: &mut SchemaSize) -> bool {
+    fn supports(&self, node: &Value, depth: usize, count: &mut SchemaSize) -> bool {
         let Some(fields) = node.as_object() else {
             return false;
         };
-        if depth > 10 {
+        if depth > 10 || (self.is_azure() && depth > 5) {
             return false;
         }
         if let Some(items) = node.get("anyOf").and_then(Value::as_array) {
-            return fields.len() == 1
+            count.unions += 1;
+            return (self.protocol != Protocol::Converse || count.unions <= 16)
+                && fields.len() == 1
                 && items.len() == 2
                 && items[1] == json!({"type":"null"})
                 && self.supports(&items[0], depth, count);
@@ -153,7 +190,8 @@ impl Protocol {
             Some("string") => {
                 fields.len() == 1
                     || (fields.len() == 2
-                        && self != Self::Gemini
+                        && self.protocol != Protocol::Gemini
+                        && !self.is_azure()
                         && node["pattern"] == r"^-?(0|[1-9][0-9]*)(\.[0-9]+)?$")
             }
             Some("array") => fields.len() == 2 && self.supports(&node["items"], depth + 1, count),
@@ -164,11 +202,12 @@ impl Protocol {
                     return false;
                 };
                 count.properties += props.len();
-                if matches!(self, Self::Responses | Self::Chat) {
+                if matches!(self.protocol, Protocol::Responses | Protocol::Chat) {
                     count.name_chars += props.keys().map(|key| key.chars().count()).sum::<usize>();
                 }
                 fields.len() == 4
                     && count.properties <= 5000
+                    && (!self.is_azure() || count.properties <= 100)
                     && count.name_chars <= 120_000
                     && node["additionalProperties"] == false
                     && props.len() == required.len()

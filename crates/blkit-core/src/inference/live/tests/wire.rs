@@ -10,8 +10,8 @@ use crate::inference::{Usage, worker::File};
 use serde_json::{Value, json};
 use std::time::Duration;
 
-const SCHEMA: &str = r#"{"type":"object","properties":{"result":{"type":"string"}},"required":["result"],"additionalProperties":false}"#;
-const RESULT: &str = r#"{"result":"billing"}"#;
+pub(super) const SCHEMA: &str = r#"{"type":"object","properties":{"result":{"type":"string"}},"required":["result"],"additionalProperties":false}"#;
+pub(super) const RESULT: &str = r#"{"result":"billing"}"#;
 const ALL: [Protocol; 5] = [
     Protocol::Responses,
     Protocol::Chat,
@@ -20,7 +20,7 @@ const ALL: [Protocol; 5] = [
     Protocol::Grok,
 ];
 
-fn request() -> Request {
+pub(super) fn request() -> Request {
     Request {
         peer: ["support", "1", "classify"],
         prompt: "Classify.",
@@ -32,6 +32,7 @@ fn request() -> Request {
 }
 fn fixture(protocol: Protocol) -> Endpoint {
     match protocol {
+        Protocol::Converse => unreachable!("Converse uses signed fixtures"),
         Protocol::Responses => service(PUBLIC, "openai", &[("MEDIA", "images,pdf")]),
         Protocol::Chat => service(
             PUBLIC,
@@ -52,8 +53,9 @@ fn fixture(protocol: Protocol) -> Endpoint {
     }
 }
 
-fn completed(protocol: Protocol, text: &str) -> Value {
+pub(super) fn completed(protocol: Protocol, text: &str) -> Value {
     match protocol {
+        Protocol::Converse => unreachable!("Converse uses signed fixtures"),
         Protocol::Chat => {
             json!({"choices":[{"finish_reason":"stop","message":{"role":"assistant","content":text}}],"usage":{"prompt_tokens":11,"completion_tokens":3}})
         }
@@ -68,7 +70,7 @@ fn completed(protocol: Protocol, text: &str) -> Value {
         }
     }
 }
-async fn exchange(
+pub(super) async fn exchange(
     client: &Live,
     server: &mut Provider,
     input: Request,
@@ -91,7 +93,7 @@ async fn exchange(
     (reply, wire)
 }
 
-fn attachment(media: &str, bytes: &[u8]) -> File {
+pub(super) fn attachment(media: &str, bytes: &[u8]) -> File {
     File {
         port: "source",
         media: media.into(),
@@ -147,6 +149,7 @@ async fn documented_protocols_send_exact_requests() {
         let photo = r#"{"photo":"image/png"}"#;
         let image = "data:image/png;base64,iVBORw0KGgo=";
         let (origin, path, key, mut expected) = match protocol {
+            Protocol::Converse => unreachable!("Converse uses signed fixtures"),
             Protocol::Responses | Protocol::Grok => {
                 let mut parts = vec![
                     json!({"type":"input_text","text":data}),
@@ -307,7 +310,7 @@ async fn finish_reasons_and_approved_custom_origins() {
     }
 }
 
-const DECIMAL: &str = r#"{"type":"object","properties":{"result":{"type":"string","pattern":"^-?(0|[1-9][0-9]*)(\\.[0-9]+)?$"}},"required":["result"],"additionalProperties":false}"#;
+pub(super) const DECIMAL: &str = r#"{"type":"object","properties":{"result":{"type":"string","pattern":"^-?(0|[1-9][0-9]*)(\\.[0-9]+)?$"}},"required":["result"],"additionalProperties":false}"#;
 
 #[tokio::test]
 async fn schema_and_media_limits_fail_before_disclosure() {

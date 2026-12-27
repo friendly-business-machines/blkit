@@ -14,6 +14,16 @@ pub struct Binding {
     pub max_file_bytes: usize,
 }
 
+/// Non-secret cloud settings that distinguish reservations at the same URL.
+#[derive(Clone, Debug, Serialize)]
+#[non_exhaustive]
+#[serde(tag = "auth", rename_all = "snake_case")]
+pub enum CloudIdentity {
+    ApiKey,
+    EntraToken,
+    Sigv4 { region: String },
+}
+
 impl Binding {
     pub fn new(backend: &str, destination: &str, model: &str) -> Self {
         Self {
@@ -105,6 +115,10 @@ impl Registry {
 pub trait Adapter: Send + Sync {
     /// Stable deployment identity excluding credentials.
     fn binding(&self) -> Binding;
+    /// Additional immutable destination settings, excluding keys and file paths.
+    fn cloud_identity(&self) -> Option<&CloudIdentity> {
+        None
+    }
     fn send(&self, request: Request) -> Pin<Box<dyn Future<Output = Reply> + Send + '_>>;
 }
 

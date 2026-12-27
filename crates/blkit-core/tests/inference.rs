@@ -239,7 +239,7 @@ fn response_validation_preserves_refusals_and_exact_values() {
 mod local {
     use super::*;
     use blkit_core::{
-        inference::worker::{Adapter, Binding, Registry, Reply, Request, Usage},
+        inference::worker::{Adapter, Binding, CloudIdentity, Registry, Reply, Request, Usage},
         runtime::{Engine, Instance, LocalStore},
     };
     use std::{
@@ -382,11 +382,14 @@ mod local {
     struct Backend {
         sent: Arc<AtomicUsize>,
         hold: bool,
-        identity: Binding,
+        identity: (Binding, Option<CloudIdentity>),
     }
     impl Adapter for Backend {
         fn binding(&self) -> Binding {
-            self.identity.clone()
+            self.identity.0.clone()
+        }
+        fn cloud_identity(&self) -> Option<&CloudIdentity> {
+            self.identity.1.as_ref()
         }
         fn send(&self, request: Request) -> Pin<Box<dyn Future<Output = Reply> + Send + '_>> {
             Box::pin(async move {
@@ -413,13 +416,13 @@ mod local {
             if hold { "first" } else { "replacement" },
             "standard",
         );
-        with_identity(db, sent, hold, identity).await
+        with_identity(db, sent, hold, (identity, None)).await
     }
     async fn with_identity(
         db: &LocalStore,
         sent: &Arc<AtomicUsize>,
         hold: bool,
-        identity: Binding,
+        identity: (Binding, Option<CloudIdentity>),
     ) -> Engine {
         let mut registry = Registry::default();
         registry
@@ -475,7 +478,7 @@ mod local {
                 Arc::new(Backend {
                     sent: sent.clone(),
                     hold: false,
-                    identity: Binding::new("fake", "replacement", "standard"),
+                    identity: (Binding::new("fake", "replacement", "standard"), None),
                 }),
             )
             .unwrap();
@@ -624,7 +627,7 @@ mod local {
                     Arc::new(Backend {
                         sent: sent.clone(),
                         hold: false,
-                        identity: Binding::new("fake", "replacement", "standard"),
+                        identity: (Binding::new("fake", "replacement", "standard"), None),
                     }),
                 )
                 .unwrap();
@@ -694,40 +697,55 @@ mod local {
     #[cfg(all(feature = "inference-worker", feature = "remote-persistence"))]
     #[tokio::test]
     async fn live_ai_reservations_are_fenced_across_reconfiguration() {
-        let dir = tempfile::tempdir().unwrap();
-        let db = LocalStore::open(&dir.path().join("original"))
-            .await
-            .unwrap();
-        let sent = Arc::new(AtomicUsize::default());
-        let g = graph();
-        let GraphNodeKind::Ai(call) = &g.nodes[1].kind else {
-            panic!()
-        };
-        let identity = |kind| deployment::deployment(vec![graph()], call.contract(), kind);
-        let original = identity("original");
-        let first = with_identity(&db, &sent, true, original.clone()).await;
-        let id = first
-            .start("demo", "1", "check", json!({"message":"hello"}))
-            .await
-            .unwrap();
-        let saved = wait(&db, &id, |_| sent.load(Ordering::SeqCst) == 1).await;
-        first.cancel(&id).await.unwrap();
-        wait(&db, &id, |i| i.status == "cancelled").await;
-        let raw = serde_json::to_string(&saved.checkpoint).unwrap();
-        assert!(!raw.contains("sentinel") && !raw.contains("first.test"));
-        for kind in ["credentials", "protocol", "origin", "backend"] {
-            let updated = identity(kind);
-            assert_eq!(
-                serde_json::to_value(&original).unwrap() == serde_json::to_value(&updated).unwrap(),
-                kind == "credentials"
+        for (start, changes) in [
+            (
+                "original",
+                &["credentials", "protocol", "origin", "backend"][..],
+            ),
+            ("azure", &["deployment", "azure_rotation", "entra"][..]),
+            ("bedrock", &["region", "aws_rotation"][..]),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let db = LocalStore::open(&dir.path().join("original"))
+                .await
+                .unwrap();
+            let sent = Arc::new(AtomicUsize::default());
+            let g = graph();
+            let GraphNodeKind::Ai(call) = &g.nodes[1].kind else {
+                panic!()
+            };
+            let identity = |kind| deployment::deployment(vec![graph()], call.contract(), kind);
+            let original = identity(start);
+            let first = with_identity(&db, &sent, true, original.clone()).await;
+            let id = first
+                .start("demo", "1", "check", json!({"message":"hello"}))
+                .await
+                .unwrap();
+            let saved = wait(&db, &id, |_| sent.load(Ordering::SeqCst) == 1).await;
+            first.cancel(&id).await.unwrap();
+            wait(&db, &id, |i| i.status == "cancelled").await;
+            let raw = serde_json::to_string(&saved.checkpoint).unwrap();
+            assert!(!raw.contains("sentinel") && !raw.contains("first.test"));
+            assert!(
+                !raw.contains("sample.openai")
+                    && !raw.contains("bedrock-runtime")
+                    && !raw.contains("EXAMPLEACCESSKEY")
             );
-            let restored = LocalStore::open(&dir.path().join(kind)).await.unwrap();
-            restored.create(&saved).await.unwrap();
-            let worker = with_identity(&restored, &sent, false, updated).await;
-            worker.recover().await.unwrap();
-            let item = wait(&restored, &id, |i| i.status == "completed").await;
-            assert_eq!(item.result, Some(json!("interrupted")));
-            assert_eq!(sent.load(Ordering::SeqCst), 1)
+            for &kind in changes {
+                let updated = identity(kind);
+                assert_eq!(
+                    serde_json::to_value(&original).unwrap()
+                        == serde_json::to_value(&updated).unwrap(),
+                    matches!(kind, "credentials" | "azure_rotation" | "aws_rotation")
+                );
+                let restored = LocalStore::open(&dir.path().join(kind)).await.unwrap();
+                restored.create(&saved).await.unwrap();
+                let worker = with_identity(&restored, &sent, false, updated).await;
+                worker.recover().await.unwrap();
+                let item = wait(&restored, &id, |i| i.status == "completed").await;
+                assert_eq!(item.result, Some(json!("interrupted")));
+                assert_eq!(sent.load(Ordering::SeqCst), 1)
+            }
         }
     }
 

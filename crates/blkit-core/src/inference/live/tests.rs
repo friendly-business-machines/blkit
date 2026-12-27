@@ -286,3 +286,5 @@ fn guide_settings_are_executable() {
 }
 
 mod wire;
+
+mod enterprise;

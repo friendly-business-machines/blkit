@@ -9,10 +9,18 @@ impl Live {
         if bytes.len() > binding.max_request.min(MAX_REQUEST) {
             return Reply::error(Reason::RequestLimit, None);
         }
+        let headers = match self
+            .endpoint
+            .request_headers_at(&bytes, std::time::SystemTime::now)
+            .await
+        {
+            Ok(headers) => headers,
+            Err(reason) => return Reply::error(reason, None),
+        };
         let request = self
             .client
             .post(&binding.destination)
-            .headers(self.endpoint.headers.clone())
+            .headers(headers)
             .header(CONTENT_TYPE, "application/json")
             .header(ACCEPT_ENCODING, "identity")
             .body(bytes);
@@ -33,7 +41,8 @@ impl Live {
         };
         let status = response.status().as_u16();
         let failure = |reason| Reply::error(reason, Some(status));
-        if !response.status().is_success() {
+        let azure_error = self.endpoint.is_azure() && status == 400;
+        if !response.status().is_success() && !azure_error {
             return failure(match status {
                 401 | 403 => Reason::Authentication,
                 429 => Reason::RateLimited,
@@ -41,6 +50,13 @@ impl Live {
                 _ => Reason::Rejected,
             });
         }
+        let failure = |reason| {
+            failure(if azure_error {
+                Reason::Rejected
+            } else {
+                reason
+            })
+        };
         if !crate::transport::json_identity(response.headers()) {
             return failure(Reason::InvalidResponse);
         }
@@ -55,6 +71,14 @@ impl Live {
                     body.extend_from_slice(&chunk)
                 }
                 Ok(Some(_)) => return failure(Reason::ResponseLimit),
+                Ok(None) if azure_error => {
+                    let reason = if super::cloud::azure_filter(&body) {
+                        Reason::Refused
+                    } else {
+                        Reason::Rejected
+                    };
+                    return Reply::error(reason, Some(status));
+                }
                 Ok(None) => {
                     return Reply {
                         status: Some(status),

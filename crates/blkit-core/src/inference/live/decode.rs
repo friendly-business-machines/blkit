@@ -15,6 +15,7 @@ impl Protocol {
         let mut usage = Usage::default();
         let result = match self {
             Self::Responses | Self::Grok => responses(&wire.body, &mut usage),
+            Self::Converse => converse(&wire.body, &mut usage),
             Self::Chat => chat(&wire.body, &mut usage),
             Self::Messages => messages(&wire.body, &mut usage),
             Self::Gemini => gemini(&wire.body, &mut usage),
@@ -30,7 +31,7 @@ impl Protocol {
     }
 }
 
-fn parse<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<T, Reason> {
+pub(super) fn parse<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<T, Reason> {
     let text = std::str::from_utf8(bytes).map_err(|_| Invalid)?;
     serde_json::from_str::<Object<T>>(text)
         .map(|Object(value)| value)
@@ -39,7 +40,7 @@ fn parse<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<T, Reason> {
 
 // Serde derives also accept positional arrays. Require named fields at every
 // record boundary, without collecting into Value and losing duplicate fields.
-struct Object<T>(T);
+pub(super) struct Object<T>(pub(super) T);
 
 impl<'de, T: Deserialize<'de>> Deserialize<'de> for Object<T> {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
@@ -345,4 +346,66 @@ fn gemini(bytes: &[u8], usage: &mut Usage) -> Answer {
         return Err(Invalid);
     }
     Ok(part.text)
+}
+
+// Non-streaming Converse. Reject tools and multiple output parts even if
+// another part appears to contain a complete business answer.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Converse {
+    error: Option<IgnoredAny>,
+    stop_reason: String,
+    usage: Option<Object<ConverseTokens>>,
+}
+#[derive(Deserialize)]
+struct FinalAnswer {
+    output: Object<ConverseOutput>,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ConverseOutput {
+    message: Object<ConverseMessage>,
+}
+#[derive(Deserialize)]
+struct ConverseMessage {
+    role: String,
+    content: Vec<Object<ConverseText>>,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ConverseText {
+    text: String,
+}
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ConverseTokens {
+    input_tokens: Option<u64>,
+    output_tokens: Option<u64>,
+}
+fn converse(bytes: &[u8], usage: &mut Usage) -> Answer {
+    let response: Converse = parse(bytes)?;
+    if response.error.is_some() {
+        return Err(Invalid);
+    }
+    if let Some(Object(tokens)) = response.usage {
+        usage.input = tokens.input_tokens;
+        usage.output = tokens.output_tokens;
+    }
+    match response.stop_reason.as_str() {
+        "content_filtered" | "guardrail_intervened" => return Err(Refused),
+        "max_tokens" | "model_context_window_exceeded" => return Err(Truncated),
+        "end_turn" => (),
+        _ => return Err(Invalid),
+    }
+    // Refusals and interrupted generations can carry partial, non-text blocks.
+    // Only a completed turn must satisfy the strict single-answer contract.
+    let FinalAnswer {
+        output: Object(output),
+    } = parse(bytes)?;
+    let Object(mut message) = output.message;
+    if message.role != "assistant" || message.content.len() != 1 {
+        return Err(Invalid);
+    }
+    let Object(block) = message.content.pop().ok_or(Invalid)?;
+    Ok(block.text)
 }

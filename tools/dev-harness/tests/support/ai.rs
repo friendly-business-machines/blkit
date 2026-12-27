@@ -9,7 +9,7 @@ use blkit_core::{
     inference::Rendered,
     inference::{
         Bound, Contract, Inference,
-        worker::{Adapter, Binding, Registry, Reply, Request, Usage},
+        worker::{Adapter, Binding, CloudIdentity, Registry, Reply, Request, Usage},
     },
 };
 use serde_json::{Value, json};
@@ -39,10 +39,13 @@ struct Provider {
     release: tokio::sync::Notify,
 }
 
-struct BoundProvider(Arc<Provider>, Binding);
+struct BoundProvider(Arc<Provider>, (Binding, Option<CloudIdentity>));
 impl Adapter for BoundProvider {
     fn binding(&self) -> Binding {
-        self.1.clone()
+        self.1.0.clone()
+    }
+    fn cloud_identity(&self) -> Option<&CloudIdentity> {
+        self.1.1.as_ref()
     }
     fn send(&self, request: Request) -> Pin<Box<dyn Future<Output = Reply> + Send + '_>> {
         Box::pin(async move {
@@ -92,6 +95,8 @@ async fn postgres_ai_takeover() {
         assert!(logs.contains("AI inference committed"));
         assert!(
             !logs.contains("private done")
+                && !logs.contains("sentinel")
+                && !logs.contains("EXAMPLEACCESSKEY")
                 && !logs.contains("blkit/generated/")
                 && !logs.contains("Describe the message")
         );
@@ -141,22 +146,14 @@ async fn postgres_ai_takeover() {
     "#).await.unwrap();
     let adapter = Arc::new(Provider::default());
     let scenarios = ["before_send", "during", "cancel", "commit"];
-    let worker = async |name: &str| {
+    let worker = async |name: &str, binding: &str| {
         let mut registry = Registry::default()
             .with_reader(AttachmentReader::remote(store.clone(), objects.clone()));
         let source = example::graph();
         let GraphNodeKind::Ai(call) = &source.nodes[1].kind else {
             panic!()
         };
-        let identity = deployment::deployment(
-            vec![example::graph()],
-            call.contract(),
-            if name == "first" {
-                "original"
-            } else {
-                "backend"
-            },
-        );
+        let identity = deployment::deployment(vec![example::graph()], call.contract(), binding);
         registry
             .insert(
                 ("demo", "1", "analysis"),
@@ -214,11 +211,21 @@ async fn postgres_ai_takeover() {
         )
         .unwrap()
     };
-    let first = worker("first").await;
-    let second = worker("second").await;
-    first.advertise().await.unwrap();
-    second.advertise().await.unwrap();
-    for scenario in scenarios {
+    for (index, (scenario, old, new)) in [
+        ("during", "azure", "deployment"),
+        ("during", "azure", "azure_rotation"),
+        ("during", "bedrock", "region"),
+        ("during", "bedrock", "aws_rotation"),
+    ]
+    .into_iter()
+    .chain(scenarios.map(|scenario| (scenario, "original", "backend")))
+    .enumerate()
+    {
+        let owner = format!("first-{index}");
+        let first = worker(&owner, old).await;
+        let second = worker(&format!("second-{index}"), new).await;
+        first.advertise().await.unwrap();
+        second.advertise().await.unwrap();
         let id = control
             .start("demo", "1", scenario, json!({"message":scenario}))
             .await
@@ -232,7 +239,7 @@ async fn postgres_ai_takeover() {
                 if scenario == "cancel" {
                     control.cancel(&id).await.unwrap();
                 } else {
-                    assert_eq!(db.execute("UPDATE instances SET lease_until=0 WHERE id=$1 AND owner_id='first' AND generation=1",&[&id]).await.unwrap(),1);
+                    assert_eq!(db.execute("UPDATE instances SET lease_until=0 WHERE id=$1 AND owner_id=$2 AND generation=1",&[&id,&owner]).await.unwrap(),1);
                 }
                 adapter.release.notify_one();
             });
@@ -247,7 +254,7 @@ async fn postgres_ai_takeover() {
             !store
                 .commit_checkpoint(
                     &id,
-                    "first",
+                    &owner,
                     stale.generation,
                     stale.instance.checkpoint.as_ref().unwrap()
                 )

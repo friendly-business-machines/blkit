@@ -270,6 +270,34 @@ fn offline_inference() {
         files.push((name, value.trim_matches('\'')));
     }
     let root = project(block(page, "toml"), &files);
+    let mock = Fixture::new("blkit_mock");
+    blkit_transpiler::project::Project::load(&root)
+        .unwrap()
+        .write_mock_runner(&mock)
+        .unwrap();
+    let tree = test_cargo::command()
+        .args([
+            "tree",
+            "--offline",
+            "--edges",
+            "features",
+            "--manifest-path",
+        ])
+        .arg(mock.build_manifest())
+        .output()
+        .unwrap();
+    assert!(
+        tree.status.success(),
+        "{}",
+        String::from_utf8_lossy(&tree.stderr)
+    );
+    let deps = String::from_utf8(tree.stdout).unwrap();
+    assert!(
+        deps.contains("mock-inference")
+            && !deps.contains("aws-sigv4")
+            && !deps.contains("aws-credential-types")
+    );
+    drop(mock);
     let wrapper = root.join("cargo-wrapper");
     fs::write(
         &wrapper,

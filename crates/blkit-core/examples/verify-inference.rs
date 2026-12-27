@@ -28,20 +28,30 @@ async fn main() -> ExitCode {
     ExitCode::from(code)
 }
 
-async fn verify(args: &[OsString]) -> Outcome {
+fn selected(args: &[OsString]) -> Option<std::sync::Arc<dyn worker::Adapter>> {
     let [opt_in, backend, flag, file] = args else {
-        return Outcome::Unverified;
+        return None;
     };
-    let Some(backend) = backend.to_str() else {
-        return Outcome::Unverified;
-    };
+    let backend = backend.to_str()?;
     if opt_in != "--live"
         || flag != "--env-file"
-        || !matches!(backend, "openai" | "anthropic" | "gemini" | "xai")
+        || !matches!(
+            backend,
+            "openai" | "anthropic" | "gemini" | "xai" | "azure_openai" | "bedrock"
+        )
     {
-        return Outcome::Unverified;
+        return None;
     }
-    let Ok(service) = worker::isolated(backend, Path::new(file)) else {
+    worker::isolated(backend, Path::new(file)).ok()
+}
+
+fn probe_timeout(backend: &str) -> Duration {
+    // The first Bedrock request can include schema compilation.
+    Duration::from_secs(if backend == "bedrock" { 120 } else { 20 })
+}
+
+async fn verify(args: &[OsString]) -> Outcome {
+    let Some(service) = selected(args) else {
         return Outcome::Unverified;
     };
     let input = Request {
@@ -52,7 +62,12 @@ async fn verify(args: &[OsString]) -> Outcome {
         schema: r#"{"type":"object","properties":{"result":{"type":"string"}},"additionalProperties":false,"required":["result"]}"#,
         max_tokens: 64,
     };
-    let Ok(reply) = tokio::time::timeout(Duration::from_secs(20), service.send(input)).await else {
+    let Ok(reply) = tokio::time::timeout(
+        probe_timeout(&service.binding().backend),
+        service.send(input),
+    )
+    .await
+    else {
         return Outcome::Failed;
     };
     if reply.reason == Some(Reason::Authentication) {
@@ -75,6 +90,62 @@ mod tests {
         io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
         net::TcpListener,
     };
+    #[test]
+    fn cloud_selection_reads_only_the_requested_files_without_dispatch() {
+        let docs = include_str!("../../../docs/users/enterprise.md");
+        let examples = docs
+            .split("```dotenv\n")
+            .skip(1)
+            .map(|s| s.split_once("```").unwrap().0)
+            .collect::<Vec<_>>();
+        let config = tempfile::NamedTempFile::new().unwrap();
+        let token = tempfile::NamedTempFile::new().unwrap();
+        let args = |backend: &str| {
+            [
+                OsString::from("--live"),
+                backend.into(),
+                "--env-file".into(),
+                config.path().into(),
+            ]
+        };
+        for (index, backend, other, path, secret) in [
+            (
+                0,
+                "azure_openai",
+                "bedrock",
+                "/run/secrets/triage-azure",
+                "synthetic-key",
+            ),
+            (
+                1,
+                "bedrock",
+                "azure_openai",
+                "/run/secrets/triage-bedrock.json",
+                r#"{"access_key_id":"EXAMPLEACCESSKEY0000","secret_access_key":"synthetic-secret"}"#,
+            ),
+        ] {
+            let input = examples[index]
+                .replace("_TRIAGE_", "_VERIFY_")
+                .replace(path, token.path().to_str().unwrap());
+            std::fs::write(
+                config.path(),
+                format!("{input}\nAWS_PROFILE=unused\nBLKIT_AI_UNUSED_KEY_FILE=unreadable\n"),
+            )
+            .unwrap();
+            std::fs::write(token.path(), "").unwrap();
+            assert!(selected(&args(backend)).is_none());
+            std::fs::write(token.path(), secret).unwrap();
+            assert!(selected(&args(backend)[1..]).is_none());
+            assert!(selected(&args(other)).is_none());
+            let binding = selected(&args(backend)).unwrap().binding();
+            assert_eq!(binding.backend, backend);
+            assert_eq!(
+                probe_timeout(&binding.backend).as_secs(),
+                if backend == "bedrock" { 120 } else { 20 }
+            );
+        }
+    }
+
     #[tokio::test]
     async fn requires_one_explicit_match_and_never_retries() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();

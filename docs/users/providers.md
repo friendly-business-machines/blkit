@@ -6,6 +6,9 @@ connection once your project builds offline. Use `blkit run --mock` with
 the same scripts for interactive testing. Both modes ignore the live
 provider settings below.
 
+For resource-bound and regional deployments, see
+[Deploy inference on Azure or AWS](enterprise.md).
+
 ## Deploy the same task twice
 
 The support process binds `classify` to the logical service `triage`.
@@ -148,7 +151,8 @@ inline parts, schemas, completion, refusal and truncation.
 This step is for an operator who already has approved access. Skip it
 for offline development. It makes **one real, potentially billable call**
 with an empty input, a fixed request for the word `ok`, no files, a
-64-token output ceiling and a 20-second timeout.
+64-token output ceiling and a 20-second timeout for the standard providers.
+The [Bedrock check](enterprise.md#check-the-deployment) allows 120 seconds for schema compilation.
 
 1. Prepare a separate private dotenv file. Start with one of the above
    configurations. Replace `BLKIT_AI_TRIAGE_` with `BLKIT_AI_VERIFY_`,

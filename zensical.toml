@@ -24,6 +24,7 @@ nav = [
   { "Call a carrier API" = "http.md" },
   { "Classify messages and review files with AI" = "ai.md" },
   { "Choose an inference provider" = "providers.md" },
+  { "Deploy inference on Azure or AWS" = "enterprise.md" },
   { "Test processes" = "testing.md" },
   { "Diagnose an instance" = "diagnose.md" },
   { "Build and operate" = "operate.md" },

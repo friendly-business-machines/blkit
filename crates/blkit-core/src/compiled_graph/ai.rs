@@ -332,7 +332,10 @@ mod executor {
             let bound_id = digest(&(&request.values, &bound.files))?;
             let mut saved = Reservation {
                 operation: uuid::Uuid::new_v4().to_string(),
-                destination: digest(&binding)?,
+                destination: match adapter.cloud_identity() {
+                    Some(cloud) => digest(&(&binding, cloud))?,
+                    None => digest(&binding)?,
+                },
                 request: digest(&(
                     bound_id,
                     request

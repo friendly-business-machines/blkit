@@ -142,3 +142,6 @@ async fn generated_inference_rebinds_one_binary_and_resumes_committed_values() {
         assert!(!log.contains(KEY) && !log.contains(DATA) && !log.contains(&server.origin));
     }
 }
+
+#[path = "enterprise.rs"]
+pub(super) mod enterprise;

@@ -5,7 +5,7 @@ cd "$(dirname "$0")"
 names=DNS:localhost
 if [[ ${1:-} == inference ]]; then
     cd ../inference-tls
-    names=DNS:api.openai.com,DNS:api.anthropic.com,DNS:generativelanguage.googleapis.com,DNS:api.grok.com,DNS:compatible.test
+    names=DNS:api.openai.com,DNS:api.anthropic.com,DNS:generativelanguage.googleapis.com,DNS:api.grok.com,DNS:compatible.test,DNS:sample.openai.azure.com,DNS:bedrock-runtime.us-east-1.amazonaws.com
 fi
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT

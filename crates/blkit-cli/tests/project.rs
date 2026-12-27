@@ -1335,6 +1335,7 @@ fn generated_local_role_ignores_postgres_pool_settings_and_has_no_postgres_depen
         String::from_utf8_lossy(&tree.stderr)
     );
     let graph = String::from_utf8(tree.stdout).unwrap();
+    assert!(!graph.contains("aws-sigv4") && !graph.contains("aws-credential-types"));
     assert!(
         !graph.contains("deadpool-postgres") && !graph.contains("tokio-postgres"),
         "{graph}"
@@ -2831,6 +2832,24 @@ async fn generated_remote_shipping_quote_uses_worker_credentials_only() {
     outbound_http::live_shipping(Some((&url, &endpoint))).await;
 }
 
+#[tokio::test]
+async fn generated_remote_cloud_providers_use_independent_identities() {
+    let (_cloud, endpoint) = seaweed::start().await;
+    let database = Postgres::default()
+        .with_tag("17.6-alpine")
+        .start()
+        .await
+        .unwrap();
+    let host = std::env::var("BLKIT_TESTCONTAINERS_HOST")
+        .unwrap_or(database.get_host().await.unwrap().to_string());
+    let url = format!(
+        "postgres://postgres:postgres@{host}:{}/postgres",
+        database.get_host_port_ipv4(5432).await.unwrap()
+    );
+    managed_runtime::prepare(&url).await;
+    inference::enterprise::deployments(Some((&url, &endpoint))).await;
+}
+
 #[test]
 fn ai_inventory_only_in_generated_workers() {
     let analysis = include_str!("../../../examples/document_analysis.bl");
@@ -2944,5 +2963,16 @@ fn ai_worker_and_reusable_packages_compile() {
             tree.contains("blkit-core feature \"inference-worker\""),
             target != "crate"
         );
+        assert_eq!(tree.contains("aws-sigv4 v"), target != "crate");
+        if target == "api-worker-split" {
+            let api = test_cargo::command()
+                .args(["tree", "--offline", "--manifest-path"])
+                .arg(root.join(".blkit/api/Cargo.toml"))
+                .output()
+                .unwrap();
+            assert!(api.status.success());
+            let tree = String::from_utf8(api.stdout).unwrap();
+            assert!(!tree.contains("aws-sigv4") && !tree.contains("aws-credential-types"));
+        }
     }
 }
