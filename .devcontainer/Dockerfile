@@ -17,6 +17,8 @@ SHELL ["/bin/bash", "-o", "pipefail", "-c"]
 # - Microsoft Dev Container base images commonly use `vscode` with UID/GID 1000.
 # - UID/GID 1001 is used instead of the more common 1000 because Ubuntu 26.04's
 #   base image already ships a built-in `ubuntu` user/group at UID/GID 1000.
+# This is the public account name in the image.
+# hadolint ignore=DL3064
 ARG USERNAME=dev
 ARG USER_UID=1001
 ARG USER_GID=${USER_UID}
@@ -85,7 +87,7 @@ RUN apt-get update \
         pre-commit=4.5.1-1 \
         ripgrep=15.1.0-1ubuntu1 \
         socat=1.8.1.1-1ubuntu0.1 \
-        sudo=1.9.17p2-1ubuntu3.3 \
+        sudo=1.9.17p2-1ubuntu3.4 \
         wget=1.25.0-2ubuntu4.5 \
         wl-clipboard=2.2.1-2build1 \
     && ln -s /usr/bin/fdfind /usr/local/bin/fd \
@@ -162,7 +164,7 @@ RUN test "$(dpkg --print-architecture)" = amd64 \
     && rm -f "${asset}" trufflehog
 WORKDIR /
 
-# Keep the Codex and OpenSpec versions aligned with mise.toml.
+# Keep OpenSpec aligned with the project workflow generator in .config/nix.
 RUN npm install --global "@openai/codex@0.179.0" \
     && npm install --global "@fission-ai/openspec@1.13.2" \
     && npm install --global "markdownlint-cli2@0.23.3"
@@ -258,6 +260,8 @@ USER ${USERNAME}
 ARG RUST_VERSION=1.100.1
 ARG CARGO_BINSTALL_VERSION=1.25.0
 ARG SYMPOSIUM_VERSION=0.5.1
+ARG JUST_VERSION=1.60.0
+ARG NEXTEST_VERSION=0.9.152
 ENV PATH="/home/${USERNAME}/.cargo/bin:${PATH}"
 RUN curl -fsSL https://sh.rustup.rs | sh -s -- -y --profile minimal \
         --default-toolchain "${RUST_VERSION}" --component rustfmt --component clippy \
@@ -272,6 +276,10 @@ RUN curl -fsSL https://sh.rustup.rs | sh -s -- -y --profile minimal \
     && tar -xzf /tmp/cargo-binstall.tgz -C "/home/${USERNAME}/.cargo/bin" cargo-binstall \
     && rm /tmp/cargo-binstall.tgz \
     && cargo binstall symposium --version "${SYMPOSIUM_VERSION}" --target "${target}" --no-confirm \
+    && cargo binstall just --version "${JUST_VERSION}" --target "${target}" --no-confirm \
+    && cargo binstall cargo-nextest --version "${NEXTEST_VERSION}" --target "${target}" --no-confirm \
+    && just --version \
+    && cargo nextest --version \
     && rustc --version \
     && cargo-binstall -V \
     && cargo agents --version
@@ -304,7 +312,7 @@ RUN uv tool install zensical \
     && uv tool install check-jsonschema
 
 # Prepare the workspace for manual clones into an empty named volume.
-USER root
+USER 0
 RUN install -d -m 0755 -o ${USERNAME} -g ${USERNAME} /workspaces/blkit \
     && install -d -m 0700 -o ${USERNAME} -g ${USERNAME} /home/${USERNAME}/.ssh
 USER ${USERNAME}

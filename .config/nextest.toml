@@ -1,5 +1,5 @@
 # Keep the full workspace suite on Cargo. Generated consumers batch within
-# one libtest process, so run them separately with mise run test-generated.
+# one libtest process, so run them separately with just test-generated.
 [profile.local]
 test-threads = 2
 default-filter = '''

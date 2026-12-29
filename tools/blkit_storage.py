@@ -390,10 +390,10 @@ def preflight(target, args, used, maximum, warning):
         info = history(target).get(name, {})
         growth = max((r['growth'] for r in (info.get('latest'), info.get('previous')) if r), default=0)
     except (OSError, ValueError, KeyError, TypeError):
-        print('storage history unavailable, check mise run storage-report', file=sys.stderr)
+        print('storage history unavailable, check just storage-report', file=sys.stderr)
         return
     remaining = maximum - used
     if used >= warning or growth > remaining:
         estimate = f'previous growth {growth/GIB:.2f} GiB' if growth else 'growth unknown'
         print(f'storage: {name}, {remaining/GIB:.2f} GiB headroom, {estimate}. '
-              'Inspect with mise run storage-report.', file=sys.stderr)
+              'Inspect with just storage-report.', file=sys.stderr)

@@ -66,7 +66,7 @@ def allocated_bytes(root):
 
 def check_limits(target_size, free_spaces, max_target=MAX_TARGET, min_free=MIN_FREE):
     if target_size > max_target:
-        raise RuntimeError(f"test target exceeds {max_target / GIB:g} GiB. Inspect with mise run storage-report")
+        raise RuntimeError(f"test target exceeds {max_target / GIB:g} GiB. Inspect with just storage-report")
     for path, free in free_spaces:
         if free < min_free:
             raise RuntimeError(f"less than {min_free / GIB:g} GiB free on {path}; refusing further test builds")

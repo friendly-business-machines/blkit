@@ -1,5 +1,5 @@
 #!/bin/sh
-# Entry point for mise run lint. The devcontainer can run this without mise.
+# Entry point for just lint. The devcontainer can run this directly.
 set -eu
 cargo fmt --all -- --check
 export CARGO_BUILD_JOBS=1

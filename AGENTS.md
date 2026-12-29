@@ -19,8 +19,8 @@ Follow explicit slash commands even within a sentence. If unexpanded, read
 the named prompt before acting (`.pi/prompts/<command>.md` for `/opsx-*`).
 Ask if missing. Discussion alone does not invoke a command.
 
-Refresh Codex skills with `mise run openspec-codex` and native Pi prompts
-with `mise run openspec-pi`. Both use `.config/openspec/config.json`.
+Refresh Codex skills with `just openspec-codex` and native Pi prompts
+with `just openspec-pi`. Both use `.config/openspec/config.json`.
 
 ## Execution and delegation
 
@@ -46,7 +46,7 @@ reviewers and satisfy every review required by the approved change.
 
 - Run targeted tests for each implementation task. Run workspace-wide
   checks early only when the change warrants it.
-- After the last implementation task, run `mise run lint`, `mise run test-local`
+- After the last implementation task, run `just lint`, `just test-local`
   and the applicable checks in [Rust tooling](docs/development/rust-tooling.md).
   Resolve failures before independent review.
 - After review fixes, rerun affected checks.
@@ -54,14 +54,18 @@ reviewers and satisfy every review required by the approved change.
 
 ## Navigation and verification
 
+Run developer commands in the pinned Nix shell from the checkout root.
+Use `./dev` interactively or prefix a single command with `./dev`, for
+example `./dev just lint`. See [Rust tooling](docs/development/rust-tooling.md).
+
 Start with `git status --short`. Prefer `fd`, `rg`, `ast-grep` and Serena
 when available. Check macros, generated Rust strings and `.bl` fixtures
 with `rg`. Use native output for exact searches and review. Save verbose
 logs locally, retain exit statuses and inspect failures in context.
 
-Use `mise run test-fast` for the transpiler,
-`mise run test-local` for container-free workspace tests and
-`mise run test-generated [name]` separately for generated Rust. Root
+Use `just test-fast` for the transpiler,
+`just test-local` for container-free workspace tests and
+`just test-generated [name]` separately for generated Rust. Root
 `cargo test` selects only the CLI.
 
 Full verification requires containers and a timeout of at least 90 minutes.

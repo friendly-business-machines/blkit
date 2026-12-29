@@ -1,6 +1,8 @@
 #[path = "../../../tools/test-support/child.rs"]
 mod child;
 use child::Child;
+#[path = "support/container_cli.rs"]
+mod container_cli;
 #[path = "../../../tools/test-support/fixture.rs"]
 mod fixture;
 #[path = "../../../tools/test-support/managed_runtime.rs"]
@@ -1139,7 +1141,7 @@ async fn generated_remote_role_pool_budgets_are_bounded_independently() {
         // A tagged, held table lock is observed in PostgreSQL before any pressure requests.
         let mut requests = Vec::new();
         let mut lock = Child(
-            Command::new("docker")
+            container_cli::command()
                 .args([
                     "exec",
                     "-i",

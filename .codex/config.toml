@@ -1,6 +1,6 @@
 [mcp_servers.serena]
-command = "mise"
-args = ["run", "--raw", "--quiet", "serena"]
+command = "just"
+args = ["serena"]
 env_vars = ["CARGO_TARGET_DIR"]
 enabled_tools = [
     "get_symbols_overview",
@@ -13,6 +13,6 @@ startup_timeout_sec = 60
 # Optional per-session trial after indexing the active worktree.
 [mcp_servers.codegraph]
 enabled = false
-command = "mise"
-args = ["run", "--raw", "--quiet", "codegraph", "--", "serve", "--mcp", "--path", ".", "--no-telemetry"]
+command = "just"
+args = ["codegraph", "serve", "--mcp", "--path", ".", "--no-telemetry"]
 startup_timeout_sec = 60

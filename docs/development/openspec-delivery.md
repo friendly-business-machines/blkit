@@ -49,14 +49,15 @@ evidence=$(mktemp -d "${CARGO_TARGET_DIR:?}/delivery.XXXXXX") || exit 1
   python3 --version
   du -sh "$CARGO_TARGET_DIR"
   df -h "$CARGO_TARGET_DIR" .
-  docker version
+  scripts/test-container.sh version
 } >"$evidence/environment.log" 2>&1
 cat "$evidence/environment.log"
 ```
 
-- From the primary checkout, record [`mise run storage-report`](rust-tooling.md#shared-target-usage).
-  Compare disk headroom against the [test budgets](../reference.md#build-storage) and
-  previous peak. At the warning threshold, report the size, age and
+- From the primary checkout, record [`just storage-report`](rust-tooling.md#shared-target-usage).
+  Compare disk headroom against the previous peak and the
+  [test budgets](../reference.md#build-storage).
+  At the warning threshold, report the size, age and
   ownership of old project executables. Preserve shared caches and active
   builds. Verify both the container endpoint and CLI before long runs.
 - Check for a passing full workspace run on the starting code. Compare
@@ -69,7 +70,7 @@ cat "$evidence/environment.log"
   in [AGENTS.md](../../AGENTS.md#navigation-and-verification) on the
   clean baseline first. Resolve or report baseline failures before
   attributing a regression to the feature.
-- Run `mise run audit` early against the baseline and record findings by
+- Run `just audit` early against the baseline and record findings by
   advisory ID. Distinguish inherited findings from new ones. Resolve
   their disposition before review and repeat the audit after dependency
   changes. Keep logs free of credentials.
@@ -114,7 +115,7 @@ cat "$evidence/environment.log"
    full_log="$evidence/full.log"
    (
      status=0
-     python3 tools/cargo-test.py test --all --workspace -- --test-threads=1 >"$full_log" 2>&1 || status=$?
+     just test-full >"$full_log" 2>&1 || status=$?
      printf 'cargo-test-exit=%s\n' "$status" >>"$full_log"
      exit "$status"
    )
@@ -146,7 +147,7 @@ cat "$evidence/environment.log"
    force-remove a worktree.
 6. From the primary checkout, [preview and retire obsolete BLKit
    outputs](rust-tooling.md#delivery-cleanup) using the passing full log.
-   Then preview `mise run storage-clean` and review the verified replacements
+   Then preview `just storage-clean` and review the verified replacements
    before applying. Record the before and after sizes or the reason for
    deferral. Preserve active builds, shared caches and other worktrees.
 7. Link the tested revision and full run to the final feature tip and

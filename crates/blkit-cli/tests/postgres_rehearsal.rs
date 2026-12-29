@@ -12,6 +12,8 @@ use testcontainers_modules::testcontainers::core::ExecCommand;
 use tokio::time::{sleep, timeout};
 use tokio_postgres::Client;
 
+#[path = "support/container_cli.rs"]
+mod container_cli;
 #[path = "../../../tools/test-support/generated_remote.rs"]
 mod generated_remote;
 #[path = "support/managed_postgres.rs"]
@@ -383,7 +385,7 @@ async fn dump(db: &Database, destination: &Path) -> Vec<u8> {
 
 async fn restore(db: &Database, archive: &Path, current: bool) {
     quiescent(&db.client).await;
-    let output = Command::new("docker")
+    let output = container_cli::command()
         .arg("cp")
         .arg(archive)
         .arg(format!("{}:/tmp/rehearsal.dump", db.container().id()))

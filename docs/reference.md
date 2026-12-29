@@ -790,14 +790,14 @@ In VS Code, run **Dev Containers: Reopen in Container** and select the configura
 
 ## Rust builds and tests
 
-Run these tasks from the checkout with the tools pinned in `mise.toml`. On a fresh machine, run `mise install` and `cargo fetch --locked --target host-tuple` once to populate the cache for offline generated builds.
+Enter the [Nix development shell](development/rust-tooling.md) with `./dev` from the checkout root. Run `cargo fetch --locked --target host-tuple` once to populate the cache for offline generated builds.
 
 | Command | Coverage |
 | --- | --- |
-| `mise run test-fast` | Transpiler unit, language, graph, nullable and table tests, excluding the 100,000-declaration stress test |
-| `mise run test-generated` | Generated consumers compiled and executed in batches with Cargo |
-| `mise run test-generated generated_list_count` | Only generated tests matching the supplied name |
-| `mise run test-local` | Workspace tests selected by the nextest local profile, including the stress test, without containers or the generated consumer suite |
+| `just test-fast` | Transpiler unit, language, graph, nullable and table tests, excluding the 100,000-declaration stress test |
+| `just test-generated` | Generated consumers compiled and executed in batches with Cargo |
+| `just test-generated generated_list_count` | Only generated tests matching the supplied name |
+| `just test-local` | Workspace tests selected by the nextest local profile, including the stress test, without containers or the generated consumer suite |
 
 The local profile in [nextest.toml](../.config/nextest.toml) runs up to two tests at once. Nested builds and timing-sensitive tests share one serial group. Update the selection when adding tests that require services. For generated consumers, the native Rust test harness can share compilation across many cases in one process. Filtering runs only the matching cases. Plain `cargo test` at the workspace root selects the CLI.
 
@@ -830,7 +830,7 @@ Workspace development and test builds disable debug information and incremental 
 
 Use [the Cargo helper](../tools/test-support/cargo.rs) for nested builds. Fresh temporary consumers can reuse workspace lockfile versions offline. Existing lockfiles stay intact. Use `disposable()` for compile checks and tests that finish inside Cargo. For binaries that must survive restarts, keep a [fixture](../tools/test-support/fixture.rs) alive until all children have exited. It releases its packages while the manifest still exists. Give fixtures unique package names and keep unrelated manual consumers out of the shared target because Cargo cleans by package name. Inspect retained source and logs in the scratch directory when a test fails.
 
-The target size includes retained builds from earlier deliveries. Run [`mise run storage-report`](development/rust-tooling.md#shared-target-usage) from the primary Linux checkout to inspect headroom and prior growth. After removing a feature worktree, follow [delivery cleanup](development/rust-tooling.md#delivery-cleanup) to preview and retire verified obsolete outputs.
+The target size includes retained builds from earlier deliveries. Run [`just storage-report`](development/rust-tooling.md#shared-target-usage) from the primary Linux checkout to inspect headroom and prior growth. After removing a feature worktree, follow [delivery cleanup](development/rust-tooling.md#delivery-cleanup) to preview and retire verified obsolete outputs.
 
 ## PostgreSQL integration tests
 
