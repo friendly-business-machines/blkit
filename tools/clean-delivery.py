@@ -1,6 +1,7 @@
 """Preview or retire BLKit-owned artifacts in the primary Linux Cargo target."""
 import argparse
 import contextlib
+import json
 import os
 from pathlib import Path
 import re
@@ -8,6 +9,9 @@ import stat
 import subprocess
 import sys
 import time
+import tomllib
+
+import blkit_storage as storage
 
 ROOT = Path(__file__).resolve().parents[1]
 PACKAGES = {
@@ -50,41 +54,40 @@ def idle(target):
                 raise RuntimeError(f'unrecognised Cargo lock {lock}')
             handle = stack.enter_context(lock.open('rb'))
             fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        for proc in Path('/proc').glob('[0-9]*'):
-            try:
-                exe = (proc / 'exe').readlink()
-                building = (exe.name in ('cargo', 'rustc', 'cargo-nextest')
-                            and (proc / 'cwd').readlink().is_relative_to(target.parent))
-            except (FileNotFoundError, PermissionError, ProcessLookupError):
-                continue
-            if exe.is_relative_to(target) or building:
-                raise RuntimeError(f'build or test still running: {exe}')
+        storage.ensure_idle(target)
         yield
 
 
-def passed_tests(root, log):
+def passed_tests(root, log, *, unfiltered=False):
     if log is None:
-        return set()
+        return {}
     text = log.read_text()
     if ('test result: FAILED' in text or 'blkit test target peak:' not in text or
             not re.search(r'(?m)^cargo-test-exit=0(?: [^\n]*)?\s*\Z', text)):
         raise RuntimeError('expected a completed passing workspace test log')
-    passed = set()
+    passed = {}
     pending = None
     for line in text.splitlines():
         if line.startswith('     Running '):
-            match = re.fullmatch(r'     Running tests/(\w+)\.rs \((.+)\)', line)
-            pending = root / match[2] if match else None
-            if pending and (not pending.is_relative_to(root / 'target/debug/build')
-                            or not pending.name.startswith(match[1] + '-')):
-                pending = None
+            pending = None
+            match = re.fullmatch(r'     Running (tests/(\w+)\.rs|unittests src/lib\.rs) \((.+)\)', line)
+            if not match:
+                continue
+            path = root / match[3]
+            if not path.is_relative_to(root / 'target/debug/build'):
+                continue
+            if match[2] and path.name.startswith(match[2] + '-'):
+                pending, kind = path, 'integration-test'
+            elif not match[2] and unfiltered:
+                pending, kind = path, 'lib'
         elif pending and line.startswith('test result: ok. '):
             if (re.match(r'test result: ok\. [1-9]\d* passed; 0 failed', line)
+                    and (not unfiltered or '; 0 filtered out' in line)
                     and owned(pending) and pending.stat().st_mtime_ns <= log.stat().st_mtime_ns):
-                passed.add(pending)
+                passed[pending] = kind
             pending = None
     if not passed:
-        raise RuntimeError('no current integration tests in log')
+        raise RuntimeError('no current tests in log')
     return passed
 
 
@@ -98,7 +101,70 @@ def removed_tree(root, registered, source, package):
     return tree not in registered and not os.path.lexists(tree)
 
 
-def candidates(root, registered, passed):
+def test_configuration(path, kind):
+    """Compare compiler inputs, allowing only dependency and dep-info changes."""
+    name = path.name.rsplit('-', 1)[0]
+    stamp = path.parent.parent / 'fingerprint' / f'test-{kind}-{name}'
+    return configuration(stamp)
+
+
+def configuration(stamp):
+    record = stamp.with_suffix('.json')
+    if not owned(stamp) or not owned(record):
+        return None
+    try:
+        if not re.fullmatch('[0-9a-f]{16}', stamp.read_text()):
+            return None
+        data = json.loads(record.read_text())
+    except (ValueError, OSError):
+        return None
+    required = {'rustc', 'features', 'declared_features', 'target', 'profile', 'path',
+                'rustflags', 'config', 'compile_kind', 'deps', 'local'}
+    if not isinstance(data, dict) or data.keys() != required:
+        return None
+    if (any(type(data[k]) is not int for k in ('rustc', 'target', 'profile', 'path', 'config', 'compile_kind'))
+            or any(not isinstance(data[k], list) for k in ('rustflags', 'deps', 'local'))
+            or any(not isinstance(flag, str) for flag in data['rustflags'])):
+        return None
+    for key in ('features', 'declared_features'):
+        try:
+            items = json.loads(data[key])
+        except (ValueError, TypeError):
+            return None
+        if not isinstance(items, list) or not all(isinstance(s, str) for s in items):
+            return None
+        data[key] = set(items)
+    if not data['features'] <= data['declared_features']:
+        return None
+    return {k: v for k, v in data.items() if k not in ('deps', 'local')}
+
+
+def superseded(old, current, registered, package):
+    if old is None or current is None:
+        return False
+    if old == current:
+        return True
+    # A newly declared feature changes every fingerprint for this package.
+    # Only accept a strict extension confirmed by every registered worktree.
+    if any(old[k] != current[k] for k in old if k not in ('features', 'declared_features')):
+        return False
+    after = current['declared_features']
+    if not (old['declared_features'] < after and old['features'] <= current['features']):
+        return False
+    try:
+        for tree in registered:
+            manifest = tree / package / 'Cargo.toml'
+            if not owned(manifest):
+                return False
+            features = tomllib.loads(manifest.read_text()).get('features')
+            if not isinstance(features, dict) or after != features.keys():
+                return False
+    except (ValueError, TypeError, OSError):
+        return False
+    return True
+
+
+def candidates(root, registered, passed, *, superseded_tests=False):
     cutoff = time.time() - 86400
     tests = {}
     for crate, package in PACKAGES.items():
@@ -122,31 +188,47 @@ def candidates(root, registered, passed):
                 if name == crate.replace('-', '_') and path.name in (
                         f'lib{dep.stem}.rlib', f'lib{dep.stem}.rmeta'):
                     magic = b'!<arch>\n' if path.suffix == '.rlib' else b'rust\0'
-                    if removed_tree(root, registered, source, package) and artifact(path, magic):
+                    if (not superseded_tests and removed_tree(root, registered, source, package)
+                            and artifact(path, magic)):
                         yield path, source
-                elif (path == dep.with_suffix('') and source == f'{package}/tests/{name}.rs'
-                      and passed and os.access(path, os.X_OK) and artifact(path, b'\x7fELF')):
-                    tests.setdefault((crate, name), set()).add(path)
-    for paths in tests.values():
-        verified = paths & passed
+                elif (passed and path == dep.with_suffix('') and os.access(path, os.X_OK)
+                      and artifact(path, b'\x7fELF')):
+                    if source == f'{package}/tests/{name}.rs':
+                        tests.setdefault((package, name, 'integration-test'), set()).add(path)
+                    elif (superseded_tests and source == f'{package}/src/lib.rs'
+                          and name == crate.replace('-', '_')):
+                        tests.setdefault((package, name, 'lib'), set()).add(path)
+    for (package, _, kind), paths in tests.items():
+        verified = {p for p in paths if passed.get(p) == kind}
         if len(verified) != 1:
             continue
         current = verified.pop()
-        for path in paths - passed:
-            if path.stat().st_mtime < min(cutoff, current.stat().st_mtime):
-                yield path, f'replaced by {current.name}'
+        config = test_configuration(current, kind) if superseded_tests else None
+        for path in paths - passed.keys():
+            if path.stat().st_mtime_ns >= current.stat().st_mtime_ns:
+                continue
+            if superseded_tests:
+                if not superseded(test_configuration(path, kind), config, registered, package):
+                    continue
+            elif path.stat().st_mtime >= cutoff:
+                continue
+            yield path, f'replaced by {current.name}'
 
 
-def clean(root, registered, log, apply):
+def clean(root, registered, log, apply, *, superseded_tests=False):
     target = root / 'target'
     tag = target / 'CACHEDIR.TAG'
     if not owned(tag) or not tag.read_text().startswith('Signature: 8a477f597d28d172789f06886806bc55\n'):
         raise RuntimeError('expected a Cargo-managed target in the primary checkout')
-    if log and registered != {root}:
+    if superseded_tests and not log:
+        raise RuntimeError('--superseded-tests requires --test-log')
+    if log and registered != {root} and not superseded_tests:
         raise RuntimeError('omit --test-log while another worktree shares the target')
-    with idle(target) if apply else contextlib.nullcontext():
-        passed = passed_tests(root, log)
-        plan = dict(candidates(root, registered, passed))
+    with storage.guard(target), idle(target) if apply else contextlib.nullcontext():
+        protected = storage.protected(storage.history(target))
+        passed = passed_tests(root, log, unfiltered=superseded_tests)
+        plan = {p: reason for p, reason in candidates(root, registered, passed, superseded_tests=superseded_tests)
+                if p.parents[1].relative_to(target / 'debug/build').as_posix() not in protected}
         total = 0
         for path, reason in sorted(plan.items()):
             size = path.stat().st_blocks * 512
@@ -158,10 +240,229 @@ def clean(root, registered, log, apply):
         print(f'{action} {len(plan)} files ({total / 1024**3:.3f} GiB)')
 
 
+
+def outputs(unit, registry):
+    """Recognise only rustc outputs with a matching Cargo unit and source."""
+    crate, key = unit.parts[-2:]
+    records = list((unit/'fingerprint').glob('*.json'))
+    if len(records) != 1 or not re.fullmatch('[0-9a-f]{16}', key):
+        return
+    record = records[0]
+    kind = re.fullmatch(r'(lib|bin|test-lib|test-bin|test-integration-test|test-example)-([\w-]+)',
+                        record.stem)
+    if not kind or not (config := configuration(record.with_suffix(''))):
+        return
+    role, name = kind.groups()
+    stem = name.replace('-', '_')
+    package = PACKAGES.get(crate)
+    if (not package and role != 'lib') or (package and role in ('lib', 'test-lib')
+                                          and stem != crate.replace('-', '_')):
+        return
+    for dep in (unit/'out').glob('*.d'):
+        if dep.stem not in (stem, f'{stem}-{key}') or not owned(dep):
+            continue
+        for line in dep.read_text(errors='replace').splitlines():
+            target, sep, inputs = line.partition(': ')
+            if not sep:
+                continue
+            path = Path(target)
+            if path.parent != dep.parent:
+                continue
+            magic = {'.rlib': b'!<arch>\n', '.a': b'!<arch>\n', '.rmeta': b'rust\0',
+                     '.so': b'\x7fELF', '': b'\x7fELF'}.get(path.suffix)
+            if (not magic or path.stem != ('lib' if path.suffix else '') + dep.stem
+                    or (role == 'lib' and not path.suffix)
+                    or (role != 'lib' and path.suffix not in ('', '.rmeta'))
+                    or path.resolve() != path or not path.is_file() or path.stat().st_uid != os.getuid()):
+                continue
+            source = Path(inputs.split(' ', 1)[0])
+            version = None
+            if package:
+                expected = {'lib': 'src/lib.rs', 'test-lib': 'src/lib.rs',
+                            'test-integration-test': f'tests/{name}.rs',
+                            'test-example': f'examples/{name}.rs'}.get(role)
+                if role in ('bin', 'test-bin'):
+                    expected = 'src/main.rs' if crate == 'blkit-cli' else f'src/bin/{name}.rs'
+                if source != Path(package)/expected:
+                    continue
+            else:
+                if not source.is_absolute() or '..' in source.parts or not source.is_file():
+                    continue
+                # Cargo dep-info can use a home directory alias (e.g. /home on Fedora).
+                if not source.is_relative_to(registry):
+                    if not source.is_relative_to(registry.resolve()):
+                        continue
+                    parts = source.relative_to(registry.resolve()).parts
+                else:
+                    parts = source.relative_to(registry).parts
+                if (len(parts) < 3 or not re.fullmatch(r'index\.crates\.io-[0-9a-f]+', parts[0])
+                        or not re.fullmatch(re.escape(crate) + r'-\d+\.\d+\.\d+(?:[-+][\w.+-]+)?', parts[1])
+                        or source.resolve() != registry.resolve().joinpath(*parts)):
+                    continue
+                version = parts[1]
+            with path.open('rb') as stream:
+                if stream.read(len(magic)) != magic:
+                    continue
+            identity = (crate, role, name, path.suffix)
+            yield identity, path, version, config
+
+
+def retirement(root, registered, runs):
+    """Absence from a run never authorises removal on its own."""
+    target = root/'target'
+    if registered != {root}:
+        return {}, 'another worktree is registered'
+    incomplete = sorted(p.stem for p in storage.directory(target).glob('*.incomplete'))
+    if incomplete:
+        return {}, 'incomplete observations for ' + ', '.join(incomplete)
+    missing = [op for op in storage.COMMANDS if not storage.confirmed(root, op, runs.get(op, {}))]
+    if missing:
+        return {}, 'need recent passing runs for ' + ', '.join(missing)
+    locked = {item['name'] + '-' + item['version']
+              for item in tomllib.loads((root/'Cargo.lock').read_text())['package']}
+    registry = Path(os.environ.get('CARGO_HOME', Path.home()/'.cargo')).absolute()/'registry/src'
+    protected = storage.protected(runs)
+    verified = {}
+    for op in storage.COMMANDS:
+        run = runs[op]['latest']
+        for unit in run['units']:
+            verified[unit] = max(verified.get(unit, 0), run['time'])
+    replacements = {}
+    old = []
+    cutoff = time.time() - storage.DAY
+    for unit in sorted((target/'debug/build').glob('*/*')):
+        key = '/'.join(unit.parts[-2:])
+        if key not in verified and key in protected:
+            continue
+        for identity, path, version, config in outputs(unit, registry):
+            modified = path.stat().st_mtime
+            if key in verified:
+                if (modified <= verified[key] and (not version or version in locked)):
+                    replacements.setdefault(identity, []).append((key, config, verified[key], version))
+            elif modified < cutoff and owned(path):
+                old.append((identity, path, version, config, modified))
+    plan = {}
+    for identity, path, version, config, modified in old:
+        for replacement, other, checked, current_version in replacements.get(identity, []):
+            if checked <= modified:
+                continue
+            if version and version not in locked:
+                # Across versions the crate target, features and path may all change.
+                if any(config[k] != other[k] for k in ('rustc','profile','rustflags','config','compile_kind')):
+                    continue
+                reason = 'obsolete ' + version
+            elif version != current_version:
+                continue
+            elif config == other or (not version and superseded(config, other, registered, PACKAGES[identity[0]])):
+                reason = 'superseded'
+            else:
+                continue
+            plan[path] = f'{reason}, verified {replacement}'
+            break
+    return plan, None
+
+
+def inventory(target):
+    """Account for hard-linked final binaries in their Cargo units first."""
+    totals = {}
+    links = {}
+    build = target/'debug/build'
+    for base, dirs, files in os.walk(target):
+        here = Path(base)
+        if here.is_relative_to(build) and len(here.relative_to(build).parts) >= 2:
+            unit = '/'.join(here.relative_to(build).parts[:2])
+        else:
+            unit = None
+        for name in files:
+            try:
+                item = (here/name).lstat()
+            except FileNotFoundError:
+                continue
+            identity = (item.st_dev, item.st_ino)
+            if item.st_nlink > 1:
+                if identity not in links or unit is not None:
+                    links[identity] = (unit, item.st_blocks * 512)
+                continue
+            totals[unit] = totals.get(unit, 0) + item.st_blocks * 512
+    for unit, size in links.values():
+        totals[unit] = totals.get(unit, 0) + size
+    return totals
+
+
+def storage_command(root, registered, *, apply, report, details=False):
+    target = root/'target'
+    tag = target/'CACHEDIR.TAG'
+    if report and not target.exists():
+        print('No shared target yet')
+        return
+    if not owned(tag) or not tag.read_text().startswith(storage.TAG):
+        raise RuntimeError('expected a Cargo-managed target in the primary checkout')
+    maximum = storage.gib_override('BLKIT_TEST_MAX_TARGET_GIB', storage.MAX_TARGET)
+    with contextlib.ExitStack() as stack:
+        try:
+            stack.enter_context(storage.guard(target))
+        except storage.Busy:
+            if not report:
+                raise
+            # Reading fingerprints would taint the active build's observations.
+            used = sum(inventory(target).values())
+            print(f'Shared target             {used / storage.GIB:7.3f} GiB')
+            print(f'Available headroom        {(maximum-used) / storage.GIB:7.3f} GiB')
+            print('Retirement deferred while a build or cleanup is active')
+            return
+        if apply:
+            stack.enter_context(idle(target))
+        runs = storage.history(target)
+        plan, blocked = retirement(root, registered, runs)
+        total = sum(path.stat().st_blocks * 512 for path in plan)
+        totals = inventory(target)
+        used = sum(totals.values())
+        kept = storage.protected(runs)
+        recent = sum(size for unit, size in totals.items() if unit in kept)
+        if details:
+            for unit, size in sorted(totals.items(), key=lambda row: -row[1]):
+                if unit:
+                    touches = {op: time.strftime('%Y-%m-%d %H:%M', time.localtime(info['seen'][unit]))
+                               for op, info in runs.items() if unit in info['seen']}
+                    stamps = (target/'debug/build'/unit/'fingerprint').glob('*.json')
+                    config = next((c for s in stamps if (c := configuration(s.with_suffix('')))), None)
+                    label = (f'profile={config["profile"]} features={sorted(config["features"])}'
+                             if config else 'unknown configuration')
+                    print(f'{size:12} {unit} {label} {touches}')
+        print(f'Shared target             {used / storage.GIB:7.3f} GiB')
+        print(f'Available headroom        {(maximum-used) / storage.GIB:7.3f} GiB')
+        print(f'Protected observations    {recent / storage.GIB:7.3f} GiB')
+        print(f'Other retained files      {(used-recent-total) / storage.GIB:7.3f} GiB')
+        print(f'Eligible for retirement   {total / storage.GIB:7.3f} GiB')
+        print(f'After cleanup             {(used-total) / storage.GIB:7.3f} GiB')
+        for op, info in sorted(runs.items()):
+            if run := info.get('latest'):
+                size = sum(totals.get(u, 0) for u in run['units'])
+                print(f'{op:12} {len(run["units"]):5} units, {size / storage.GIB:.3f} GiB retained, '
+                      f'{run["growth"] / storage.GIB:.3f} GiB peak growth')
+        if blocked:
+            print('Retirement deferred: ' + blocked)
+        for _, name in storage.pending(target):
+            print('Pending fixture recovery: ' + name)
+        if not report:
+            for path, reason in sorted(plan.items()):
+                print(f'{path.relative_to(root)}  {reason}')
+                if apply:
+                    path.unlink()
+            print(f'{"retired" if apply else "would retire"} {len(plan)} files ({total/storage.GIB:.3f} GiB)')
+
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--apply', action='store_true', help='remove the listed outputs')
-    parser.add_argument('--test-log', type=Path, help='passing full Cargo log for retiring older integration tests')
+    parser.add_argument('--test-log', type=Path, help='passing Cargo workspace log (full run unless --superseded-tests)')
+    parser.add_argument('--superseded-tests', action='store_true',
+                        help='only older matching test configurations, including recent and shared builds')
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument('--storage-report', action='store_true')
+    mode.add_argument('--storage-clean', action='store_true')
+    parser.add_argument('--details', action='store_true', help='list observed units and timestamps')
     args = parser.parse_args()
     if not sys.platform.startswith('linux'):
         parser.error('requires a Linux Cargo target')
@@ -171,11 +472,16 @@ def main():
     trees = [Path(os.fsdecode(field[9:])).resolve() for field in data.split(b'\0') if field.startswith(b'worktree ')]
     if not trees or trees[0] != ROOT:
         parser.error('run from the primary checkout')
-    clean(ROOT, set(trees), args.test_log, args.apply)
+    if args.storage_report or args.storage_clean:
+        if args.test_log or args.superseded_tests or (args.storage_report and args.apply):
+            parser.error('storage reporting and retirement use the guarded build history')
+        storage_command(ROOT, set(trees), apply=args.apply, report=args.storage_report, details=args.details)
+    else:
+        clean(ROOT, set(trees), args.test_log, args.apply, superseded_tests=args.superseded_tests)
 
 
 if __name__ == '__main__':
     try:
         main()
-    except (OSError, RuntimeError, subprocess.CalledProcessError) as error:
+    except (OSError, RuntimeError, ValueError, TypeError, KeyError, subprocess.CalledProcessError) as error:
         sys.exit(f'cleanup stopped: {error}')

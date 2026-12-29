@@ -132,6 +132,34 @@ The latest-report alias can change on the next build. Nested fixture
 builds are excluded. Track compilation time separately from test execution
 and compare runs with similar caches, profiles and job counts.
 
+### Shared target usage
+
+Run `mise run storage-report` from the primary Linux checkout before a
+delivery, before full verification and after a budget stop. It shows the
+allocated size of `target/`, remaining headroom, retained outputs and
+estimated savings. While a guarded build is active, only the size and
+headroom are available. Use `mise run storage-report -- --details` when
+idle to inspect package hashes, profiles, features and last observations.
+Hard links count once in the total. Several checks can use the same files,
+so their rows overlap.
+
+The Cargo wrapper tracks the primary target, including runs from feature
+worktrees that share it. On Linux it watches Cargo fingerprint reads and
+writes, including cache hits, and records newly created units. It keeps
+the last two successful sets per operation, recent observations and
+sampled peak growth under `target/.blkit-storage/`. No command arguments
+or environment values go into the history. The preflight compares past
+growth with available space. A warm build can underestimate the space a
+changed dependency will need. The [disk limits](../reference.md#build-storage)
+still apply throughout each build.
+
+Nested builds register uniquely named temporary packages before compilation.
+If a run is interrupted, the next guarded build checks for abandoned
+registrations before enforcing the budget. Recovery uses offline Cargo
+cleanup for the registered dev packages only, with the original manifest,
+an exited owner and an idle target. It preserves logs and scratch files.
+Normal fixture release can also finish above the build cap.
+
 ### Delivery cleanup
 
 After publication and worktree removal, run these commands in the primary
@@ -151,8 +179,84 @@ The log adds integration-test executables over 24 hours old when a newer
 executable for the same package and test passed. The log must end with
 `cargo-test-exit=0`. Omit `--test-log` if another worktree is registered or
 the log is unavailable. Defer cleanup while builds or tests are running.
+Both log-based modes preserve the last two successful sets per operation
+and all units observed within the last seven days.
 
-The command recognises the pinned toolchain's Linux debug output layout.
+Next, check the broader inventory. Save the preview, review each path
+and replacement and apply only when the target is idle and the plan is
+still appropriate. A deferred plan lists the missing evidence. Let normal
+development fill gaps in the history.
+
+```sh
+mise run storage-report
+mise run storage-clean
+mise run storage-clean -- --apply
+mise run storage-report
+```
+
+`storage-clean` requires the primary checkout to be the only registered
+worktree. The exact, unfiltered commands for `test-fast`, `test-local`,
+`test-generated`, `lint` (workspace Clippy), `check-features`, `lint-docs`
+and the serial full workspace test must have passed within seven days
+with the current workspace manifests and lockfile. Incomplete monitoring
+blocks retirement. A failed check cannot certify a replacement.
+
+The planner protects both successful sets for each operation and all
+observations from the last seven days, including failed attempts. An
+unobserved file over 24 hours old still needs positive evidence. The tool
+checks rustc dep-info, Cargo fingerprints, source location, ownership,
+file format and a verified replacement for the same crate, target and
+output type. It recognises BLKit outputs and crates.io library builds.
+Compiler, flags, profile and configuration must match. For a version still
+in the lockfile it also checks features and source identity, allowing
+the BLKit feature additions described below. A removed dependency version
+needs a verified version from the current lockfile. Cargo can rebuild
+retired outputs if a different dependency combination needs them again.
+The tool preserves linked files, unknown outputs, source caches, build
+scripts, release builds, logs and container storage.
+
+### Recovering space between deliveries
+
+A budget stop can occur while several feature worktrees share a target.
+Stop builds in **all** of them. From the primary checkout, use the last
+successful full workspace log for an explicit, tests-only preview.
+
+```sh
+mise run clean-delivery -- --superseded-tests --test-log "$full_log"
+```
+
+If that log has no matching replacements, run whole test targets that
+already built in the current workspace, provided the runner has headroom.
+For example, capture a separate log for
+`python3 tools/cargo-test.py test --locked --workspace --lib --test engine -- --test-threads=1`.
+Record the command and its actual exit status using the same log format.
+Only use this targeted log with `--superseded-tests`. Each binary must pass
+its entire test set. Full verification still requires the serial workspace
+run before publication.
+
+Check the paths and replacement names before repeating the command with
+`--apply`. Keep the preview and result in the delivery record. This mode
+allows recent binaries and registered worktrees. It requires a newer
+unfiltered pass for the same package and integration or library test, with
+the tested executable still present and unchanged since the log. Require
+matching compiler, target, profile, flags and configuration. Dependencies
+and dep-info can differ. Feature lists must match unless the package has
+added features. In that case every registered worktree must declare the
+new set and the replacement must enable all previously active features.
+Keep variants still selectable from the same manifest. A worktree that
+needs an older dependency combination can rebuild it.
+Skip this step if another process relies on a specific cached test binary.
+
+Cargo can retain several builds of the same library when generated roles
+or test configurations select different features on a transitive dependency.
+For example, the Turso SDK crates in the pinned version each produce a Rust
+library, a static archive and a shared library per build. Their aggregate
+size in a shared target reflects multiple dependency selections. Use
+`du -sh target/debug/build/turso*` to check the contribution locally.
+Only the separate `storage-clean` command can retire superseded dependency
+outputs.
+
+The `clean-delivery` command recognises the pinned toolchain's Linux debug output layout.
 It leaves dependencies, linked files, unknown outputs, logs and failed
 test scratch directories in place. If the command cannot establish
 ownership or obtain the locks, record what it skipped and why. Never

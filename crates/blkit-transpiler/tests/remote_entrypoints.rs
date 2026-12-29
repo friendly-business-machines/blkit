@@ -62,35 +62,33 @@ fn rejected(binary: &Path, args: &[&str], env: &[(&str, &str)], expected: &str) 
 #[test]
 fn generated_remote_entrypoints_validate_arguments_and_configuration_before_io() {
     // Build each independently selected role, including both split packages and compatibility worker.
-    let projects: Vec<_> = [
+    for kind in [
         "api-only",
         "worker-only",
         "api-worker",
         "api-worker-split",
         "worker",
-    ]
-    .into_iter()
-    .map(Generated::new)
-    .collect();
-    let mut roles = Vec::new();
-    for (index, project) in projects.iter().enumerate() {
-        let target = project.build(false);
-        let mode = match project.build_target {
-            "api-only" => "api",
-            "api-worker" => "api-worker",
-            _ => "worker",
-        };
-        roles.push((index, target.join(format!("{}-{mode}", project.name)), mode));
-        if project.build_target == "api-worker-split" {
-            roles.push((
-                index,
-                project.build(true).join(format!("{}-api", project.name)),
-                "api",
-            ));
-        }
+    ] {
+        check_project(Generated::new(kind));
     }
-    for (index, binary, mode) in &roles {
-        let root = &projects[*index].root;
+}
+
+fn check_project(project: Generated) {
+    let target = project.build(false);
+    let mode = match project.build_target {
+        "api-only" => "api",
+        "api-worker" => "api-worker",
+        _ => "worker",
+    };
+    let mut roles = vec![(target.join(format!("{}-{mode}", project.name)), mode)];
+    if project.build_target == "api-worker-split" {
+        roles.push((
+            project.build(true).join(format!("{}-api", project.name)),
+            "api",
+        ));
+    }
+    for (binary, mode) in &roles {
+        let root = &project.root;
         let malformed = root.join(SENTINEL);
         fs::write(&malformed, format!("not dotenv {SENTINEL} '\n")).unwrap();
         let malformed = malformed.to_str().unwrap();
@@ -398,8 +396,15 @@ fn generated_remote_entrypoints_validate_arguments_and_configuration_before_io()
         );
         println!(
             "validated {} ({mode}): {}",
-            projects[*index].build_target,
+            project.build_target,
             binary.display()
+        );
+    }
+    drop(project);
+    for (binary, _) in roles {
+        assert!(
+            !binary.exists(),
+            "previous fixture still occupies the target"
         );
     }
 }

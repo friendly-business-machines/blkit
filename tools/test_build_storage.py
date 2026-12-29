@@ -1,0 +1,168 @@
+"""Linux integration tests for BLKit's Cargo inventory and recovery."""
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from unittest.mock import patch
+
+import blkit_storage as storage
+
+
+@unittest.skipUnless(sys.platform == "linux", "Linux Cargo layout")
+class Tracking(unittest.TestCase):
+    def setUp(self):
+        parent = Path(os.environ.get('CARGO_TARGET_DIR', Path(__file__).resolve().parents[1] / 'target'))
+        tmp = tempfile.TemporaryDirectory(dir=parent if parent.is_dir() else None)
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name).resolve()
+        self.target = self.root / 'target'
+        self.build = self.target / 'debug/build'
+        self.build.mkdir(parents=True)
+        (self.root / 'Cargo.lock').write_text('[[package]]\nname="example"\nversion="1.0.0"\n')
+        self.units = ['example/' + letter * 16 for letter in 'abc']
+        for unit in self.units:
+            (self.build / unit / 'fingerprint').mkdir(parents=True)
+            (self.build / unit / 'fingerprint/lib-example').write_text('a' * 16)
+
+    def test_reads_and_new_units_only_and_no_command_secrets(self):
+        with storage.tracking(self.target, self.root, ['test','--','secret-value']) as usage:
+            (self.build / self.units[0] / 'fingerprint/lib-example').read_bytes()
+            new = 'example/' + 'd' * 16
+            (self.build / new / 'fingerprint').mkdir(parents=True)
+            usage.finish(0, 1024)
+        history = storage.history(self.target)
+        self.assertEqual(set(history['test']['latest']['units']), {self.units[0], new})
+        self.assertNotIn('secret-value', str(history))
+        self.assertEqual(history['test']['latest']['growth'], 1024)
+
+    def test_failed_run_never_replaces_success_and_old_observations_expire(self):
+        a,b,c = self.units
+        for name, code in [(a,0),(b,0),(c,1)]:
+            storage.record(self.target, self.root, 'full', [name], code, 10)
+        info = storage.history(self.target)['full']
+        self.assertEqual(info['latest']['units'], [b])
+        self.assertEqual(info['previous']['units'], [a])
+        self.assertIn(c, info['seen'])
+        self.assertFalse(storage.confirmed(self.root, 'full', info))
+        storage.record(self.target, self.root, 'full', [b], 0, 5)
+        info = storage.history(self.target)['full']
+        self.assertTrue(storage.confirmed(self.root, 'full', info))
+        self.assertEqual(storage.protected({'full': info}), {a,b,c})
+        with patch.object(time, 'time', return_value=time.time()+10*86400):
+            self.assertEqual(storage.protected({'full': info}), {b})
+            self.assertFalse(storage.confirmed(self.root, 'full', info))
+        (self.root / 'Cargo.lock').write_text('different')
+        self.assertFalse(storage.confirmed(self.root, 'full', info))
+
+    def test_monitor_drains_bursts_while_a_build_is_busy(self):
+        files = [self.build / unit / 'fingerprint/lib-example' for unit in self.units]
+        with storage.tracking(self.target, self.root, ['test']) as usage:
+            for i in range(20000):
+                files[i % len(files)].read_bytes()
+            usage.finish(0, 0)
+        self.assertEqual(storage.history(self.target)['test']['latest']['units'], self.units)
+        self.assertFalse((self.target / '.blkit-storage/test.incomplete').exists())
+
+    def test_queue_overflow_blocks_cleanup_even_if_build_succeeds(self):
+        with storage.tracking(self.target, self.root, ['test']) as usage:
+            usage.lost = True
+            usage.finish(0, 0)
+        self.assertFalse(storage.history(self.target)['test']['ok'])
+        self.assertTrue((self.target / '.blkit-storage/test.incomplete').exists())
+
+    def test_operation_identity_is_conservative(self):
+        full = 'test --all --workspace -- --test-threads=1'.split()
+        self.assertEqual(storage.operation(full), 'full')
+        for command in [full + ['filter'], full + ['--ignored'], full[:-1], ['test','--workspace']]:
+            self.assertNotEqual(storage.operation(command), 'full')
+        self.assertEqual(storage.operation(['nextest','run','--locked','--workspace','--profile','local']), 'local')
+        self.assertEqual(storage.operation(['test','--locked','-p','blkit-transpiler','--test','generated',
+                                            '--','--test-threads=1']), 'generated')
+
+    def test_workspace_manifest_change_requires_reverification(self):
+        manifest = self.root / 'Cargo.toml'
+        manifest.write_text('[workspace]\nmembers=[]\n')
+        storage.record(self.target, self.root, 'full', self.units, 0, 1)
+        info = storage.history(self.target)['full']
+        manifest.write_text('[workspace]\nmembers=[]\nresolver="2"\n')
+        self.assertFalse(storage.confirmed(self.root, 'full', info))
+
+    def test_missing_coverage_and_inotify_failure_block_retirement(self):
+        storage.record(self.target, self.root, 'full', self.units, 0, 100)
+        with patch.object(storage, 'observe', side_effect=OSError("watch limit")):
+            with storage.tracking(self.target, self.root, ['test','--all','--workspace','--','--test-threads=1']) as usage:
+                usage.finish(0, 0)
+        self.assertFalse(storage.confirmed(self.root, 'full', storage.history(self.target)['full']))
+
+    def test_abandoned_manifest_requires_unchanged_registered_identity(self):
+        scratch = self.target/'blkit-tmp/run-abc'
+        package = 'remote_worker_1234_Abc123'
+        manifest = scratch/package/'.blkit/Cargo.toml'
+        manifest.parent.mkdir(parents=True)
+        original = f'[package]\nname="{package}"\nversion="0.0.0"\n'
+        manifest.write_text(original)
+        storage.register(self.target, scratch, manifest)
+        self.assertEqual(list(storage.pending(self.target)), [(manifest,package)])
+        manifest.write_text(original.replace(package, 'serde'))
+        self.assertFalse(list(storage.pending(self.target)))
+        storage.register(self.target, scratch, manifest)
+        self.assertFalse(list(storage.pending(self.target)))
+        manifest.write_text(original)
+        storage.unregister(self.target, manifest)
+        self.assertFalse(list(storage.pending(self.target)))
+
+    def test_unregistered_or_ambiguous_packages_are_untouched(self):
+        for name in ['blkit-core','serde','unrelated','remote_worker_1234_Abc123']:
+            scratch = self.target/'blkit-tmp/run-a'
+            manifest = scratch/name/'.blkit/Cargo.toml'
+            manifest.parent.mkdir(parents=True)
+            manifest.write_text(f'[package]\nname="{name}"\nversion="0.0.0"\n')
+            (self.build/name).mkdir()
+            storage.register(self.target, scratch, manifest)
+        self.assertFalse(list(storage.pending(self.target)))
+
+
+    def test_recovery_releases_only_registered_package_and_keeps_diagnostics(self):
+        scratch = self.target / 'blkit-tmp/run-abc'
+        name = 'remote_worker_1234_Abc123'
+        project = scratch / name / '.blkit'
+        manifest = project / 'Cargo.toml'
+        (project / 'src').mkdir(parents=True)
+        (project / 'src/main.rs').write_text('fn main() {}')
+        manifest.write_text(f'[package]\nname="{name}"\nversion="0.0.0"\nedition="2024"\n')
+        runner = str(Path(__file__).with_name('cargo-test.py'))
+        env = dict(os.environ, CARGO_TARGET_DIR=str(self.target), TMPDIR=str(scratch))
+        try:
+            # Initialise Cargo's tag for the temporary target.
+            (self.target/'CACHEDIR.TAG').write_text(storage.TAG)
+            subprocess.run([sys.executable, runner,'--nested','build','--offline','--manifest-path',str(manifest)],
+                           env=env,check=True,capture_output=True)
+            binary = self.target/'debug'/name
+            self.assertTrue(binary.exists())
+            self.assertEqual(list(storage.pending(self.target)), [(manifest, name)])
+            (scratch/'diagnostics').write_text('retain')
+            storage.recover(self.target)
+            self.assertTrue(binary.exists(), 'the fixture owner is still alive')
+            with patch.object(storage, 'owner_alive', return_value=False):
+                storage.recover(self.target)
+            self.assertFalse(binary.exists())
+            self.assertTrue(manifest.exists())
+            self.assertTrue((scratch/'diagnostics').exists())
+            self.assertFalse(list(storage.pending(self.target)))
+        except subprocess.CalledProcessError as error:
+            self.fail(error.stderr.decode())
+
+    def test_cleanup_serializes_with_guard_and_ignores_unsafe_inventory(self):
+        with storage.guard(self.target):
+            with self.assertRaises(RuntimeError):
+                with storage.guard(self.target):
+                    self.fail('overlapping cleanup')
+        target = self.root/'other'
+        target.mkdir()
+        (target/'.blkit-storage').symlink_to(self.target)
+        with self.assertRaises(RuntimeError):
+            storage.history(target)

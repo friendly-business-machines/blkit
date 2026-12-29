@@ -115,6 +115,16 @@ raw = true
 description = "Preview obsolete BLKit outputs in the primary target. Pass --apply to remove them"
 run = "python3 tools/clean-delivery.py"
 
+[tasks.storage-report]
+raw = true
+description = "Show shared target usage, peak growth and cleanup eligibility"
+run = "python3 tools/clean-delivery.py --storage-report"
+
+[tasks.storage-clean]
+raw = true
+description = "Preview verified superseded outputs. Pass --apply to remove them"
+run = "python3 tools/clean-delivery.py --storage-clean"
+
 [tasks.test-generated]
 raw = true
 description = "Run generated consumers in batches or select individual tests by name"

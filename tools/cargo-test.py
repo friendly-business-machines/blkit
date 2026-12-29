@@ -18,8 +18,10 @@ import tempfile
 import time
 
 ROOT = Path(__file__).resolve().parents[1]
-GIB = 1024**3
-MAX_TARGET = 32 * GIB
+sys.path.insert(0, str(ROOT / 'tools'))  # Also loaded through runpy by tests.
+import blkit_storage as storage
+GIB = storage.GIB
+MAX_TARGET = storage.MAX_TARGET
 WARN_TARGET = 24 * GIB
 MIN_FREE = 10 * GIB
 
@@ -64,7 +66,7 @@ def allocated_bytes(root):
 
 def check_limits(target_size, free_spaces, max_target=MAX_TARGET, min_free=MIN_FREE):
     if target_size > max_target:
-        raise RuntimeError(f"test target exceeds {max_target / GIB:g} GiB; stop and inspect its owned artifacts")
+        raise RuntimeError(f"test target exceeds {max_target / GIB:g} GiB. Inspect with mise run storage-report")
     for path, free in free_spaces:
         if free < min_free:
             raise RuntimeError(f"less than {min_free / GIB:g} GiB free on {path}; refusing further test builds")
@@ -85,19 +87,6 @@ def supervised(target):
         return False
 
 
-def gib_override(name, default):
-    raw = os.environ.get(name)
-    if raw is None:
-        return default
-    try:
-        amount = int(raw)
-    except ValueError:
-        amount = 0
-    if amount <= 0 or not raw.isascii() or not raw.isdecimal():
-        raise RuntimeError(f'{name} must be a positive whole number of GiB')
-    return amount * GIB
-
-
 class DiskBudget:
     def __init__(self, max_target=MAX_TARGET, min_free=MIN_FREE, warn_target=WARN_TARGET):
         self.max_target = max_target
@@ -107,11 +96,11 @@ class DiskBudget:
 
     @classmethod
     def from_env(cls):
-        maximum = gib_override('BLKIT_TEST_MAX_TARGET_GIB', MAX_TARGET)
-        warning = gib_override('BLKIT_TEST_WARN_TARGET_GIB', min(WARN_TARGET, maximum))
+        maximum = storage.gib_override('BLKIT_TEST_MAX_TARGET_GIB', MAX_TARGET)
+        warning = storage.gib_override('BLKIT_TEST_WARN_TARGET_GIB', min(WARN_TARGET, maximum))
         if warning > maximum:
             raise RuntimeError('BLKIT_TEST_WARN_TARGET_GIB cannot exceed BLKIT_TEST_MAX_TARGET_GIB')
-        return cls(maximum, gib_override('BLKIT_TEST_MIN_FREE_GIB', MIN_FREE), warning)
+        return cls(maximum, storage.gib_override('BLKIT_TEST_MIN_FREE_GIB', MIN_FREE), warning)
 
     def check_disk(self, target, *, nested=False):
         paths = [target, ROOT]
@@ -290,14 +279,23 @@ def seed_lockfile(manifest, scratch, args):
 
 def main(args):
     budget = DiskBudget.from_env()
+    target = Path(option(args, '--target-dir') or os.environ.get('CARGO_TARGET_DIR', ROOT / 'target')).resolve()
+    primary = ROOT.parent.parent if ROOT.parent.name == '.worktree' else ROOT
+    tracked = (sys.platform == 'linux' and args and args[0] != '--nested'
+               and target == primary / 'target')
     try:
+        if tracked:
+            prepare_target(target)
+            with storage.guard(target):
+                storage.recover(target)
+                return execute(args, budget, tracked=target)
         return execute(args, budget)
     finally:
         if args[:1] != ['--nested'] and budget.peak:
             print(f'blkit test target peak: {budget.peak / GIB:.2f} GiB', file=sys.stderr)
 
 
-def execute(args, budget):
+def execute(args, budget, *, tracked=None):
     nested = bool(args and args[0] == '--nested')
     if nested:
         args = args[1:]
@@ -324,7 +322,8 @@ def execute(args, budget):
     # Probe before metadata too: metadata may update locks/download registry data.
     target = Path(env.get('CARGO_TARGET_DIR', ROOT / 'target'))
     prepare_target(target)
-    budget.check_disk(target, nested=nested)
+    if not release:
+        budget.check_disk(target, nested=nested)
     data = metadata(manifest, env) if cleanup or not explicit_target else None
     if not explicit_target:
         target = Path(data['target_directory']).resolve()
@@ -342,6 +341,11 @@ def execute(args, budget):
     if nested and inherited.parent == scratch and inherited.name.startswith('run-'):
         scratch = inherited
     packages = disposable_packages(manifest, data, scratch) if cleanup else []
+    monitor = contextlib.nullcontext()
+    start_size = budget.peak
+    if tracked == target:
+        storage.preflight(target, args, start_size, budget.max_target, budget.warn_target)
+        monitor = storage.tracking(target, ROOT, args)
     private = not nested and args[0] in ('test', 'nextest')
     # Keep a timestamped build report per suite. Generating one for each
     # disposable consumer would flood the shared target with reports.
@@ -355,18 +359,24 @@ def execute(args, budget):
     context = nested_lock(target, budget) if nested else contextlib.nullcontext()
     status = None
     try:
-        with context:
+        with context, monitor as usage:
             if release:
                 clean_generated(manifest, packages, target, env)
+                storage.unregister(target, manifest)
                 return 0
             if nested:
                 seed_lockfile(manifest, scratch, args)
+                if sys.platform == 'linux' and args[0] in ('build', 'test', 'check'):
+                    storage.register(target, scratch, manifest)
             try:
                 status = run(['cargo', *args], target, env, budget=budget, nested=nested)
+                if usage:
+                    usage.finish(status, budget.peak - start_size)
                 return status
             finally:
                 if cleanup:
                     clean_generated(manifest, packages, target, env)
+                    storage.unregister(target, manifest)
     finally:
         if private:
             if status == 0:

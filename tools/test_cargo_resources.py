@@ -83,6 +83,22 @@ class CargoResources(unittest.TestCase):
                 run.assert_not_called()
                 clean.assert_not_called()
 
+    def test_over_budget_allows_only_release_of_disposable_packages(self):
+        with self.temporary_directory() as tmp, patch.object(BUILD, 'allocated_bytes', return_value=2*BUILD.GIB):
+            target = Path(tmp) / 'target'
+            project = target / 'blkit-tmp' / 'fixture'
+            self.crate(project, 'example', '')
+            args = ['--target-dir', str(target), '--manifest-path', str(project / 'Cargo.toml')]
+            with patch.dict(os.environ, BLKIT_TEST_MAX_TARGET_GIB='1'), patch.object(BUILD, 'clean_generated') as clean:
+                with self.assertRaisesRegex(RuntimeError, 'exceeds'):
+                    BUILD.main(['--nested', 'build', *args])
+                BUILD.main(['--nested', '--release-generated', *args])
+                self.assertEqual(clean.call_args.args[1], {'example'})
+                with self.assertRaisesRegex(RuntimeError, 'disposable'):
+                    BUILD.main(['--nested', '--release-generated', '--target-dir', str(target),
+                                '--manifest-path', str(BUILD.ROOT/'Cargo.toml')])
+                clean.assert_called_once()
+
     def test_extension_cleanup_preserves_external_dependency(self):
         with self.temporary_directory() as tmp:
             target = Path(tmp) / 'target'
@@ -424,6 +440,261 @@ class DeliveryCleanup(unittest.TestCase):
         with patch('sys.stdout', new_callable=io.StringIO) as output:
             self.cleanup.clean(self.root, {self.root, *registered}, log, apply)
             return output.getvalue()
+
+    def executable_fixture(self, key, *, unit=False, **changes):
+        if unit:
+            path = self.artifact(key, 'crates/blkit-transpiler/src/lib.rs',
+                                 name='blkit_transpiler', crate='blkit-transpiler')
+        else:
+            path = self.artifact(key, 'crates/blkit-core/tests/engine.rs', name='engine')
+        directory = path.parent.parent / 'fingerprint'
+        directory.mkdir()
+        record = directory / ('test-lib-blkit_transpiler.json' if unit
+                              else 'test-integration-test-engine.json')
+        record.with_suffix('').write_text('0' * 16)
+        data = dict(rustc=1, features='[]', declared_features='[]', target=2, profile=3,
+                    path=4, rustflags=[], config=5, compile_kind=0, deps=[[key]], local=[key])
+        record.write_text(json.dumps({**data, **changes}))
+        return path
+
+
+    def test_storage_report_counts_links_once_including_files_outside_units(self):
+        unit = self.executable_fixture('1')
+        os.link(unit, self.debug / 'alias')
+        other = self.target / 'log'
+        other.write_text('evidence')
+        os.link(other, self.target / 'log-copy')
+        self.assertEqual(sum(self.cleanup.inventory(self.target).values()), BUILD.allocated_bytes(self.target))
+
+    def test_storage_report_available_during_build_but_cleanup_refused(self):
+        with self.cleanup.storage.guard(self.target), patch('sys.stdout', new_callable=io.StringIO) as out:
+            self.cleanup.storage_command(self.root, {self.root}, apply=False, report=True)
+            self.assertIn('active', out.getvalue())
+            with self.assertRaises(RuntimeError):
+                self.cleanup.storage_command(self.root, {self.root}, apply=True, report=False)
+
+    def test_storage_blocks_interrupted_or_inconsistent_observations(self):
+        old = self.executable_fixture('1')
+        current = self.executable_fixture('2')
+        os.utime(old, (1, 1))
+        self.enable_inventory([current])
+        marker = self.target / '.blkit-storage/other.incomplete'
+        marker.touch()
+        self.assertFalse(self.plan())
+        marker.unlink()
+        record = self.target / '.blkit-storage/full.json'
+        data = json.loads(record.read_text())
+        data['seen'] = {}
+        record.write_text(json.dumps(data))
+        with self.assertRaises(ValueError):
+            self.plan()
+
+    def test_storage_plan_requires_verified_same_target_and_protects_recent_runs(self):
+        old = self.executable_fixture('1')
+        current = self.executable_fixture('2')
+        inactive = self.executable_fixture('3', features='["extra"]')
+        wrong = self.executable_fixture('4', profile=4)
+        for file in (old, inactive, wrong):
+            os.utime(file, (1,1))
+        self.enable_inventory([current])
+        self.assertEqual(list(self.plan()), [old])
+        self.assertFalse(self.plan({self.tree}))
+        self.enable_inventory([old])
+        self.enable_inventory([current])
+        self.assertFalse(self.plan())
+
+    def enable_inventory(self, files):
+        (self.root/'Cargo.lock').write_text('[[package]]\nname="example"\nversion="1.0.0"\n')
+        storage = self.cleanup.storage
+        units = [f.parent.parent.relative_to(self.debug/'build').as_posix() for f in files]
+        for name in storage.COMMANDS:
+            storage.record(self.target, self.root, name, units, 0, 100)
+
+    def plan(self, more=()):
+        return self.cleanup.retirement(self.root, {self.root, *more}, self.cleanup.storage.history(self.target))[0]
+
+    def dependency(self, key, version='1.0.0', suffix='rlib', **overrides):
+        name = 'example'
+        unit = self.debug/'build'/name/(key*16)
+        source = self.root/'registry/src/index.crates.io-1234'/f'example-{version}'/'src/lib.rs'
+        source.parent.mkdir(parents=True, exist_ok=True)
+        source.touch()
+        out = unit/'out'
+        out.mkdir(parents=True)
+        binary = out/f'libexample.{suffix}'
+        binary.write_bytes(b'!<arch>\n')
+        (out/'example.d').write_text(f'{binary}: {source}\n')
+        fp = unit/'fingerprint'
+        fp.mkdir()
+        (fp/'lib-example').write_text('0'*16)
+        data = dict(rustc=1, features='[]', declared_features='[]', target=2, profile=3,
+                    path=4, rustflags=[], config=5, compile_kind=0, deps=[[key]], local=[key])
+        (fp/'lib-example.json').write_text(json.dumps({**data, **overrides}))
+        return binary
+
+    def test_storage_retires_only_verified_outputs_and_obsolete_registry_versions(self):
+        old = self.dependency('1')
+        obsolete = self.dependency('2','0.9.0',path=7,target=8)
+        current = self.dependency('3')
+        unknown = self.dependency('4',unexpected=True)
+        extras = self.dependency('5',features='["a"]',declared_features='["a"]')
+        missing = self.dependency('6')
+        missing.with_name('example.d').unlink()
+        linked = self.dependency('7')
+        os.link(linked,self.root/'keep')
+        foreign = self.dependency('8')
+        foreign.with_name('example.d').write_text(f'{foreign}: /tmp/not-my-crate.rs\n')
+        for file in (old,obsolete,unknown,extras,missing,linked,foreign):
+            os.utime(file,(1,1))
+        with patch.dict(os.environ,CARGO_HOME=str(self.root)):
+            self.assertFalse(self.plan())
+            self.enable_inventory([current])
+            self.assertEqual(set(self.plan()), {old,obsolete})
+            with patch('sys.stdout', new_callable=io.StringIO) as out:
+                self.cleanup.storage_command(self.root, {self.root}, apply=False, report=True, details=True)
+            self.assertIn('headroom', out.getvalue())
+            self.assertIn('profile=3', out.getvalue())
+            self.assertTrue(old.exists())
+            with patch('sys.stdout',new_callable=io.StringIO):
+                self.cleanup.storage_command(self.root,{self.root},apply=True,report=False)
+            self.assertFalse(old.exists() or obsolete.exists())
+            self.assertTrue(all(p.exists() for p in (current,unknown,extras,linked,missing,foreign)))
+            self.assertFalse(self.plan())
+
+    def test_storage_preserves_unrecognised_sources_and_malformed_metadata(self):
+        malformed = self.dependency('1', 'malformed')
+        corrupt = self.dependency('2', '0.9.0', rustc=True)
+        current = self.dependency('3')
+        for file in (malformed, corrupt):
+            os.utime(file, (1, 1))
+        alias = self.root / 'cargo-home'
+        alias.symlink_to(self.root)
+        with patch.dict(os.environ, CARGO_HOME=str(alias)):
+            self.enable_inventory([current])
+            self.assertFalse(self.plan())
+            old = self.dependency('4', '0.9.0')
+            os.utime(old, (1, 1))
+            self.assertEqual(list(self.plan()), [old])
+
+    def test_storage_never_trusts_missing_evidence_or_changed_lockfile(self):
+        current = self.dependency('1')
+        old = self.dependency('2')
+        os.utime(old,(1,1))
+        with patch.dict(os.environ,CARGO_HOME=str(self.root)):
+            self.enable_inventory([current])
+            self.assertEqual(list(self.plan()), [old])
+            (self.target/'.blkit-storage/full.json').unlink()
+            self.assertFalse(self.plan())
+            self.enable_inventory([current])
+            (self.root/'Cargo.lock').write_text('changed')
+            self.assertFalse(self.plan())
+            current.unlink()
+            self.assertFalse(self.plan())
+
+
+    def test_log_cleanup_also_protects_recently_used_test_variants(self):
+        old = self.executable_fixture('1')
+        current = self.executable_fixture('2')
+        os.utime(old, (1, 1))
+        self.log.write_text(f'     Running tests/engine.rs ({current})\n'
+                            'test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out\n'
+                            'blkit test target peak: 1.00 GiB\ncargo-test-exit=0\n')
+        self.enable_inventory([old])
+        self.enable_inventory([current])
+        for strict in (True, False):
+            with patch('sys.stdout', new_callable=io.StringIO):
+                self.cleanup.clean(self.root, {self.root}, self.log, True, superseded_tests=strict)
+            self.assertTrue(old.exists())
+
+    def test_shared_target_requires_matching_cargo_records_and_passed_replacement(self):
+        # A dependency-only rebuild can supersede a test within minutes.
+        binary = self.executable_fixture
+        old = binary('1')
+        feature = binary('2', features='["extra"]')
+        profile = binary('3', profile=42)
+        missing = self.artifact('4', 'crates/blkit-core/tests/engine.rs', name='engine')
+        broken = binary('5')
+        next((broken.parent.parent / 'fingerprint').glob('*.json')).write_text('{')
+        unknown = binary('8', unexpected=1)
+        changed_flags = binary('9', rustflags=['-Ctarget-cpu=native'])
+        current = binary('6')
+        newer = binary('7')
+        now = current.stat().st_mtime_ns
+        for item in [old, feature, profile, missing, broken, unknown, changed_flags]:
+            os.utime(item, ns=(now - 1000000000, now - 1000000000))
+
+        def clean(apply=False):
+            with patch('sys.stdout', new_callable=io.StringIO) as output:
+                self.cleanup.clean(self.root, {self.root, self.tree}, self.log, apply,
+                                   superseded_tests=True)
+                return output.getvalue()
+
+        self.log.write_text(f'     Running tests/engine.rs ({current})\n'
+                            'test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out\n'
+                            'blkit test target peak: 1.00 GiB\ncargo-test-exit=0\n')
+        complete = self.log.read_text()
+        self.log.write_text(complete.replace('0 filtered out', '3 filtered out'))
+        with self.assertRaises(RuntimeError):
+            clean(True)
+        self.log.write_text(complete)
+        self.assertIn(old.name, clean())
+        self.assertTrue(old.exists())
+        import fcntl
+        with (self.debug / '.cargo-lock').open('rb') as busy:
+            fcntl.flock(busy, fcntl.LOCK_EX)
+            with self.assertRaises(BlockingIOError):
+                clean(True)
+        self.assertTrue(old.exists())
+        clean(True)
+        self.assertFalse(old.exists())
+        preserved = [feature, profile, missing, broken, unknown, changed_flags, newer, current]
+        self.assertTrue(all(p.exists() for p in preserved))
+        self.assertIn('0 files', clean(True))
+        with self.assertRaises(RuntimeError):
+            self.cleanup.clean(self.root, {self.root}, None, True, superseded_tests=True)
+
+    def test_only_retire_obsolete_features_after_every_worktree_moves_on(self):
+        old = self.executable_fixture('1', features='["a"]', declared_features='["a"]')
+        current = self.executable_fixture('2', features='["a","b"]', declared_features='["a","b"]')
+        selectable = self.executable_fixture('3', features='["a"]', declared_features='["a","b"]')
+        for item in [old, selectable]:
+            os.utime(item, (1, 1))
+        self.log.write_text(f'     Running tests/engine.rs ({current})\n'
+                            'test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out\n'
+                            'blkit test target peak: 1.00 GiB\ncargo-test-exit=0\n')
+
+        def retire():
+            with patch('sys.stdout', new_callable=io.StringIO):
+                self.cleanup.clean(self.root, {self.root, self.tree}, self.log, True,
+                                   superseded_tests=True)
+        for tree in [self.root, self.tree]:
+            manifest = tree / 'crates/blkit-core/Cargo.toml'
+            manifest.parent.mkdir(parents=True)
+            manifest.write_text('[features]\na = []\n')
+            retire()
+            self.assertTrue(old.exists())
+            manifest.write_text('[features]\na = []\nb = []\n')
+        manifest.write_text('invalid')
+        retire()
+        self.assertTrue(old.exists())
+        manifest.write_text('[features]\na = []\nb = []\n')
+        retire()
+        self.assertFalse(old.exists())
+        self.assertTrue(selectable.exists() and current.exists())
+
+    def test_library_test_needs_matching_unit_pass_and_dep_info(self):
+        old, other, current = [self.executable_fixture(k, unit=True) for k in '123']
+        os.utime(old, (1, 1))
+        os.utime(other, (1, 1))
+        other.with_suffix('.d').write_text(f'{other}: crates/blkit-transpiler/src/main.rs\n')
+        self.log.write_text(f'     Running unittests src/lib.rs ({current})\n'
+                            'test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out\n'
+                            'blkit test target peak: 1.00 GiB\ncargo-test-exit=0\n')
+        with patch('sys.stdout', new_callable=io.StringIO):
+            self.cleanup.clean(self.root, {self.root, self.tree}, self.log, True,
+                               superseded_tests=True)
+        self.assertFalse(old.exists())
+        self.assertTrue(other.exists() and current.exists())
 
     def test_removed_worktree_only_and_idempotent(self):
         source = 'crates/blkit-core/src/lib.rs'

@@ -54,7 +54,8 @@ evidence=$(mktemp -d "${CARGO_TARGET_DIR:?}/delivery.XXXXXX") || exit 1
 cat "$evidence/environment.log"
 ```
 
-- Check disk headroom against the [test budgets](../reference.md#build-storage) and
+- From the primary checkout, record [`mise run storage-report`](rust-tooling.md#shared-target-usage).
+  Compare disk headroom against the [test budgets](../reference.md#build-storage) and
   previous peak. At the warning threshold, report the size, age and
   ownership of old project executables. Preserve shared caches and active
   builds. Verify both the container endpoint and CLI before long runs.
@@ -102,7 +103,8 @@ cat "$evidence/environment.log"
 1. Fetch and rebase the clean feature branch onto the latest
    `origin/experiment-01`. Resolve integration issues, preserving both
    changes. Recheck affected work and repeat verification after integration
-   changes. Complete full verification on the integrated implementation.
+   changes. Check the primary target's storage report again before full
+   verification on the integrated implementation.
    Require a passing full run before merging, even when the starting
    baseline was reused. Record the base and verified pre-sync commit IDs.
    Capture both output streams in a fresh file and record the actual
@@ -144,8 +146,9 @@ cat "$evidence/environment.log"
    force-remove a worktree.
 6. From the primary checkout, [preview and retire obsolete BLKit
    outputs](rust-tooling.md#delivery-cleanup) using the passing full log.
-   Record the space reclaimed or the reason for deferral. Preserve shared
-   dependencies, active builds and other worktrees.
+   Then preview `mise run storage-clean` and review the verified replacements
+   before applying. Record the before and after sizes or the reason for
+   deferral. Preserve active builds, shared caches and other worktrees.
 7. Link the tested revision and full run to the final feature tip and
    published squash commit in the delivery record. Check the intervening
    diff and note any differences for the next baseline. Summarize failures,
