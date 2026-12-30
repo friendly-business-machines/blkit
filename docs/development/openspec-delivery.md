@@ -104,8 +104,9 @@ cat "$evidence/environment.log"
 1. Fetch and rebase the clean feature branch onto the latest
    `origin/experiment-01`. Resolve integration issues, preserving both
    changes. Recheck affected work and repeat verification after integration
-   changes. Check the primary target's storage report again before full
-   verification on the integrated implementation.
+   changes. Run `just check-flake` on the clean rebased feature branch.
+   Stop if it fails and resolve the failure before full verification.
+   Check the primary target's storage report again before the full run.
    Require a passing full run before merging, even when the starting
    baseline was reused. Record the base and verified pre-sync commit IDs.
    Capture both output streams in a fresh file and record the actual

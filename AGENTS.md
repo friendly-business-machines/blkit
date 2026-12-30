@@ -46,17 +46,23 @@ reviewers and satisfy every review required by the approved change.
 
 - Run targeted tests for each implementation task. Run workspace-wide
   checks early only when the change warrants it.
-- After the last implementation task, run `just lint`, `just test-local`
-  and the applicable checks in [Rust tooling](docs/development/rust-tooling.md).
+- After the last implementation task, run `just check-flake`, `just lint`,
+  `just test-local` and the applicable checks in
+  [Rust tooling](docs/development/rust-tooling.md).
   Resolve failures before independent review.
 - After review fixes, rerun affected checks.
 - Complete required full verification before final acceptance.
 
 ## Navigation and verification
 
-Run developer commands in the pinned Nix shell from the checkout root.
-Use `./dev` interactively or prefix a single command with `./dev`, for
-example `./dev just lint`. See [Rust tooling](docs/development/rust-tooling.md).
+Run `./setup-dev-env.sh` once from the checkout root. Run developer commands
+there in the project's pinned Nix environment. Outside that shell, prefix
+each command with `nix develop --no-update-lock-file -c`, for example
+`nix develop --no-update-lock-file -c just lint`. Inside the project shell,
+run commands directly, for example `just lint`. Include
+`--no-update-lock-file` on each separate Nix command that evaluates the
+project flake unless intentionally updating the lockfile. See
+[Rust tooling](docs/development/rust-tooling.md).
 
 Start with `git status --short`. Prefer `fd`, `rg`, `ast-grep` and Serena
 when available. Check macros, generated Rust strings and `.bl` fixtures

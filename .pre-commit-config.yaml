@@ -4,4 +4,4 @@ repos:
     hooks:
       - id: trufflehog
         language: system
-        args: [--no-update]
+        # The pinned Nix package already passes --no-update.

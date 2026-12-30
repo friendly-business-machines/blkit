@@ -44,9 +44,9 @@ jobs:
 
       - name: Scan pull request commits for secrets
         run: |
-          # Findings can contain credentials, so keep them out of the job log.
+          # Nix supplies --no-update. Keep findings out of the job log.
           trufflehog git file://. --since-commit "$(git rev-parse HEAD^1)" \
-            --branch HEAD --only-verified --fail --no-update > /dev/null
+            --branch HEAD --only-verified --fail > /dev/null
 
       - name: Lint changed Markdown
         run: python3 scripts/check-pr-files.py markdown markdownlint-cli2

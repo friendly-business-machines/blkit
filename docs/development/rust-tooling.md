@@ -10,22 +10,54 @@ diagnostic details. Keep required verification commands unchanged.
 
 ## Nix development shell
 
-Install Nix with the `nix-command` and `flakes` features enabled. From
-the checkout root, enter the shell, fetch the locked dependencies for
-offline generated builds and run the quick tests.
+From the checkout root, run [setup](../../setup-dev-env.sh) once. Then
+use `nix develop` whenever you want to work in the pinned environment.
 
 ```sh
-./dev
-cargo fetch --locked --target host-tuple
+./setup-dev-env.sh
+nix develop
 just --list
 just test-fast
 ```
 
-Run `exit` to leave. For a single command use `./dev just lint` or
-`./dev just test-local`. Start Codex from this shell so its MCP servers
-can find `just`. The first use of OpenSpec and Serena downloads their
-pinned versions through npm and uv respectively. No global install is
-needed. The project supplies the C toolchain, Rust and Podman client.
+`./setup-dev-env.sh` reuses an existing Nix installation. If Nix is missing, it
+asks before running the [official installer](https://nixos.org/download/).
+On Fedora Atomic it offers `rpm-ostree install nix-core` instead. Reboot
+into the new deployment and rerun `./setup-dev-env.sh` after installation.
+Run setup in the environment where you plan to use Nix. A Toolbx
+container has its own executables even when it shares your home directory.
+
+If needed, setup appends `extra-experimental-features = nix-command flakes`
+to your Nix user configuration (normally `~/.config/nix/nix.conf`).
+On rootless Linux, Nix rejects symlinks in the store path. If the
+automatic store path crosses a symlink such as Fedora Atomic's `/home`,
+setup saves its physical path as `store` in the same file. This lets
+you run `nix develop` without changing `HOME`. Setup preserves explicit
+store choices. These settings apply across projects.
+
+Setup caches the locked Cargo dependencies for offline generated builds
+and runs `pre-commit install --install-hooks` to install the Git hook and
+prepare the TruffleHog secret scan. Commit from the development shell
+so Git can find the pinned tools. On rootless Linux, the hook interpreter
+is only available inside Nix. Rerun setup after dependency updates.
+Open a new terminal if the installer changed your `PATH`.
+
+Inside the shell, run `just lint` or `just test-local` directly. Use `exit`
+to leave. For one command from outside the shell, run
+
+```sh
+nix develop --no-update-lock-file -c just lint
+```
+
+Setup, CI and the Codex launcher use `--no-update-lock-file` to fail if
+`flake.nix` requires a change to `flake.lock`. This flag applies to one
+Nix invocation. Repeat it on separate Nix commands that evaluate the
+flake if you want the same check. Plain `nix develop` reuses the pinned
+revisions but can update a stale lockfile.
+
+The first use of OpenSpec and Serena downloads their pinned versions
+through npm and uv respectively. No global install is needed. The project
+supplies the C toolchain, Rust and Podman client.
 
 | Environment | Configuration | Behaviour |
 | --- | --- | --- |
@@ -34,31 +66,48 @@ needed. The project supplies the C toolchain, Rust and Podman client.
 | Windows via WSL 2 | [wsl.sh](../../.config/nix/wsl.sh) | Linux shell with a warning for targets on Windows drives |
 | Apple Silicon | [macos.nix](../../.config/nix/macos.nix) | Clang and Apple SDK |
 
-On Windows, install Nix inside the WSL distribution. Clone into its Linux
-filesystem and run the commands there. Native Windows and Intel Macs have
+On Windows, clone into the WSL distribution's Linux filesystem and run
+`./setup-dev-env.sh` and `nix develop` there. Native Windows and Intel Macs have
 no shell. Storage inventory and artifact retirement require Linux.
 
-The [launcher](../../dev) runs `nix develop` on standard installations.
-On rootless Linux it resolves home directory symlinks such as Fedora
-Atomic's `/home`, then loads `nix print-dev-env` inside the private store
-mount. This makes Bash available during startup. Development binaries
-use the loader and libraries in your local Nix store, so keep that store
-available when running them outside the shell. Build deployment artifacts
-in the target environment.
+Development binaries use the loader and libraries in your local Nix store.
+Keep that store available when running them outside the shell. Build
+deployment artifacts in the target environment.
 
 ### Choosing a shell
 
-- `./dev` includes the [developer tools](../../.config/nix/developer.nix).
-- `./dev --shell ci` supplies just the Rust build and test tools for Linux
+- `nix develop` includes the [developer tools](../../.config/nix/developer.nix).
+- `nix develop .#ci` supplies just the Rust build and test tools for Linux
   and macOS. Use this for a smaller checkout environment.
-- `./dev --shell files` supplies the pull request file checks on x86-64 Linux.
-- `./dev --shell miri` supplies the nightly interpreter on demand.
+- `nix develop .#files` supplies the pull request file checks on x86-64 Linux.
+- `nix develop .#miri` supplies the nightly interpreter on demand.
 
-`flake.lock` pins Nixpkgs and the Rust overlay. Evaluate every platform with
-`nix flake check --all-systems --no-build` and run checks on the actual
-systems before claiming runtime support. The default Cargo target is the
-primary checkout's `target/` across Git worktrees. An explicit
-`CARGO_TARGET_DIR` takes precedence.
+`flake.lock` pins Nixpkgs and the Rust overlay. Run `just check-flake`
+before review and on the clean rebased branch before full verification.
+It runs `nix flake check --no-update-lock-file --all-systems --no-build`.
+It fails if the flake requires a lockfile change or a shell fails to
+evaluate. A matching local edit to `flake.lock` can pass, so the clean
+checkout matters. Run checks on the actual systems before claiming
+runtime support.
+
+The default Cargo target is the primary checkout's `target/` across
+Git worktrees.
+An explicit `CARGO_TARGET_DIR` takes precedence.
+
+### Running Codex
+
+Run [`./launch-codex.sh`](../../launch-codex.sh) from the checkout root
+in a host terminal, outside any Nix shell. Use `./launch-codex.sh resume`
+to resume a session. The launcher starts the pinned CLI with
+`codex --no-daemon` inside `nix develop --no-update-lock-file` on all
+platforms. This avoids reusing a server started in another environment,
+such as Toolbx. Disabling daemon auto-start alone still allows that reuse.
+
+On rootless Linux without a host `/nix/store`, install Bubblewrap
+(`bwrap`). Nix would otherwise use `chroot`, where Linux prevents Codex
+from creating its sandbox. The launcher mounts the existing store
+read-only at `/nix/store` in a private namespace before Nix starts.
+The mount lasts only for the session. Codex still applies its own sandbox.
 
 ### Container tests
 
@@ -111,8 +160,9 @@ the VM with `podman machine stop` when finished.
 
 ## Optional CodeGraph trial
 
-Start in the worktree you intend to inspect. The development shell pins CodeGraph
-and disables telemetry and update checks. Initialise once per worktree.
+Start in the worktree you intend to inspect. The development shell pins
+CodeGraph and disables telemetry and update checks. Initialise once per
+worktree inside `nix develop`.
 The index stays in the self-ignored `.codegraph/` directory. The launcher
 checks for a local index so a new feature worktree under `.worktree/`
 cannot silently use the primary checkout's index.
@@ -120,7 +170,12 @@ cannot silently use the primary checkout's index.
 ```sh
 just codegraph init --yes --local-only
 just codegraph status
-codex -c mcp_servers.codegraph.enabled=true
+```
+
+Then exit the shell and run from the same worktree in the host terminal.
+
+```sh
+./launch-codex.sh -c mcp_servers.codegraph.enabled=true
 ```
 
 The project MCP entry is opt-in for each Codex session. It exposes
@@ -237,15 +292,17 @@ and compare runs with similar caches, profiles and job counts.
 The Nix store is shared by projects and worktrees. The x86-64 Linux
 development shell at the migration revision referenced 4.07 GiB of
 packages. The CI shell referenced 2.31 GiB. These totals overlap. Use
-`./dev --shell ci` for Rust-only work to avoid fetching agent and analysis
+`nix develop .#ci` for Rust-only work to avoid fetching agent and analysis
 tools. Miri and the file-check environment are separate downloads.
 
 To compare package sets on Linux, run this from the checkout root outside
 the shell. Substitute your Nix system on another architecture.
 
 ```sh
-nix build --no-link .#devShells.x86_64-linux.default .#devShells.x86_64-linux.ci
-nix path-info -Sh .#devShells.x86_64-linux.default .#devShells.x86_64-linux.ci
+nix build --no-update-lock-file --no-link \
+  .#devShells.x86_64-linux.default .#devShells.x86_64-linux.ci
+nix path-info --no-update-lock-file -Sh \
+  .#devShells.x86_64-linux.default .#devShells.x86_64-linux.ci
 ```
 
 The closure sizes above describe the referenced packages. Use
@@ -402,7 +459,7 @@ They run separately from the standard lint pass.
 - **Coverage** — Use `just coverage blkit-transpiler` to identify gaps
   in one package's library unit tests. This excludes integration and
   generated-consumer tests.
-- **Miri** — From outside the default shell, enter `./dev --shell miri` for
+- **Miri** — From outside the default shell, enter `nix develop .#miri` for
   the pinned nightly. Run `just miri-setup` once to prepare its sysroot.
   For unsafe code or suspected undefined behaviour,
   select a small, isolated library test with

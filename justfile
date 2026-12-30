@@ -4,6 +4,10 @@ set quiet
 default:
     just --list
 
+# Evaluate all supported Nix shells without building or updating flake.lock
+check-flake:
+    nix flake check --no-update-lock-file --all-systems --no-build
+
 # Check formatting and strict Clippy across all targets and features
 lint:
     sh scripts/check-rust.sh
@@ -33,11 +37,11 @@ check-features:
 coverage package:
     python3 tools/cargo-test.py llvm-cov --locked --lib -p "$1"
 
-# Prepare the interpreter sysroot inside ./dev --shell miri
+# Prepare the interpreter sysroot inside nix develop .#miri
 miri-setup:
     cargo miri setup
 
-# Interpret selected library tests inside ./dev --shell miri
+# Interpret selected library tests inside nix develop .#miri
 miri package filter:
     python3 tools/cargo-test.py miri test --locked --lib -p "$1" -- "$2"
 

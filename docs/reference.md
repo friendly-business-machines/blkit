@@ -790,7 +790,7 @@ In VS Code, run **Dev Containers: Reopen in Container** and select the configura
 
 ## Rust builds and tests
 
-Enter the [Nix development shell](development/rust-tooling.md) with `./dev` from the checkout root. Run `cargo fetch --locked --target host-tuple` once to populate the cache for offline generated builds.
+Run `./setup-dev-env.sh` once from the checkout root to configure Nix, cache locked dependencies and install the Git pre-commit hook. Use `nix develop` to enter the [Nix development shell](development/rust-tooling.md) before building, testing or committing.
 
 | Command | Coverage |
 | --- | --- |
