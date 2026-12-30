@@ -22,7 +22,11 @@
         let
           pkgs = import nixpkgs {
             inherit system;
-            overlays = [ rust-overlay.overlays.default ];
+            overlays = [ rust-overlay.overlays.default ]
+              ++ nixpkgs.lib.optional (system == "aarch64-darwin") (_: prev: {
+                # Skip the broken gfxstream 0.1.2 build in Podman's VM dependencies.
+                rutabaga_gfx = prev.rutabaga_gfx.override { withGfxstream = false; };
+              });
           };
           platform = import platformFile { inherit pkgs; };
           stable = pkgs.rust-bin.stable."1.100.1".minimal.override {
