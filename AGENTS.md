@@ -8,9 +8,10 @@ approved change in `openspec/changes/` as the plan and its `tasks.md` for
 progress.
 
 Follow [OpenSpec delivery](docs/development/openspec-delivery.md) before
-creating or selecting a change. Work in its dedicated feature worktree
-from `origin/experiment-01`. Commit and push the proposal, then wait for
-explicit apply. When asked to implement or resume, complete all remaining
+creating or selecting a change. Create each feature worktree from
+`origin/experiment-01` at `.worktree/<change-name>` inside the primary
+checkout. Commit and push the proposal, then wait for explicit apply.
+When asked to implement or resume, complete all remaining
 tasks with regular commits. Continue through verification and fixes,
 rebase, sync, archive, squash merge and push to `experiment-01`. Confirm
 publication before removing the worktree and both feature branches.

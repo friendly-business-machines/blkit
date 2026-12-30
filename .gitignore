@@ -3,6 +3,9 @@
 debug
 target
 
+# OpenSpec feature worktrees
+/.worktree/
+
 # Serena's per-worktree cache and local settings
 /.serena/*
 !/.serena/project.yml

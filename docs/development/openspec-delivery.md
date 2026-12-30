@@ -9,18 +9,21 @@ Standalone planning, verification or sync requests stay within their scope.
 ## Propose and resume
 
 1. Resolve the change name before writing. Check `git worktree list`, local
-   branches and remote heads. For a new change, fetch `origin/experiment-01`
-   and create a sibling worktree from the fetched commit. For example, with
-   `name` set to the OpenSpec change name, run these commands from the
-   primary checkout.
+   branches and remote heads. Use the Git-ignored `.worktree/` directory
+   in the primary checkout for all new and restored worktrees. For a new
+   change, set `name` to the OpenSpec change name and run these commands
+   from the root of the primary checkout.
 
    ```sh
-   git fetch origin refs/heads/experiment-01:refs/remotes/origin/experiment-01
-   git worktree add --no-track -b "feature/$name" "../blkit-$name" origin/experiment-01
+   path=".worktree/$name"
+   git fetch origin refs/heads/experiment-01:refs/remotes/origin/experiment-01 &&
+     git check-ignore -q "$path/" &&
+     git worktree add --no-track -b "feature/$name" "$path" origin/experiment-01
    ```
 
 2. For an existing change, locate its worktree before listing changes.
-   Reuse it or restore it from the matching local or remote feature branch.
+   Reuse it if present. Otherwise restore it at `.worktree/<change-name>`
+   from the matching local or remote feature branch.
    Fetch that branch explicitly in single-branch clones. Never reset an
    existing branch or copy uncommitted work from the primary checkout.
 3. Run OpenSpec, Git, edits, tests and reviews from the feature worktree.
