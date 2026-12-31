@@ -97,6 +97,14 @@ test-local:
 test-full:
     python3 tools/cargo-test.py test --all --workspace -- --test-threads=1
 
+# Inspect disposable containers and their owners on the selected engine
+container-report:
+    python3 tools/blkit_containers.py --report
+
+# Preview abandoned BLKit test containers, or pass --apply to remove them
+container-clean *args:
+    python3 tools/blkit_containers.py "$@"
+
 # Repeat an exact workspace test name serially, including container tests
 test-stress test count="12":
     #!/bin/sh

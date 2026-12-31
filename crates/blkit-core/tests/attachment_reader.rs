@@ -113,15 +113,7 @@ async fn local_reader_reopens_start_and_consumed_reply_without_leaking_keys() {
 #[tokio::test]
 async fn separate_postgres_worker_reads_shared_objects_by_scope_and_reports_missing_object() {
     use blkit_core::postgres_store::PostgresStore;
-    use testcontainers_modules::{
-        postgres::Postgres,
-        testcontainers::{ImageExt, runners::AsyncRunner},
-    };
-    let node = Postgres::default()
-        .with_tag("17.6-alpine")
-        .start()
-        .await
-        .unwrap();
+    let node = blkit_test_containers::postgres().await;
     let host = std::env::var("BLKIT_TESTCONTAINERS_HOST")
         .unwrap_or(node.get_host().await.unwrap().to_string());
     let url = format!(

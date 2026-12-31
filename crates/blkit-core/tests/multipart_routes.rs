@@ -389,15 +389,7 @@ async fn distributed_multipart_start_requires_live_worker_and_defers_typed_input
     };
     use futures_util::StreamExt;
     use serde_json::{Value, json};
-    use testcontainers_modules::{
-        postgres::Postgres,
-        testcontainers::{ImageExt, runners::AsyncRunner},
-    };
-    let node = Postgres::default()
-        .with_tag("17.6-alpine")
-        .start()
-        .await
-        .unwrap();
+    let node = blkit_test_containers::postgres().await;
     let host = std::env::var("BLKIT_TESTCONTAINERS_HOST")
         .unwrap_or(node.get_host().await.unwrap().to_string());
     let url = format!(
@@ -885,15 +877,7 @@ async fn distributed_multipart_reply_notifies_and_resumes_after_atomic_commit() 
     use futures_util::StreamExt;
     use object_store::ObjectStoreExt;
     use serde_json::json;
-    use testcontainers_modules::{
-        postgres::Postgres,
-        testcontainers::{ImageExt, runners::AsyncRunner},
-    };
-    let node = Postgres::default()
-        .with_tag("17.6-alpine")
-        .start()
-        .await
-        .unwrap();
+    let node = blkit_test_containers::postgres().await;
     let host = std::env::var("BLKIT_TESTCONTAINERS_HOST")
         .unwrap_or(node.get_host().await.unwrap().to_string());
     let url = format!(

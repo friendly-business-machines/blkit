@@ -20,6 +20,8 @@ import time
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'tools'))  # Also loaded through runpy by tests.
 import blkit_storage as storage
+if os.name == 'posix':
+    import blkit_containers as containers
 GIB = storage.GIB
 MAX_TARGET = storage.MAX_TARGET
 WARN_TARGET = 24 * GIB
@@ -347,6 +349,7 @@ def execute(args, budget, *, tracked=None):
         storage.preflight(target, args, start_size, budget.max_target, budget.warn_target)
         monitor = storage.tracking(target, ROOT, args, start_size=start_size)
     private = not nested and args[0] in ('test', 'nextest')
+    suite = storage.operation(args)
     # Keep a timestamped build report per suite. Generating one for each
     # disposable consumer would flood the shared target with reports.
     if not nested and (args[0] == 'test' or args[:2] == ['nextest', 'run']):
@@ -369,7 +372,14 @@ def execute(args, budget, *, tracked=None):
                 if sys.platform == 'linux' and args[0] in ('build', 'test', 'check'):
                     storage.register(target, scratch, manifest)
             try:
-                status = run(['cargo', *args], target, env, budget=budget, nested=nested)
+                lifecycle = contextlib.nullcontext()
+                if private and os.name == 'posix' and '--no-run' not in args:
+                    preflight = suite == 'full' or (
+                        suite not in ('local', 'fast', 'generated')
+                        and any(containers.registry(target).glob('*.*.*')))
+                    lifecycle = containers.session(target, env, preflight=preflight)
+                with lifecycle:
+                    status = run(['cargo', *args], target, env, budget=budget, nested=nested)
                 if usage:
                     usage.finish(status, budget.peak - start_size)
                 return status

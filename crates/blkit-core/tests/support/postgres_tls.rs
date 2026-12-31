@@ -1,10 +1,7 @@
+use blkit_test_containers::ImageExt;
 use std::{net::ToSocketAddrs, path::PathBuf, time::Duration};
 
 use crate::postgres_connection::{PostgresConnection, PostgresConnectionOptions};
-use testcontainers_modules::{
-    postgres::Postgres,
-    testcontainers::{ContainerAsync, ImageExt, runners::AsyncRunner},
-};
 use tokio_postgres::Client;
 
 pub fn certificate(name: &str) -> PathBuf {
@@ -18,7 +15,7 @@ pub fn trusted_options() -> PostgresConnectionOptions {
 }
 
 pub struct TlsPostgres {
-    _node: ContainerAsync<Postgres>,
+    _node: blkit_test_containers::DatabaseContainer,
     pub url: String,
     pub admin: Client,
 }
@@ -27,19 +24,19 @@ impl TlsPostgres {
     /// Empty application schema for tests exercising actual CLI-managed provisioning.
     pub async fn start_unprepared() -> Self {
         // Copy the disposable key without displaying it; PostgreSQL owns its private copy.
-        let node = Postgres::default()
-            .with_tag("17.6-alpine")
-            .with_env_var("POSTGRES_HOST_AUTH_METHOD", "scram-sha-256")
-            .with_env_var(
-                "POSTGRES_INITDB_ARGS",
-                "--auth-host=scram-sha-256 --auth-local=trust",
-            )
-            .with_copy_to("/tmp/blkit-tls/server.key", certificate("server.key"))
-            .with_copy_to("/tmp/blkit-tls/server.pem", certificate("server.pem"))
-            .with_copy_to("/tmp/blkit-tls/expired.pem", certificate("expired.pem"))
-            .with_copy_to(
-                "/docker-entrypoint-initdb.d/000-tls.sh",
-                br#"
+        let node = blkit_test_containers::postgres_with(|request| {
+            request
+                .with_env_var("POSTGRES_HOST_AUTH_METHOD", "scram-sha-256")
+                .with_env_var(
+                    "POSTGRES_INITDB_ARGS",
+                    "--auth-host=scram-sha-256 --auth-local=trust",
+                )
+                .with_copy_to("/tmp/blkit-tls/server.key", certificate("server.key"))
+                .with_copy_to("/tmp/blkit-tls/server.pem", certificate("server.pem"))
+                .with_copy_to("/tmp/blkit-tls/expired.pem", certificate("expired.pem"))
+                .with_copy_to(
+                    "/docker-entrypoint-initdb.d/000-tls.sh",
+                    br#"
 cp /tmp/blkit-tls/server.key "$PGDATA/server.key"
 chmod 600 "$PGDATA/server.key"
 cat >> "$PGDATA/postgresql.auto.conf" <<'CONFIG'
@@ -48,11 +45,10 @@ ssl_cert_file = '/tmp/blkit-tls/server.pem'
 ssl_key_file = 'server.key'
 CONFIG
 "#
-                .to_vec(),
-            )
-            .start()
-            .await
-            .unwrap();
+                    .to_vec(),
+                )
+        })
+        .await;
         let host = std::env::var("BLKIT_TESTCONTAINERS_HOST")
             .unwrap_or(node.get_host().await.unwrap().to_string());
         let address = (host.as_str(), 5432)

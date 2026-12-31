@@ -29,6 +29,6 @@ tokio-postgres = "0.7.18"
 
 [dev-dependencies]
 blkit-core = { path = "../blkit-core", features = ["worker", "remote-persistence", "api-server"] }
-testcontainers-modules = { version = "=0.15.0", features = ["postgres"] }
+blkit-test-containers = { path = "../../tools/test-containers" }
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "time"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }

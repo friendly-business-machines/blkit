@@ -6,10 +6,6 @@ use super::{
 use blkit_core::outbound::{Http, Request, Service, decode, with_live};
 use serde_json::{Value, json};
 use std::{collections::HashMap, sync::Arc, time::Duration};
-use testcontainers_modules::{
-    postgres::Postgres,
-    testcontainers::{ImageExt, runners::AsyncRunner},
-};
 
 #[path = "../../../../crates/blkit-core/tests/fixtures/https.rs"]
 mod https;
@@ -224,11 +220,7 @@ async fn postgres_http_takeover() {
         return;
     }
 
-    let node = Postgres::default()
-        .with_tag("17.6-alpine")
-        .start()
-        .await
-        .unwrap();
+    let node = blkit_test_containers::postgres().await;
     let host = std::env::var("BLKIT_TESTCONTAINERS_HOST")
         .unwrap_or(node.get_host().await.unwrap().to_string());
     let url = format!(

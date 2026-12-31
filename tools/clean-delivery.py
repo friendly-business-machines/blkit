@@ -19,6 +19,7 @@ PACKAGES = {
     'blkit-cli': 'crates/blkit-cli',
     'blkit-transpiler': 'crates/blkit-transpiler',
     'blkit-dev-harness': 'tools/dev-harness',
+    'blkit-test-containers': 'tools/test-containers',
 }
 
 

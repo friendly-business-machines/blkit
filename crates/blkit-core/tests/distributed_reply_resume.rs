@@ -27,10 +27,6 @@ use blkit_core::{
 };
 use serde_json::{Value, json};
 use std::sync::Arc;
-use testcontainers_modules::{
-    postgres::Postgres,
-    testcontainers::{ImageExt, runners::AsyncRunner},
-};
 use tower::ServiceExt;
 
 fn review_graph() -> GraphDefinition<fixture::Fixture> {
@@ -88,11 +84,7 @@ fn review_graph() -> GraphDefinition<fixture::Fixture> {
 
 #[tokio::test]
 async fn remote_worker_resumes_file_bearing_input_reply_from_http() {
-    let node = Postgres::default()
-        .with_tag("17.6-alpine")
-        .start()
-        .await
-        .unwrap();
+    let node = blkit_test_containers::postgres().await;
     let host = std::env::var("BLKIT_TESTCONTAINERS_HOST")
         .unwrap_or(node.get_host().await.unwrap().to_string());
     let url = format!(

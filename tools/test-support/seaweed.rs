@@ -1,24 +1,8 @@
 use std::process::Command;
-use testcontainers_modules::testcontainers::{
-    GenericImage, ImageExt,
-    core::{IntoContainerPort, WaitFor},
-    runners::AsyncRunner,
-};
 
 // Keep the container alive for as long as callers need the endpoint.
-pub async fn start() -> (
-    testcontainers_modules::testcontainers::ContainerAsync<GenericImage>,
-    String,
-) {
-    let container = GenericImage::new("chrislusf/seaweedfs", "4.48")
-        .with_exposed_port(8333.tcp())
-        .with_wait_for(WaitFor::message_on_stdout("S3 Endpoint:"))
-        .with_env_var("AWS_ACCESS_KEY_ID", "admin")
-        .with_env_var("AWS_SECRET_ACCESS_KEY", "secret")
-        .with_env_var("S3_BUCKET", "my-bucket")
-        .start()
-        .await
-        .unwrap();
+pub async fn start() -> (blkit_test_containers::ObjectContainer, String) {
+    let container = blkit_test_containers::seaweed().await;
     let host = std::env::var("BLKIT_TESTCONTAINERS_HOST")
         .unwrap_or(container.get_host().await.unwrap().to_string());
     let endpoint = format!(

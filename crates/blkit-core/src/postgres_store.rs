@@ -1276,20 +1276,12 @@ mod pool_tests {
             .await
             .unwrap()
     }
-    use testcontainers_modules::{
-        postgres::Postgres,
-        testcontainers::{ImageExt, runners::AsyncRunner},
-    };
 
     #[tokio::test]
     async fn attachments_enforce_scope_and_survive_consumed_reply_and_reconnect() {
         use crate::store::{Attachment, Instance};
         use serde_json::json;
-        let node = Postgres::default()
-            .with_tag("17.6-alpine")
-            .start()
-            .await
-            .unwrap();
+        let node = blkit_test_containers::postgres().await;
         let host = std::env::var("BLKIT_TESTCONTAINERS_HOST")
             .unwrap_or(node.get_host().await.unwrap().to_string());
         let url = format!(
@@ -1373,11 +1365,7 @@ mod pool_tests {
     async fn multipart_admit_and_reply_reject_mismatched_attachment_scope() {
         use crate::store::{Attachment, Instance};
         use serde_json::json;
-        let node = Postgres::default()
-            .with_tag("17.6-alpine")
-            .start()
-            .await
-            .unwrap();
+        let node = blkit_test_containers::postgres().await;
         let host = std::env::var("BLKIT_TESTCONTAINERS_HOST")
             .unwrap_or(node.get_host().await.unwrap().to_string());
         let url = format!(
@@ -1475,11 +1463,7 @@ mod pool_tests {
     async fn multipart_admit_rolls_back_instance_when_second_attachment_fails() {
         use crate::store::Attachment;
         use serde_json::json;
-        let node = Postgres::default()
-            .with_tag("17.6-alpine")
-            .start()
-            .await
-            .unwrap();
+        let node = blkit_test_containers::postgres().await;
         let host = std::env::var("BLKIT_TESTCONTAINERS_HOST")
             .unwrap_or(node.get_host().await.unwrap().to_string());
         let url = format!(
@@ -1548,11 +1532,7 @@ mod pool_tests {
 
     #[tokio::test]
     async fn constructor_validates_prepared_schema_with_one_lazy_session() {
-        let node = Postgres::default()
-            .with_tag("17.6-alpine")
-            .start()
-            .await
-            .unwrap();
+        let node = blkit_test_containers::postgres().await;
         let host = std::env::var("BLKIT_TESTCONTAINERS_HOST")
             .unwrap_or(node.get_host().await.unwrap().to_string());
         let url = format!(

@@ -1,10 +1,6 @@
 use super::postgres_fixture;
 
 use serde_json::Value;
-use testcontainers_modules::{
-    postgres::Postgres,
-    testcontainers::{ImageExt, runners::AsyncRunner},
-};
 use tokio_postgres::{Client, Config, NoTls};
 
 async fn connect(config: &Config) -> Client {
@@ -28,11 +24,7 @@ async fn schema(client: &Client) -> Vec<Value> {
 // before a runtime constructor can hide a broken preparation asset.
 #[tokio::test]
 async fn canonical_preparation_installs_application_schema_and_compatibility_metadata() {
-    let postgres = Postgres::default()
-        .with_tag("17.6-alpine")
-        .start()
-        .await
-        .unwrap();
+    let postgres = blkit_test_containers::postgres().await;
     let host = std::env::var("BLKIT_TESTCONTAINERS_HOST")
         .unwrap_or(postgres.get_host().await.unwrap().to_string());
     let mut config = Config::new();
@@ -101,11 +93,7 @@ async fn canonical_preparation_installs_application_schema_and_compatibility_met
 // A metadata collision must not leave application DDL from a failed preparation.
 #[tokio::test]
 async fn canonical_preparation_rolls_back_schema_when_metadata_creation_fails() {
-    let postgres = Postgres::default()
-        .with_tag("17.6-alpine")
-        .start()
-        .await
-        .unwrap();
+    let postgres = blkit_test_containers::postgres().await;
     let host = std::env::var("BLKIT_TESTCONTAINERS_HOST")
         .unwrap_or(postgres.get_host().await.unwrap().to_string());
     let mut config = Config::new();

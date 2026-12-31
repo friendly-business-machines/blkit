@@ -16,6 +16,7 @@ use axum::{
     body::{Body, to_bytes},
     http::{Request, StatusCode},
 };
+use blkit_test_containers::ImageExt;
 extern crate blkit_core as blkit;
 use blkit::{
     RetryPolicy,
@@ -34,10 +35,6 @@ use std::{
     },
     time::Duration,
 };
-use testcontainers_modules::{
-    postgres::Postgres,
-    testcontainers::{ImageExt, runners::AsyncRunner},
-};
 use tokio_postgres::NoTls;
 use tower::ServiceExt;
 
@@ -45,12 +42,19 @@ use tower::ServiceExt;
 mod seaweed;
 
 #[tokio::test]
+async fn paired_fixtures_block_a_third_container_of_either_service() {
+    use blkit_test_containers::{postgres, seaweed};
+
+    let _databases = [postgres().await, postgres().await];
+    let _stores = [seaweed().await, seaweed().await];
+    let wait = Duration::from_secs(2);
+    assert!(tokio::time::timeout(wait, postgres()).await.is_err());
+    assert!(tokio::time::timeout(wait, seaweed()).await.is_err());
+}
+
+#[tokio::test]
 async fn postgres_pool_allows_independent_operation_while_another_session_is_blocked() {
-    let node = Postgres::default()
-        .with_tag("17.6-alpine")
-        .start()
-        .await
-        .unwrap();
+    let node = blkit_test_containers::postgres().await;
     let host = std::env::var("BLKIT_TESTCONTAINERS_HOST")
         .unwrap_or(node.get_host().await.unwrap().to_string());
     let url = format!(
@@ -112,11 +116,7 @@ async fn postgres_pool_allows_independent_operation_while_another_session_is_blo
 
 #[tokio::test]
 async fn postgres_pool_replaces_terminated_backend_without_acknowledging_its_write() {
-    let node = Postgres::default()
-        .with_tag("17.6-alpine")
-        .start()
-        .await
-        .unwrap();
+    let node = blkit_test_containers::postgres().await;
     let host = std::env::var("BLKIT_TESTCONTAINERS_HOST")
         .unwrap_or(node.get_host().await.unwrap().to_string());
     let url = format!(
@@ -220,11 +220,7 @@ async fn postgres_pool_replaces_terminated_backend_without_acknowledging_its_wri
 
 #[tokio::test]
 async fn postgres_pool_limits_sessions_under_concurrent_load() {
-    let node = Postgres::default()
-        .with_tag("17.6-alpine")
-        .start()
-        .await
-        .unwrap();
+    let node = blkit_test_containers::postgres().await;
     let host = std::env::var("BLKIT_TESTCONTAINERS_HOST")
         .unwrap_or(node.get_host().await.unwrap().to_string());
     let url = format!(
@@ -322,11 +318,7 @@ async fn postgres_pool_limits_sessions_under_concurrent_load() {
 
 #[tokio::test]
 async fn postgres_pool_checkout_times_out_when_only_slot_is_held() {
-    let node = Postgres::default()
-        .with_tag("17.6-alpine")
-        .start()
-        .await
-        .unwrap();
+    let node = blkit_test_containers::postgres().await;
     let host = std::env::var("BLKIT_TESTCONTAINERS_HOST")
         .unwrap_or(node.get_host().await.unwrap().to_string());
     let url = format!(
@@ -467,11 +459,7 @@ fn distributed_batch_graph(task: Evaluate) -> GraphDefinition<fixture::Fixture> 
 
 #[tokio::test]
 async fn distributed_admission_requires_a_live_exact_capability_and_queues_after_worker_exit() {
-    let node = Postgres::default()
-        .with_tag("17.6-alpine")
-        .start()
-        .await
-        .unwrap();
+    let node = blkit_test_containers::postgres().await;
     let host = std::env::var("BLKIT_TESTCONTAINERS_HOST")
         .unwrap_or(node.get_host().await.unwrap().to_string());
     let url = format!(
@@ -553,11 +541,7 @@ async fn distributed_admission_requires_a_live_exact_capability_and_queues_after
 
 #[tokio::test]
 async fn worker_registration_rejects_conflicting_policy_and_queue_deadline_survives_exit() {
-    let node = Postgres::default()
-        .with_tag("17.6-alpine")
-        .start()
-        .await
-        .unwrap();
+    let node = blkit_test_containers::postgres().await;
     let host = std::env::var("BLKIT_TESTCONTAINERS_HOST")
         .unwrap_or(node.get_host().await.unwrap().to_string());
     let url = format!(
@@ -610,11 +594,7 @@ async fn worker_registration_rejects_conflicting_policy_and_queue_deadline_survi
 
 #[tokio::test]
 async fn concurrent_workers_can_advertise_identical_process_policies() {
-    let node = Postgres::default()
-        .with_tag("17.6-alpine")
-        .start()
-        .await
-        .unwrap();
+    let node = blkit_test_containers::postgres().await;
     let host = std::env::var("BLKIT_TESTCONTAINERS_HOST")
         .unwrap_or(node.get_host().await.unwrap().to_string());
     let url = format!(
@@ -670,11 +650,7 @@ async fn concurrent_workers_can_advertise_identical_process_policies() {
 
 #[tokio::test]
 async fn distributed_worker_validates_admitted_input_on_claim() {
-    let node = Postgres::default()
-        .with_tag("17.6-alpine")
-        .start()
-        .await
-        .unwrap();
+    let node = blkit_test_containers::postgres().await;
     let host = std::env::var("BLKIT_TESTCONTAINERS_HOST")
         .unwrap_or(node.get_host().await.unwrap().to_string());
     let url = format!(
@@ -745,11 +721,7 @@ async fn distributed_worker_validates_admitted_input_on_claim() {
 
 #[tokio::test]
 async fn distributed_recovery_rejects_old_checkpoints_without_changing_rows() {
-    let node = Postgres::default()
-        .with_tag("17.6-alpine")
-        .start()
-        .await
-        .unwrap();
+    let node = blkit_test_containers::postgres().await;
     let host = std::env::var("BLKIT_TESTCONTAINERS_HOST")
         .unwrap_or(node.get_host().await.unwrap().to_string());
     let url = format!(
@@ -815,11 +787,7 @@ async fn distributed_recovery_rejects_old_checkpoints_without_changing_rows() {
 
 #[tokio::test]
 async fn distributed_takeover_resumes_uncommitted_multi_instance_item() {
-    let node = Postgres::default()
-        .with_tag("17.6-alpine")
-        .start()
-        .await
-        .unwrap();
+    let node = blkit_test_containers::postgres().await;
     let host = std::env::var("BLKIT_TESTCONTAINERS_HOST")
         .unwrap_or(node.get_host().await.unwrap().to_string());
     let url = format!(
@@ -1001,11 +969,7 @@ fn distributed_cycle_graph(task: Evaluate) -> GraphDefinition<fixture::Fixture> 
 
 #[tokio::test]
 async fn distributed_takeover_keeps_prior_cycle_activation_committed() {
-    let node = Postgres::default()
-        .with_tag("17.6-alpine")
-        .start()
-        .await
-        .unwrap();
+    let node = blkit_test_containers::postgres().await;
     let host = std::env::var("BLKIT_TESTCONTAINERS_HOST")
         .unwrap_or(node.get_host().await.unwrap().to_string());
     let url = format!(
@@ -1110,11 +1074,7 @@ async fn distributed_takeover_keeps_prior_cycle_activation_committed() {
 
 #[tokio::test]
 async fn distributed_pending_branch_is_claimed_despite_parallel_wait() {
-    let node = Postgres::default()
-        .with_tag("17.6-alpine")
-        .start()
-        .await
-        .unwrap();
+    let node = blkit_test_containers::postgres().await;
     let host = std::env::var("BLKIT_TESTCONTAINERS_HOST")
         .unwrap_or(node.get_host().await.unwrap().to_string());
     let url = format!(
@@ -1249,11 +1209,7 @@ async fn distributed_pending_branch_is_claimed_despite_parallel_wait() {
 
 #[tokio::test]
 async fn distributed_task_free_cycle_starts_before_first_claim_deadline() {
-    let node = Postgres::default()
-        .with_tag("17.6-alpine")
-        .start()
-        .await
-        .unwrap();
+    let node = blkit_test_containers::postgres().await;
     let host = std::env::var("BLKIT_TESTCONTAINERS_HOST")
         .unwrap_or(node.get_host().await.unwrap().to_string());
     let url = format!(
@@ -1380,11 +1336,7 @@ async fn distributed_task_free_cycle_starts_before_first_claim_deadline() {
 
 #[tokio::test]
 async fn distributed_deadline_precedes_iteration_bound_and_late_claim_writes() {
-    let node = Postgres::default()
-        .with_tag("17.6-alpine")
-        .start()
-        .await
-        .unwrap();
+    let node = blkit_test_containers::postgres().await;
     let host = std::env::var("BLKIT_TESTCONTAINERS_HOST")
         .unwrap_or(node.get_host().await.unwrap().to_string());
     let url = format!(
@@ -1492,11 +1444,7 @@ async fn distributed_deadline_precedes_iteration_bound_and_late_claim_writes() {
 
 #[tokio::test]
 async fn distributed_queued_and_first_claim_deadlines_expire_without_retrying_late_results() {
-    let node = Postgres::default()
-        .with_tag("17.6-alpine")
-        .start()
-        .await
-        .unwrap();
+    let node = blkit_test_containers::postgres().await;
     let host = std::env::var("BLKIT_TESTCONTAINERS_HOST")
         .unwrap_or(node.get_host().await.unwrap().to_string());
     let url = format!(
@@ -1641,11 +1589,7 @@ async fn distributed_queued_and_first_claim_deadlines_expire_without_retrying_la
 
 #[tokio::test]
 async fn postgres_deadline_terminalizes_unclaimed_wait_and_fences_late_claim() {
-    let node = Postgres::default()
-        .with_tag("17.6-alpine")
-        .start()
-        .await
-        .unwrap();
+    let node = blkit_test_containers::postgres().await;
     let host = std::env::var("BLKIT_TESTCONTAINERS_HOST")
         .unwrap_or(node.get_host().await.unwrap().to_string());
     let url = format!(
@@ -1693,11 +1637,7 @@ async fn postgres_deadline_terminalizes_unclaimed_wait_and_fences_late_claim() {
 
 #[tokio::test]
 async fn distributed_wait_releases_claim_and_resumes_on_another_worker() {
-    let node = Postgres::default()
-        .with_tag("17.6-alpine")
-        .start()
-        .await
-        .unwrap();
+    let node = blkit_test_containers::postgres().await;
     let host = std::env::var("BLKIT_TESTCONTAINERS_HOST")
         .unwrap_or(node.get_host().await.unwrap().to_string());
     let url = format!(
@@ -1805,11 +1745,7 @@ async fn distributed_wait_releases_claim_and_resumes_on_another_worker() {
 
 #[tokio::test]
 async fn postgres_preserves_wake_and_first_claim_deadline_across_reclaim() {
-    let node = Postgres::default()
-        .with_tag("17.6-alpine")
-        .start()
-        .await
-        .unwrap();
+    let node = blkit_test_containers::postgres().await;
     let host = std::env::var("BLKIT_TESTCONTAINERS_HOST")
         .unwrap_or(node.get_host().await.unwrap().to_string());
     let url = format!(
@@ -1898,11 +1834,7 @@ async fn postgres_preserves_wake_and_first_claim_deadline_across_reclaim() {
 
 #[tokio::test]
 async fn postgres_store_reopens_queued_checkpoint_retry_and_worker_capabilities() {
-    let node = Postgres::default()
-        .with_tag("17.6-alpine")
-        .start()
-        .await
-        .unwrap();
+    let node = blkit_test_containers::postgres().await;
     let host = std::env::var("BLKIT_TESTCONTAINERS_HOST")
         .unwrap_or(node.get_host().await.unwrap().to_string());
     let url = format!(
@@ -1966,11 +1898,7 @@ async fn postgres_store_reopens_queued_checkpoint_retry_and_worker_capabilities(
 
 #[tokio::test]
 async fn distributed_worker_resumes_current_checkpoint_without_requests() {
-    let node = Postgres::default()
-        .with_tag("17.6-alpine")
-        .start()
-        .await
-        .unwrap();
+    let node = blkit_test_containers::postgres().await;
     let host = std::env::var("BLKIT_TESTCONTAINERS_HOST")
         .unwrap_or(node.get_host().await.unwrap().to_string());
     let url = format!(
@@ -2029,11 +1957,7 @@ async fn distributed_worker_resumes_current_checkpoint_without_requests() {
 
 #[tokio::test]
 async fn concurrent_claims_match_exact_identity_without_double_assignment() {
-    let node = Postgres::default()
-        .with_tag("17.6-alpine")
-        .start()
-        .await
-        .unwrap();
+    let node = blkit_test_containers::postgres().await;
     let host = std::env::var("BLKIT_TESTCONTAINERS_HOST")
         .unwrap_or(node.get_host().await.unwrap().to_string());
     let url = format!(
@@ -2098,11 +2022,7 @@ async fn concurrent_claims_match_exact_identity_without_double_assignment() {
 
 #[tokio::test]
 async fn pooled_cross_session_claim_and_drain_keep_owned_claim_and_gate_backlog() {
-    let node = Postgres::default()
-        .with_tag("17.6-alpine")
-        .start()
-        .await
-        .unwrap();
+    let node = blkit_test_containers::postgres().await;
     let host = std::env::var("BLKIT_TESTCONTAINERS_HOST")
         .unwrap_or(node.get_host().await.unwrap().to_string());
     let url = format!(
@@ -2267,11 +2187,7 @@ async fn pooled_cross_session_claim_and_drain_keep_owned_claim_and_gate_backlog(
 
 #[tokio::test]
 async fn active_claim_renewal_reports_pool_contention_then_recovers_without_stale_checkpoint() {
-    let node = Postgres::default()
-        .with_tag("17.6-alpine")
-        .start()
-        .await
-        .unwrap();
+    let node = blkit_test_containers::postgres().await;
     let host = std::env::var("BLKIT_TESTCONTAINERS_HOST")
         .unwrap_or(node.get_host().await.unwrap().to_string());
     let url = format!(
@@ -2393,11 +2309,7 @@ async fn active_claim_renewal_reports_pool_contention_then_recovers_without_stal
 
 #[tokio::test]
 async fn claim_lease_renewal_checks_owner_expiry_and_increments_generation_on_reclaim() {
-    let node = Postgres::default()
-        .with_tag("17.6-alpine")
-        .start()
-        .await
-        .unwrap();
+    let node = blkit_test_containers::postgres().await;
     let host = std::env::var("BLKIT_TESTCONTAINERS_HOST")
         .unwrap_or(node.get_host().await.unwrap().to_string());
     let url = format!(
@@ -2474,11 +2386,7 @@ async fn claim_lease_renewal_checks_owner_expiry_and_increments_generation_on_re
 
 #[tokio::test]
 async fn expired_claim_reconciliation_is_idempotent_and_fences_old_owner_writes() {
-    let node = Postgres::default()
-        .with_tag("17.6-alpine")
-        .start()
-        .await
-        .unwrap();
+    let node = blkit_test_containers::postgres().await;
     let host = std::env::var("BLKIT_TESTCONTAINERS_HOST")
         .unwrap_or(node.get_host().await.unwrap().to_string());
     let url = format!(
@@ -2612,11 +2520,7 @@ async fn expired_claim_reconciliation_is_idempotent_and_fences_old_owner_writes(
 
 #[tokio::test]
 async fn expired_claim_without_retry_fails_with_checkpoint_intact() {
-    let node = Postgres::default()
-        .with_tag("17.6-alpine")
-        .start()
-        .await
-        .unwrap();
+    let node = blkit_test_containers::postgres().await;
     let host = std::env::var("BLKIT_TESTCONTAINERS_HOST")
         .unwrap_or(node.get_host().await.unwrap().to_string());
     let url = format!(
@@ -2660,11 +2564,7 @@ async fn expired_claim_without_retry_fails_with_checkpoint_intact() {
 
 #[tokio::test]
 async fn worker_advertises_linked_identity_and_runs_multiple_instances_under_bound() {
-    let node = Postgres::default()
-        .with_tag("17.6-alpine")
-        .start()
-        .await
-        .unwrap();
+    let node = blkit_test_containers::postgres().await;
     let host = std::env::var("BLKIT_TESTCONTAINERS_HOST")
         .unwrap_or(node.get_host().await.unwrap().to_string());
     let url = format!(
@@ -2808,11 +2708,7 @@ async fn worker_advertises_linked_identity_and_runs_multiple_instances_under_bou
 
 #[tokio::test]
 async fn worker_execution_error_releases_claim_for_retry_without_losing_checkpoint() {
-    let node = Postgres::default()
-        .with_tag("17.6-alpine")
-        .start()
-        .await
-        .unwrap();
+    let node = blkit_test_containers::postgres().await;
     let host = std::env::var("BLKIT_TESTCONTAINERS_HOST")
         .unwrap_or(node.get_host().await.unwrap().to_string());
     let url = format!(
@@ -2932,11 +2828,7 @@ mod table_handoff {
 
 #[tokio::test]
 async fn generated_typed_table_handoff_preserves_committed_rows_without_replaying() {
-    let node = Postgres::default()
-        .with_tag("17.6-alpine")
-        .start()
-        .await
-        .unwrap();
+    let node = blkit_test_containers::postgres().await;
     let host = std::env::var("BLKIT_TESTCONTAINERS_HOST")
         .unwrap_or(node.get_host().await.unwrap().to_string());
     let url = format!(
@@ -2990,11 +2882,7 @@ async fn generated_typed_table_handoff_preserves_committed_rows_without_replayin
 #[tokio::test]
 async fn worker_binary_advertises_only_linked_identities_and_runs_without_source_files() {
     let (_cloud, endpoint) = seaweed::start().await;
-    let node = Postgres::default()
-        .with_tag("17.6-alpine")
-        .start()
-        .await
-        .unwrap();
+    let node = blkit_test_containers::postgres().await;
     let host = std::env::var("BLKIT_TESTCONTAINERS_HOST")
         .unwrap_or(node.get_host().await.unwrap().to_string());
     let url = format!(
@@ -3151,11 +3039,7 @@ fn subprocess_parent_graph() -> GraphDefinition<fixture::Fixture> {
 
 #[tokio::test]
 async fn distributed_subprocess_retry_and_wait_handoff_share_one_parent_claim() {
-    let node = Postgres::default()
-        .with_tag("17.6-alpine")
-        .start()
-        .await
-        .unwrap();
+    let node = blkit_test_containers::postgres().await;
     let host = std::env::var("BLKIT_TESTCONTAINERS_HOST")
         .unwrap_or(node.get_host().await.unwrap().to_string());
     let url = format!(
@@ -3249,11 +3133,7 @@ async fn distributed_subprocess_retry_and_wait_handoff_share_one_parent_claim() 
 
 #[tokio::test]
 async fn distributed_parent_cancellation_signals_parallel_children() {
-    let node = Postgres::default()
-        .with_tag("17.6-alpine")
-        .start()
-        .await
-        .unwrap();
+    let node = blkit_test_containers::postgres().await;
     let host = std::env::var("BLKIT_TESTCONTAINERS_HOST")
         .unwrap_or(node.get_host().await.unwrap().to_string());
     let url = format!(
@@ -3480,11 +3360,7 @@ fn refill_graph(
 
 #[tokio::test]
 async fn distributed_worker_refills_while_slow_claim_is_active() {
-    let node = Postgres::default()
-        .with_tag("17.6-alpine")
-        .start()
-        .await
-        .unwrap();
+    let node = blkit_test_containers::postgres().await;
     let host = std::env::var("BLKIT_TESTCONTAINERS_HOST")
         .unwrap_or(node.get_host().await.unwrap().to_string());
     let url = format!(
@@ -3540,11 +3416,7 @@ async fn distributed_worker_refills_while_slow_claim_is_active() {
 
 #[tokio::test]
 async fn distributed_worker_claims_late_work_after_capacity_frees() {
-    let node = Postgres::default()
-        .with_tag("17.6-alpine")
-        .start()
-        .await
-        .unwrap();
+    let node = blkit_test_containers::postgres().await;
     let host = std::env::var("BLKIT_TESTCONTAINERS_HOST")
         .unwrap_or(node.get_host().await.unwrap().to_string());
     let url = format!(
@@ -3616,11 +3488,7 @@ async fn distributed_worker_claims_late_work_after_capacity_frees() {
 
 #[tokio::test]
 async fn distributed_worker_refill_respects_active_and_task_limit() {
-    let node = Postgres::default()
-        .with_tag("17.6-alpine")
-        .start()
-        .await
-        .unwrap();
+    let node = blkit_test_containers::postgres().await;
     let host = std::env::var("BLKIT_TESTCONTAINERS_HOST")
         .unwrap_or(node.get_host().await.unwrap().to_string());
     let url = format!(
@@ -3720,11 +3588,7 @@ async fn distributed_worker_refill_respects_active_and_task_limit() {
 
 #[tokio::test]
 async fn distributed_worker_defers_refill_error_until_active_claim_finishes() {
-    let node = Postgres::default()
-        .with_tag("17.6-alpine")
-        .start()
-        .await
-        .unwrap();
+    let node = blkit_test_containers::postgres().await;
     let host = std::env::var("BLKIT_TESTCONTAINERS_HOST")
         .unwrap_or(node.get_host().await.unwrap().to_string());
     let url = format!(
@@ -3832,11 +3696,7 @@ async fn distributed_worker_defers_refill_error_until_active_claim_finishes() {
 
 #[tokio::test]
 async fn distributed_worker_resumes_due_wait_during_sustained_refills() {
-    let node = Postgres::default()
-        .with_tag("17.6-alpine")
-        .start()
-        .await
-        .unwrap();
+    let node = blkit_test_containers::postgres().await;
     let host = std::env::var("BLKIT_TESTCONTAINERS_HOST")
         .unwrap_or(node.get_host().await.unwrap().to_string());
     let url = format!(
@@ -3973,16 +3833,14 @@ fn release_on_drop_opens_both_gates_after_panic() {
 
 #[tokio::test]
 async fn distributed_worker_refill_does_not_burst_or_poll_on_heartbeat() {
-    let node = Postgres::default()
-        .with_tag("17.6-alpine")
-        .with_cmd([
+    let node = blkit_test_containers::postgres_with(|request| {
+        request.with_cmd([
             "postgres",
             "-c",
             "shared_preload_libraries=pg_stat_statements",
         ])
-        .start()
-        .await
-        .unwrap();
+    })
+    .await;
     let host = std::env::var("BLKIT_TESTCONTAINERS_HOST")
         .unwrap_or(node.get_host().await.unwrap().to_string());
     let url = format!(
@@ -4075,11 +3933,7 @@ async fn distributed_worker_refill_does_not_burst_or_poll_on_heartbeat() {
 
 #[tokio::test]
 async fn draining_worker_finishes_owned_work_but_does_not_claim_old_version_backlog() {
-    let node = Postgres::default()
-        .with_tag("17.6-alpine")
-        .start()
-        .await
-        .unwrap();
+    let node = blkit_test_containers::postgres().await;
     let host = std::env::var("BLKIT_TESTCONTAINERS_HOST")
         .unwrap_or(node.get_host().await.unwrap().to_string());
     let url = format!(
@@ -4181,11 +4035,7 @@ async fn draining_worker_finishes_owned_work_but_does_not_claim_old_version_back
 
 #[tokio::test]
 async fn draining_worker_does_not_refill_freed_slot_after_committed_drain() {
-    let node = Postgres::default()
-        .with_tag("17.6-alpine")
-        .start()
-        .await
-        .unwrap();
+    let node = blkit_test_containers::postgres().await;
     let host = std::env::var("BLKIT_TESTCONTAINERS_HOST")
         .unwrap_or(node.get_host().await.unwrap().to_string());
     let url = format!(
@@ -4296,11 +4146,7 @@ async fn draining_worker_does_not_refill_freed_slot_after_committed_drain() {
 
 #[tokio::test]
 async fn retry_released_while_draining_goes_to_another_capable_worker() {
-    let node = Postgres::default()
-        .with_tag("17.6-alpine")
-        .start()
-        .await
-        .unwrap();
+    let node = blkit_test_containers::postgres().await;
     let host = std::env::var("BLKIT_TESTCONTAINERS_HOST")
         .unwrap_or(node.get_host().await.unwrap().to_string());
     let url = format!(
@@ -4375,11 +4221,7 @@ async fn retry_released_while_draining_goes_to_another_capable_worker() {
 
 #[tokio::test]
 async fn distributed_rest_starts_reports_and_cancels_inflight_worker_without_late_commit() {
-    let node = Postgres::default()
-        .with_tag("17.6-alpine")
-        .start()
-        .await
-        .unwrap();
+    let node = blkit_test_containers::postgres().await;
     let host = std::env::var("BLKIT_TESTCONTAINERS_HOST")
         .unwrap_or(node.get_host().await.unwrap().to_string());
     let url = format!(
@@ -4511,11 +4353,7 @@ async fn distributed_rest_starts_reports_and_cancels_inflight_worker_without_lat
 
 #[tokio::test]
 async fn cancellation_racing_checkpoint_or_lease_expiry_never_retries_or_overwrites_cancel() {
-    let node = Postgres::default()
-        .with_tag("17.6-alpine")
-        .start()
-        .await
-        .unwrap();
+    let node = blkit_test_containers::postgres().await;
     let host = std::env::var("BLKIT_TESTCONTAINERS_HOST")
         .unwrap_or(node.get_host().await.unwrap().to_string());
     let url = format!(
@@ -4580,11 +4418,7 @@ async fn cancellation_racing_checkpoint_or_lease_expiry_never_retries_or_overwri
 #[tokio::test]
 async fn distributed_api_binary_serves_graph_free_process_control_on_loopback() {
     let (_cloud, endpoint) = seaweed::start().await;
-    let node = Postgres::default()
-        .with_tag("17.6-alpine")
-        .start()
-        .await
-        .unwrap();
+    let node = blkit_test_containers::postgres().await;
     let host = std::env::var("BLKIT_TESTCONTAINERS_HOST")
         .unwrap_or(node.get_host().await.unwrap().to_string());
     let url = format!(
@@ -4855,11 +4689,7 @@ impl Drop for CrashDir {
 
 #[tokio::test]
 async fn second_worker_process_resumes_c_after_owner_killed_without_replaying_b() {
-    let node = Postgres::default()
-        .with_tag("17.6-alpine")
-        .start()
-        .await
-        .unwrap();
+    let node = blkit_test_containers::postgres().await;
     let host = std::env::var("BLKIT_TESTCONTAINERS_HOST")
         .unwrap_or(node.get_host().await.unwrap().to_string());
     let url = format!(
@@ -4979,11 +4809,7 @@ async fn second_worker_process_resumes_c_after_owner_killed_without_replaying_b(
 
 #[tokio::test]
 async fn distributed_api_reconciles_expired_claims_without_a_live_worker() {
-    let node = Postgres::default()
-        .with_tag("17.6-alpine")
-        .start()
-        .await
-        .unwrap();
+    let node = blkit_test_containers::postgres().await;
     let host = std::env::var("BLKIT_TESTCONTAINERS_HOST")
         .unwrap_or(node.get_host().await.unwrap().to_string());
     let url = format!(
@@ -5028,11 +4854,7 @@ async fn distributed_api_reconciles_expired_claims_without_a_live_worker() {
 
 #[tokio::test]
 async fn malformed_claim_does_not_stop_worker_or_abandon_other_instances() {
-    let node = Postgres::default()
-        .with_tag("17.6-alpine")
-        .start()
-        .await
-        .unwrap();
+    let node = blkit_test_containers::postgres().await;
     let host = std::env::var("BLKIT_TESTCONTAINERS_HOST")
         .unwrap_or(node.get_host().await.unwrap().to_string());
     let url = format!(
@@ -5079,11 +4901,7 @@ async fn expired_lease_signals_inflight_hook_without_stopping_other_instances() 
     let writer = std::sync::Mutex::new(std::fs::File::create(&file).unwrap());
     tracing::subscriber::set_global_default(tracing_subscriber::fmt().with_writer(writer).finish())
         .unwrap();
-    let node = Postgres::default()
-        .with_tag("17.6-alpine")
-        .start()
-        .await
-        .unwrap();
+    let node = blkit_test_containers::postgres().await;
     let host = std::env::var("BLKIT_TESTCONTAINERS_HOST")
         .unwrap_or(node.get_host().await.unwrap().to_string());
     let url = format!(
@@ -5182,11 +5000,7 @@ async fn expired_lease_signals_inflight_hook_without_stopping_other_instances() 
 
 #[tokio::test]
 async fn api_reconciles_expired_old_version_after_linked_graph_rolls_forward() {
-    let node = Postgres::default()
-        .with_tag("17.6-alpine")
-        .start()
-        .await
-        .unwrap();
+    let node = blkit_test_containers::postgres().await;
     let host = std::env::var("BLKIT_TESTCONTAINERS_HOST")
         .unwrap_or(node.get_host().await.unwrap().to_string());
     let url = format!(
@@ -5238,11 +5052,7 @@ async fn api_reconciles_expired_old_version_after_linked_graph_rolls_forward() {
 
 #[tokio::test]
 async fn postgres_module_launches_isolated_database_on_podman_socket() {
-    let node = Postgres::default()
-        .with_tag("17.6-alpine")
-        .start()
-        .await
-        .unwrap();
+    let node = blkit_test_containers::postgres().await;
     let host = std::env::var("BLKIT_TESTCONTAINERS_HOST")
         .unwrap_or(node.get_host().await.unwrap().to_string());
     let url = format!(
@@ -5350,11 +5160,7 @@ async fn expect_no_hint(receiver: &mut tokio::sync::mpsc::Receiver<String>) {
 
 #[tokio::test]
 async fn postgres_request_notifications_target_only_live_interested_replicas() {
-    let node = Postgres::default()
-        .with_tag("17.6-alpine")
-        .start()
-        .await
-        .unwrap();
+    let node = blkit_test_containers::postgres().await;
     let host = std::env::var("BLKIT_TESTCONTAINERS_HOST")
         .unwrap_or(node.get_host().await.unwrap().to_string());
     let url = format!(
@@ -5438,11 +5244,7 @@ async fn postgres_request_notifications_target_only_live_interested_replicas() {
 
 #[tokio::test]
 async fn postgres_retired_request_and_completed_instance_notify_only_interested_replicas() {
-    let node = Postgres::default()
-        .with_tag("17.6-alpine")
-        .start()
-        .await
-        .unwrap();
+    let node = blkit_test_containers::postgres().await;
     let host = std::env::var("BLKIT_TESTCONTAINERS_HOST")
         .unwrap_or(node.get_host().await.unwrap().to_string());
     let url = format!(
@@ -5522,11 +5324,7 @@ async fn postgres_retired_request_and_completed_instance_notify_only_interested_
 
 #[tokio::test]
 async fn postgres_request_notifications_rollback_expiry_and_interest_removal() {
-    let node = Postgres::default()
-        .with_tag("17.6-alpine")
-        .start()
-        .await
-        .unwrap();
+    let node = blkit_test_containers::postgres().await;
     let host = std::env::var("BLKIT_TESTCONTAINERS_HOST")
         .unwrap_or(node.get_host().await.unwrap().to_string());
     let url = format!(
@@ -5593,11 +5391,7 @@ async fn postgres_request_notifications_rollback_expiry_and_interest_removal() {
 
 #[tokio::test]
 async fn remote_sse_listener_startup_failure_returns_http_error_and_retries() {
-    let node = Postgres::default()
-        .with_tag("17.6-alpine")
-        .start()
-        .await
-        .unwrap();
+    let node = blkit_test_containers::postgres().await;
     let host = std::env::var("BLKIT_TESTCONTAINERS_HOST")
         .unwrap_or(node.get_host().await.unwrap().to_string());
     let admin_url = format!(
@@ -5662,11 +5456,7 @@ async fn remote_sse_listener_startup_failure_returns_http_error_and_retries() {
 fn remote_subscription_drop_after_runtime_stops_does_not_panic() {
     let runtime = tokio::runtime::Runtime::new().unwrap();
     let (node, registration, receiver) = runtime.block_on(async {
-        let node = Postgres::default()
-            .with_tag("17.6-alpine")
-            .start()
-            .await
-            .unwrap();
+        let node = blkit_test_containers::postgres().await;
         let host = std::env::var("BLKIT_TESTCONTAINERS_HOST")
             .unwrap_or(node.get_host().await.unwrap().to_string());
         let url = format!(
@@ -5700,11 +5490,7 @@ fn remote_subscription_drop_after_runtime_stops_does_not_panic() {
 
 #[tokio::test]
 async fn remote_sse_cancelled_registration_does_not_leave_a_live_interest() {
-    let node = Postgres::default()
-        .with_tag("17.6-alpine")
-        .start()
-        .await
-        .unwrap();
+    let node = blkit_test_containers::postgres().await;
     let host = std::env::var("BLKIT_TESTCONTAINERS_HOST")
         .unwrap_or(node.get_host().await.unwrap().to_string());
     let url = format!(
@@ -5764,11 +5550,7 @@ async fn remote_sse_cancelled_registration_does_not_leave_a_live_interest() {
 
 #[tokio::test]
 async fn remote_sse_blocked_registration_does_not_delay_other_instance_hints() {
-    let node = Postgres::default()
-        .with_tag("17.6-alpine")
-        .start()
-        .await
-        .unwrap();
+    let node = blkit_test_containers::postgres().await;
     let host = std::env::var("BLKIT_TESTCONTAINERS_HOST")
         .unwrap_or(node.get_host().await.unwrap().to_string());
     let url = format!(
@@ -5856,11 +5638,7 @@ async fn remote_sse_blocked_registration_does_not_delay_other_instance_hints() {
 
 #[tokio::test]
 async fn remote_sse_duplicate_blocked_instance_hints_do_not_starve_other_instances() {
-    let node = Postgres::default()
-        .with_tag("17.6-alpine")
-        .start()
-        .await
-        .unwrap();
+    let node = blkit_test_containers::postgres().await;
     let host = std::env::var("BLKIT_TESTCONTAINERS_HOST")
         .unwrap_or(node.get_host().await.unwrap().to_string());
     let url = format!(
@@ -5946,11 +5724,7 @@ async fn remote_sse_duplicate_blocked_instance_hints_do_not_starve_other_instanc
 
 #[tokio::test]
 async fn remote_sse_renews_more_than_32_instances_without_starving_hints() {
-    let node = Postgres::default()
-        .with_tag("17.6-alpine")
-        .start()
-        .await
-        .unwrap();
+    let node = blkit_test_containers::postgres().await;
     let host = std::env::var("BLKIT_TESTCONTAINERS_HOST")
         .unwrap_or(node.get_host().await.unwrap().to_string());
     let url = format!(
@@ -6042,11 +5816,7 @@ async fn remote_sse_renews_more_than_32_instances_without_starving_hints() {
 
 #[tokio::test]
 async fn remote_sse_retry_waiting_behind_registrations_does_not_starve_other_renewals() {
-    let node = Postgres::default()
-        .with_tag("17.6-alpine")
-        .start()
-        .await
-        .unwrap();
+    let node = blkit_test_containers::postgres().await;
     let host = std::env::var("BLKIT_TESTCONTAINERS_HOST")
         .unwrap_or(node.get_host().await.unwrap().to_string());
     let url = format!(
@@ -6127,11 +5897,7 @@ async fn remote_sse_retry_waiting_behind_registrations_does_not_starve_other_ren
 #[tokio::test]
 async fn remote_sse_lagged_client_closes_and_reconnects_to_current_state() {
     use http_body_util::BodyExt;
-    let node = Postgres::default()
-        .with_tag("17.6-alpine")
-        .start()
-        .await
-        .unwrap();
+    let node = blkit_test_containers::postgres().await;
     let host = std::env::var("BLKIT_TESTCONTAINERS_HOST")
         .unwrap_or(node.get_host().await.unwrap().to_string());
     let url = format!(
@@ -6217,11 +5983,7 @@ async fn remote_sse_lagged_client_closes_and_reconnects_to_current_state() {
 
 #[tokio::test]
 async fn remote_sse_registration_serializes_both_orders_of_request_commit() {
-    let node = Postgres::default()
-        .with_tag("17.6-alpine")
-        .start()
-        .await
-        .unwrap();
+    let node = blkit_test_containers::postgres().await;
     let host = std::env::var("BLKIT_TESTCONTAINERS_HOST")
         .unwrap_or(node.get_host().await.unwrap().to_string());
     let url = format!(
@@ -6322,11 +6084,7 @@ async fn remote_sse_registration_serializes_both_orders_of_request_commit() {
 
 #[tokio::test]
 async fn remote_sse_fans_out_only_to_each_replicas_local_instance_clients() {
-    let node = Postgres::default()
-        .with_tag("17.6-alpine")
-        .start()
-        .await
-        .unwrap();
+    let node = blkit_test_containers::postgres().await;
     let host = std::env::var("BLKIT_TESTCONTAINERS_HOST")
         .unwrap_or(node.get_host().await.unwrap().to_string());
     let url = format!(
@@ -6419,11 +6177,7 @@ async fn remote_sse_fans_out_only_to_each_replicas_local_instance_clients() {
 
 #[tokio::test]
 async fn remote_sse_two_replicas_use_distinct_listener_sessions_and_fan_out() {
-    let node = Postgres::default()
-        .with_tag("17.6-alpine")
-        .start()
-        .await
-        .unwrap();
+    let node = blkit_test_containers::postgres().await;
     let host = std::env::var("BLKIT_TESTCONTAINERS_HOST")
         .unwrap_or(node.get_host().await.unwrap().to_string());
     let url = format!(
@@ -6515,11 +6269,7 @@ async fn postgres_request_transition_fanout_load_check() {
 
     const N: usize = 24;
     const CONCURRENCY: usize = 8;
-    let node = Postgres::default()
-        .with_tag("17.6-alpine")
-        .start()
-        .await
-        .unwrap();
+    let node = blkit_test_containers::postgres().await;
     let host = std::env::var("BLKIT_TESTCONTAINERS_HOST")
         .unwrap_or(node.get_host().await.unwrap().to_string());
     let url = format!(
@@ -6813,11 +6563,7 @@ async fn postgres_request_transition_fanout_load_check() {
 
 #[tokio::test]
 async fn remote_sse_renews_resynced_b_while_a_reconnect_is_locked() {
-    let node = Postgres::default()
-        .with_tag("17.6-alpine")
-        .start()
-        .await
-        .unwrap();
+    let node = blkit_test_containers::postgres().await;
     let host = std::env::var("BLKIT_TESTCONTAINERS_HOST")
         .unwrap_or(node.get_host().await.unwrap().to_string());
     let url = format!(
@@ -6917,11 +6663,7 @@ async fn remote_sse_renews_resynced_b_while_a_reconnect_is_locked() {
 
 #[tokio::test]
 async fn remote_sse_recovers_expired_interest_duplicate_hints_and_listener_outage() {
-    let node = Postgres::default()
-        .with_tag("17.6-alpine")
-        .start()
-        .await
-        .unwrap();
+    let node = blkit_test_containers::postgres().await;
     let host = std::env::var("BLKIT_TESTCONTAINERS_HOST")
         .unwrap_or(node.get_host().await.unwrap().to_string());
     let url = format!(
@@ -7103,11 +6845,7 @@ fn input_wait_graph() -> GraphDefinition<fixture::Fixture> {
 
 #[tokio::test]
 async fn distributed_http_graph_free_request_visibility_validation_and_response() {
-    let node = Postgres::default()
-        .with_tag("17.6-alpine")
-        .start()
-        .await
-        .unwrap();
+    let node = blkit_test_containers::postgres().await;
     let host = std::env::var("BLKIT_TESTCONTAINERS_HOST")
         .unwrap_or(node.get_host().await.unwrap().to_string());
     let url = format!(
@@ -7302,11 +7040,7 @@ async fn distributed_http_graph_free_request_visibility_validation_and_response(
 
 #[tokio::test]
 async fn distributed_input_wait_releases_fenced_claim_without_retry_or_clock_wake() {
-    let node = Postgres::default()
-        .with_tag("17.6-alpine")
-        .start()
-        .await
-        .unwrap();
+    let node = blkit_test_containers::postgres().await;
     let host = std::env::var("BLKIT_TESTCONTAINERS_HOST")
         .unwrap_or(node.get_host().await.unwrap().to_string());
     let url = format!(
@@ -7363,11 +7097,7 @@ async fn distributed_input_wait_releases_fenced_claim_without_retry_or_clock_wak
 
 #[tokio::test]
 async fn postgres_reply_survives_no_worker_and_reclaims_only_matching_identity_without_retry() {
-    let node = Postgres::default()
-        .with_tag("17.6-alpine")
-        .start()
-        .await
-        .unwrap();
+    let node = blkit_test_containers::postgres().await;
     let host = std::env::var("BLKIT_TESTCONTAINERS_HOST")
         .unwrap_or(node.get_host().await.unwrap().to_string());
     let url = format!(
@@ -7483,11 +7213,7 @@ async fn postgres_reply_survives_no_worker_and_reclaims_only_matching_identity_w
 
 #[tokio::test]
 async fn postgres_input_reply_cancel_and_timeout_retire_outstanding_requests() {
-    let node = Postgres::default()
-        .with_tag("17.6-alpine")
-        .start()
-        .await
-        .unwrap();
+    let node = blkit_test_containers::postgres().await;
     let host = std::env::var("BLKIT_TESTCONTAINERS_HOST")
         .unwrap_or(node.get_host().await.unwrap().to_string());
     let url = format!(
@@ -7534,11 +7260,7 @@ async fn postgres_input_reply_cancel_and_timeout_retire_outstanding_requests() {
 
 #[tokio::test]
 async fn postgres_request_checkpoint_write_rolls_back_when_request_insert_fails() {
-    let node = Postgres::default()
-        .with_tag("17.6-alpine")
-        .start()
-        .await
-        .unwrap();
+    let node = blkit_test_containers::postgres().await;
     let host = std::env::var("BLKIT_TESTCONTAINERS_HOST")
         .unwrap_or(node.get_host().await.unwrap().to_string());
     let url = format!(
@@ -7578,11 +7300,7 @@ async fn postgres_request_checkpoint_write_rolls_back_when_request_insert_fails(
 
 #[tokio::test]
 async fn postgres_reply_racing_claim_release_cannot_strand_pending_response() {
-    let node = Postgres::default()
-        .with_tag("17.6-alpine")
-        .start()
-        .await
-        .unwrap();
+    let node = blkit_test_containers::postgres().await;
     let host = std::env::var("BLKIT_TESTCONTAINERS_HOST")
         .unwrap_or(node.get_host().await.unwrap().to_string());
     let url = format!(
@@ -7633,11 +7351,7 @@ async fn postgres_reply_racing_claim_release_cannot_strand_pending_response() {
 
 #[tokio::test]
 async fn postgres_owned_request_checkpoint_rolls_back_on_request_write_failure() {
-    let node = Postgres::default()
-        .with_tag("17.6-alpine")
-        .start()
-        .await
-        .unwrap();
+    let node = blkit_test_containers::postgres().await;
     let host = std::env::var("BLKIT_TESTCONTAINERS_HOST")
         .unwrap_or(node.get_host().await.unwrap().to_string());
     let url = format!(
@@ -7776,11 +7490,7 @@ fn input_with_sibling_graph(
 
 #[tokio::test]
 async fn distributed_sibling_completion_releases_input_claim_and_preserves_checkpoint() {
-    let node = Postgres::default()
-        .with_tag("17.6-alpine")
-        .start()
-        .await
-        .unwrap();
+    let node = blkit_test_containers::postgres().await;
     let host = std::env::var("BLKIT_TESTCONTAINERS_HOST")
         .unwrap_or(node.get_host().await.unwrap().to_string());
     let url = format!(
@@ -7833,11 +7543,7 @@ async fn distributed_sibling_completion_releases_input_claim_and_preserves_check
 
 #[tokio::test]
 async fn distributed_reply_after_timer_release_reclaims_before_clock_and_keeps_attempt() {
-    let node = Postgres::default()
-        .with_tag("17.6-alpine")
-        .start()
-        .await
-        .unwrap();
+    let node = blkit_test_containers::postgres().await;
     let host = std::env::var("BLKIT_TESTCONTAINERS_HOST")
         .unwrap_or(node.get_host().await.unwrap().to_string());
     let url = format!(
@@ -7913,11 +7619,7 @@ async fn distributed_reply_after_timer_release_reclaims_before_clock_and_keeps_a
 
 #[tokio::test]
 async fn distributed_reply_before_timer_release_prevents_unclaimable_wait() {
-    let node = Postgres::default()
-        .with_tag("17.6-alpine")
-        .start()
-        .await
-        .unwrap();
+    let node = blkit_test_containers::postgres().await;
     let host = std::env::var("BLKIT_TESTCONTAINERS_HOST")
         .unwrap_or(node.get_host().await.unwrap().to_string());
     let url = format!(
@@ -7964,11 +7666,7 @@ async fn distributed_reply_before_timer_release_prevents_unclaimable_wait() {
 
 #[tokio::test]
 async fn postgres_get_never_mixes_pre_reply_status_with_post_reply_requests() {
-    let node = Postgres::default()
-        .with_tag("17.6-alpine")
-        .start()
-        .await
-        .unwrap();
+    let node = blkit_test_containers::postgres().await;
     let host = std::env::var("BLKIT_TESTCONTAINERS_HOST")
         .unwrap_or(node.get_host().await.unwrap().to_string());
     let url = format!(
@@ -8027,11 +7725,7 @@ async fn postgres_get_never_mixes_pre_reply_status_with_post_reply_requests() {
 
 #[tokio::test]
 async fn distributed_reply_wins_before_timer_release_without_retrying_sibling() {
-    let node = Postgres::default()
-        .with_tag("17.6-alpine")
-        .start()
-        .await
-        .unwrap();
+    let node = blkit_test_containers::postgres().await;
     let host = std::env::var("BLKIT_TESTCONTAINERS_HOST")
         .unwrap_or(node.get_host().await.unwrap().to_string());
     let url = format!(

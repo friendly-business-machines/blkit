@@ -1,12 +1,9 @@
 use blkit_core::postgres_config::EffectivePostgresConfig;
-use testcontainers_modules::{
-    postgres::Postgres,
-    testcontainers::{ContainerAsync, ImageExt, runners::AsyncRunner},
-};
+use blkit_test_containers::ImageExt;
 use tokio_postgres::Client;
 
 pub struct Database {
-    _container: ContainerAsync<Postgres>,
+    _container: blkit_test_containers::DatabaseContainer,
     pub client: Client,
     pub url: String,
     driver: tokio::task::JoinHandle<()>,
@@ -14,16 +11,15 @@ pub struct Database {
 
 impl Database {
     pub async fn start() -> Self {
-        let container = Postgres::default()
-            .with_tag("17.6-alpine")
-            .with_env_var("POSTGRES_HOST_AUTH_METHOD", "scram-sha-256")
-            .with_env_var(
-                "POSTGRES_INITDB_ARGS",
-                "--auth-host=scram-sha-256 --auth-local=trust",
-            )
-            .start()
-            .await
-            .unwrap();
+        let container = blkit_test_containers::postgres_with(|request| {
+            request
+                .with_env_var("POSTGRES_HOST_AUTH_METHOD", "scram-sha-256")
+                .with_env_var(
+                    "POSTGRES_INITDB_ARGS",
+                    "--auth-host=scram-sha-256 --auth-local=trust",
+                )
+        })
+        .await;
         let host = std::env::var("BLKIT_TESTCONTAINERS_HOST")
             .unwrap_or(container.get_host().await.unwrap().to_string());
         let url = format!(
@@ -44,7 +40,7 @@ impl Database {
 
     /// Access only this fixture's container for disposable backup/restore utilities.
     #[allow(dead_code)]
-    pub fn container(&self) -> &ContainerAsync<Postgres> {
+    pub fn container(&self) -> &blkit_test_containers::DatabaseContainer {
         &self._container
     }
 

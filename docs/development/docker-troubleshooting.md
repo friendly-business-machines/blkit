@@ -7,6 +7,15 @@ For a Unix socket, check the API independently with
 Confirm the user socket or macOS machine is running. If both CLIs are
 installed, set `BLKIT_TEST_CONTAINER_CLI=podman` for a custom Podman socket.
 
+## Busy PostgreSQL or SeaweedFS slots
+
+Run `just container-report` against the same engine and Cargo target as the
+tests. Wait for active owners to finish. After an interrupted run, preview
+with `just container-clean` and use `just container-clean --apply` to remove
+abandoned fixtures. For an unverified owner, check the original worktree
+and target. Keep the ownership records until cleanup succeeds. A matching
+image alone is insufficient evidence to remove a container.
+
 ## Docker devcontainer
 
 Before reporting a Docker blocker or recommending a restart, identify

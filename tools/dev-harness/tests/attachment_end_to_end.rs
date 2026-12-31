@@ -13,10 +13,6 @@ use std::{
     process::{Child, Command, Stdio},
     time::Duration,
 };
-use testcontainers_modules::{
-    postgres::Postgres,
-    testcontainers::{ImageExt, runners::AsyncRunner},
-};
 
 #[path = "../../test-support/managed_runtime.rs"]
 mod managed_runtime;
@@ -671,11 +667,7 @@ async fn generated_local_multipart_start_and_reply_survive_restart_with_worker_r
 #[tokio::test]
 async fn generated_combined_and_split_remote_multipart_survive_worker_handoff_via_s3() {
     let (_cloud, endpoint) = seaweed::start().await;
-    let postgres = Postgres::default()
-        .with_tag("17.6-alpine")
-        .start()
-        .await
-        .unwrap();
+    let postgres = blkit_test_containers::postgres().await;
     let host = std::env::var("BLKIT_TESTCONTAINERS_HOST")
         .unwrap_or(postgres.get_host().await.unwrap().to_string());
     let url = format!(

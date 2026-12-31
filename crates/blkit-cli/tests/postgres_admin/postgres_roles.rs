@@ -3,10 +3,7 @@ use blkit_core::{
     postgres_config::{DatabaseRole, EffectivePostgresConfig, RoleDatabase},
     postgres_connection::PostgresConnectionOptions,
 };
-use testcontainers_modules::{
-    postgres::Postgres,
-    testcontainers::{ContainerAsync, ImageExt, runners::AsyncRunner},
-};
+use blkit_test_containers::ImageExt;
 use tokio_postgres::{Client, Config, NoTls};
 
 #[path = "../support/postgres_privileges.rs"]
@@ -17,7 +14,7 @@ const API_PASSWORD: &str = "api'\\'; CREATE ROLE injected SUPERUSER LOGIN;--% /?
 const WORKER_PASSWORD: &str = "worker\\' dollar$ quote\" colon: at@ plus+";
 
 struct Database {
-    _container: ContainerAsync<Postgres>,
+    _container: blkit_test_containers::DatabaseContainer,
     client: Client,
     config: Config,
     options: PostgresConnectionOptions,
@@ -27,12 +24,10 @@ struct Database {
 impl Database {
     async fn start() -> Self {
         // Explicit SCRAM host auth, never trust: wrong-password checks below guard it.
-        let container = Postgres::default()
-            .with_tag("17.6-alpine")
-            .with_env_var("POSTGRES_HOST_AUTH_METHOD", "scram-sha-256")
-            .start()
-            .await
-            .unwrap();
+        let container = blkit_test_containers::postgres_with(|request| {
+            request.with_env_var("POSTGRES_HOST_AUTH_METHOD", "scram-sha-256")
+        })
+        .await;
         let host = std::env::var("BLKIT_TESTCONTAINERS_HOST")
             .unwrap_or(container.get_host().await.unwrap().to_string());
         let mut config = Config::new();

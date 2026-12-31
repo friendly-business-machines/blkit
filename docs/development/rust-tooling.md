@@ -112,13 +112,47 @@ The mount lasts only for the session. Codex still applies its own sandbox.
 ### Container tests
 
 Testcontainers uses the Docker-compatible API exposed by Podman or Docker.
-Two PostgreSQL tests also use a CLI for interactive `exec` and archive
-`cp`. They prefer Podman for Podman sockets and Docker for other endpoints
+The test runner also uses the CLI for inventory and cleanup. Two PostgreSQL
+tests use it for interactive `exec` and archive `cp`. The wrapper prefers
+Podman for Podman sockets and Docker for other endpoints
 when both clients are installed. Set `BLKIT_TEST_CONTAINER_CLI=podman` or
 `BLKIT_TEST_CONTAINER_CLI=docker` to choose explicitly. For a custom endpoint,
 set `DOCKER_HOST` to the service that owns the containers. The tests pass
 this endpoint to Podman as `CONTAINER_HOST` for the child process only.
 Run `scripts/test-container.sh version` to check the selected client and server.
+
+Use `blkit_test_containers` for every new database or object store fixture.
+The engine reserves two names per service across worktrees. The paired
+restore rehearsal needs both PostgreSQL instances and both SeaweedFS
+instances at once. Run the suite serially with `just test-full`. A test
+waits up to three minutes for a busy slot. Leave
+`TESTCONTAINERS_COMMAND=keep` unset.
+
+Only the PostgreSQL port (5432) and SeaweedFS S3 port (8333) are published,
+each on a random IPv4 host port. The default is loopback. Devcontainers
+using `host.docker.internal` or `host.containers.internal` publish on all
+IPv4 interfaces so the bridge can reach the host. Set `BLKIT_TEST_BIND_IP`
+to a reachable host IPv4 address to restrict that binding.
+
+```sh
+just container-report
+just container-clean          # preview
+just container-clean --apply  # remove verified abandoned fixtures
+```
+
+The full runner checks for abandoned fixtures before starting. After
+success, failure or interruption, it verifies cleanup for its own run.
+Container-free suites can run without an engine. Direct Cargo tests
+still use automatic removal on drop. After a hard kill, run the full
+runner or the cleanup command with the same target and engine.
+
+Cleanup checks the service, pinned image, reserved name, Testcontainers
+label and BLKit labels against a local record in
+`$CARGO_TARGET_DIR/.blkit-containers` (by default under `target/`).
+Each test process locks its record until it exits. Only an unlocked
+record authorises removal by full container ID, including anonymous
+volumes. A PID or age alone cannot establish ownership. Containers with
+missing records or older, unlabelled fixtures need manual investigation.
 
 #### Linux and WSL 2
 
@@ -261,7 +295,8 @@ and stress tests.
 
 ```sh
 python3 tools/cargo-test.py test --locked --workspace --test engine -- store::
-python3 tools/cargo-test.py test --locked -p blkit-transpiler --test language -- graph_syntax::
+python3 tools/cargo-test.py test --locked -p blkit-transpiler --test language \
+  -- graph_syntax::
 ```
 
 `engine` also includes `attachments::` and `concurrency::`. The other groups
@@ -273,8 +308,10 @@ original module name. Run these and the harness's contention cases serially
 with the container engine available.
 
 ```sh
-python3 tools/cargo-test.py test --locked --workspace --test postgres_admin -- postgres_roles:: --test-threads=1
-python3 tools/cargo-test.py test --locked --workspace --test postgres -- postgres_contention:: --test-threads=1
+python3 tools/cargo-test.py test --locked --workspace --test postgres_admin \
+  -- postgres_roles:: --test-threads=1
+python3 tools/cargo-test.py test --locked --workspace --test postgres \
+  -- postgres_contention:: --test-threads=1
 ```
 
 Generated consumer batches use the same minimal core and serialization

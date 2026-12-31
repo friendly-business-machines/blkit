@@ -1028,16 +1028,8 @@ mod tests {
     async fn cancelled_claim_fetched_after_assignment_is_harmless() {
         use crate::compiled_graph::{GraphLink, GraphNode};
         use std::sync::atomic::{AtomicBool, Ordering};
-        use testcontainers_modules::{
-            postgres::Postgres,
-            testcontainers::{ImageExt, runners::AsyncRunner},
-        };
 
-        let node = Postgres::default()
-            .with_tag("17.6-alpine")
-            .start()
-            .await
-            .unwrap();
+        let node = blkit_test_containers::postgres().await;
         let host = std::env::var("BLKIT_TESTCONTAINERS_HOST")
             .unwrap_or(node.get_host().await.unwrap().to_string());
         let url = format!(

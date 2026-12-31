@@ -2,10 +2,6 @@ use std::{fs, path::Path};
 
 use blkit_core::compiled_graph::GraphCheckpoint;
 use serde_json::Value;
-use testcontainers_modules::{
-    postgres::Postgres,
-    testcontainers::{ImageExt, runners::AsyncRunner},
-};
 use tokio_postgres::{Client, Config, NoTls};
 
 fn fixture(name: &str) -> String {
@@ -60,11 +56,7 @@ async fn legacy_fixture_independently_preserves_exact_data_and_checkpoint_activa
         rows.as_array_mut().unwrap().sort_by_key(Value::to_string);
     }
 
-    let postgres = Postgres::default()
-        .with_tag("17.6-alpine")
-        .start()
-        .await
-        .unwrap();
+    let postgres = blkit_test_containers::postgres().await;
     let host = std::env::var("BLKIT_TESTCONTAINERS_HOST")
         .unwrap_or(postgres.get_host().await.unwrap().to_string());
     let mut config = Config::new();

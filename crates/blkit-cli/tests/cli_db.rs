@@ -1,3 +1,4 @@
+use blkit_test_containers::ImageExt;
 use std::{
     fs,
     net::TcpListener,
@@ -252,25 +253,19 @@ fn help_completion_and_invalid_usage_do_not_read_files_or_connect() {
     }
 }
 
-use testcontainers_modules::{
-    postgres::Postgres,
-    testcontainers::{ContainerAsync, ImageExt, runners::AsyncRunner},
-};
 use tokio_postgres::{Client, NoTls};
 
 struct Database {
-    _container: ContainerAsync<Postgres>,
+    _container: blkit_test_containers::DatabaseContainer,
     client: Client,
     endpoint: String,
 }
 impl Database {
     async fn start() -> Self {
-        let container = Postgres::default()
-            .with_tag("17.6-alpine")
-            .with_env_var("POSTGRES_HOST_AUTH_METHOD", "scram-sha-256")
-            .start()
-            .await
-            .unwrap();
+        let container = blkit_test_containers::postgres_with(|request| {
+            request.with_env_var("POSTGRES_HOST_AUTH_METHOD", "scram-sha-256")
+        })
+        .await;
         let host = std::env::var("BLKIT_TESTCONTAINERS_HOST")
             .unwrap_or(container.get_host().await.unwrap().to_string());
         let port = container.get_host_port_ipv4(5432).await.unwrap();

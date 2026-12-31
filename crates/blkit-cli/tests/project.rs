@@ -18,10 +18,6 @@ use std::{
     fs,
     sync::atomic::{AtomicUsize, Ordering},
 };
-use testcontainers_modules::{
-    postgres::Postgres,
-    testcontainers::{ImageExt, runners::AsyncRunner},
-};
 
 #[path = "../../../tools/test-support/seaweed.rs"]
 mod seaweed;
@@ -685,11 +681,7 @@ async fn generated_remote_roles_validate_only_active_pool_limits() {
         time::Duration,
     };
 
-    let postgres = Postgres::default()
-        .with_tag("17.6-alpine")
-        .start()
-        .await
-        .unwrap();
+    let postgres = blkit_test_containers::postgres().await;
     let host = std::env::var("BLKIT_TESTCONTAINERS_HOST")
         .unwrap_or(postgres.get_host().await.unwrap().to_string());
     let url = format!(
@@ -845,18 +837,14 @@ async fn generated_remote_roles_validate_only_active_pool_limits() {
 #[tokio::test]
 async fn generated_remote_role_pool_budgets_are_bounded_independently() {
     use blkit_core::{postgres_store::PostgresStore, runtime::Instance};
+    use blkit_test_containers::ExecCommand;
     use std::{
         io::Write,
         process::{Command, Stdio},
         time::Duration,
     };
-    use testcontainers_modules::testcontainers::core::ExecCommand;
 
-    let postgres = Postgres::default()
-        .with_tag("17.6-alpine")
-        .start()
-        .await
-        .unwrap();
+    let postgres = blkit_test_containers::postgres().await;
     let host = std::env::var("BLKIT_TESTCONTAINERS_HOST")
         .unwrap_or(postgres.get_host().await.unwrap().to_string());
     let base_url = format!(
@@ -1370,11 +1358,7 @@ fn generated_local_role_ignores_postgres_pool_settings_and_has_no_postgres_depen
 async fn generated_role_executables_smoke() {
     let (_cloud, cloud_endpoint) = seaweed::start().await;
     let source = "namespace orders; version \"1\"; start_event start { output input: Number; } end_event done { input result: Number; } process route { flow start -> done; bind start.input -> done.result; }";
-    let postgres = Postgres::default()
-        .with_tag("17.6-alpine")
-        .start()
-        .await
-        .unwrap();
+    let postgres = blkit_test_containers::postgres().await;
     let host = std::env::var("BLKIT_TESTCONTAINERS_HOST")
         .unwrap_or(postgres.get_host().await.unwrap().to_string());
     let url = format!(
@@ -1558,11 +1542,7 @@ async fn generated_remote_workers_drain_active_claims_without_claiming_backlog()
         );
         fs::write(&lib, generated).unwrap();
         cargo_build(&root).unwrap();
-        let postgres = Postgres::default()
-            .with_tag("17.6-alpine")
-            .start()
-            .await
-            .unwrap();
+        let postgres = blkit_test_containers::postgres().await;
         let host = std::env::var("BLKIT_TESTCONTAINERS_HOST")
             .unwrap_or(postgres.get_host().await.unwrap().to_string());
         let url = format!(
@@ -1642,15 +1622,13 @@ async fn generated_remote_workers_drain_active_claims_without_claiming_backlog()
         });
         assert!(!root.join("slow-release").exists() && !root.join("fast-release").exists());
         let mut observer = postgres
-            .exec(
-                testcontainers_modules::testcontainers::core::ExecCommand::new([
-                    "psql",
-                    "-U",
-                    "postgres",
-                    "-Atc",
-                    "SELECT count(*) FROM pg_stat_activity WHERE datname=current_database()",
-                ]),
-            )
+            .exec(blkit_test_containers::ExecCommand::new([
+                "psql",
+                "-U",
+                "postgres",
+                "-Atc",
+                "SELECT count(*) FROM pg_stat_activity WHERE datname=current_database()",
+            ]))
             .await
             .unwrap();
         let output = observer.stdout_to_vec().await.unwrap();
@@ -2710,10 +2688,6 @@ async fn project_worker_binary_claims_only_its_compiled_process_version() {
         process::{Command, Stdio},
         time::Duration,
     };
-    use testcontainers_modules::{
-        postgres::Postgres,
-        testcontainers::{ImageExt, runners::AsyncRunner},
-    };
     let manifest = MANIFEST.replace("\"crate\"", "\"worker\"");
     let source = "namespace orders; version \"1\"; start_event start { output input: Number; } end_event done { input result: Number; } decision_task echo { input input: Number; output result: Number = value; literal_expression value { output result: Number; expression input; } } process route { flow start -> echo; flow echo -> done; bind start.input -> echo.input; bind echo.result -> done.result; }";
     let (root, name) = isolated_role_project(&manifest, &[("route.bl", source)]);
@@ -2728,11 +2702,7 @@ async fn project_worker_binary_claims_only_its_compiled_process_version() {
         "missing worker binary: {}",
         binary.display()
     );
-    let node = Postgres::default()
-        .with_tag("17.6-alpine")
-        .start()
-        .await
-        .unwrap();
+    let node = blkit_test_containers::postgres().await;
     let host = std::env::var("BLKIT_TESTCONTAINERS_HOST")
         .unwrap_or(node.get_host().await.unwrap().to_string());
     let url = format!(
@@ -2819,11 +2789,7 @@ mod https_provider;
 #[tokio::test]
 async fn generated_remote_shipping_quote_uses_worker_credentials_only() {
     let (_cloud, endpoint) = seaweed::start().await;
-    let database = Postgres::default()
-        .with_tag("17.6-alpine")
-        .start()
-        .await
-        .unwrap();
+    let database = blkit_test_containers::postgres().await;
     let host = std::env::var("BLKIT_TESTCONTAINERS_HOST")
         .unwrap_or(database.get_host().await.unwrap().to_string());
     let url = format!(
@@ -2837,11 +2803,7 @@ async fn generated_remote_shipping_quote_uses_worker_credentials_only() {
 #[tokio::test]
 async fn generated_remote_cloud_providers_use_independent_identities() {
     let (_cloud, endpoint) = seaweed::start().await;
-    let database = Postgres::default()
-        .with_tag("17.6-alpine")
-        .start()
-        .await
-        .unwrap();
+    let database = blkit_test_containers::postgres().await;
     let host = std::env::var("BLKIT_TESTCONTAINERS_HOST")
         .unwrap_or(database.get_host().await.unwrap().to_string());
     let url = format!(

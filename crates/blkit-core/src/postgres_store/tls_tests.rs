@@ -1,17 +1,9 @@
 use super::PostgresStore;
-use testcontainers_modules::{
-    postgres::Postgres,
-    testcontainers::{ImageExt, runners::AsyncRunner},
-};
 
 // A plaintext-capable database must not make the legacy constructors downgrade.
 #[tokio::test]
 async fn secure_default_store_rejects_a_database_without_tls() {
-    let node = Postgres::default()
-        .with_tag("17.6-alpine")
-        .start()
-        .await
-        .unwrap();
+    let node = blkit_test_containers::postgres().await;
     let host = std::env::var("BLKIT_TESTCONTAINERS_HOST")
         .unwrap_or(node.get_host().await.unwrap().to_string());
     let url = format!(

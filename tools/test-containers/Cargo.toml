@@ -1,0 +1,13 @@
+[package]
+name = "blkit-test-containers"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+testcontainers-modules = { version = "=0.15.0", features = ["postgres"] }
+tokio = { version = "1", features = ["time"] }
+uuid = { version = "1", features = ["v4"] }
+
+[lints]
+workspace = true

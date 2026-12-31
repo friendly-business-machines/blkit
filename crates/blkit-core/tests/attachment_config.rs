@@ -157,10 +157,6 @@ mod effective_overlay {
     };
     use futures_util::StreamExt;
     use std::{collections::BTreeMap, path::PathBuf, process::Command};
-    use testcontainers_modules::{
-        postgres::Postgres,
-        testcontainers::{ImageExt, runners::AsyncRunner},
-    };
 
     struct Files(PathBuf);
     impl Drop for Files {
@@ -251,11 +247,7 @@ mod effective_overlay {
         }
 
         let (_cloud, endpoint) = seaweed::start().await;
-        let node = Postgres::default()
-            .with_tag("17.6-alpine")
-            .start()
-            .await
-            .unwrap();
+        let node = blkit_test_containers::postgres().await;
         let host = std::env::var("BLKIT_TESTCONTAINERS_HOST")
             .unwrap_or(node.get_host().await.unwrap().to_string());
         let url = format!(

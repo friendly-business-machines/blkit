@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/blkit-cli", "crates/blkit-transpiler", "crates/blkit-core", "tools/dev-harness"]
+members = ["crates/blkit-cli", "crates/blkit-transpiler", "crates/blkit-core", "tools/dev-harness", "tools/test-containers"]
 # Tests create standalone Cargo projects in target/blkit-tmp.
 exclude = ["target"]
 resolver = "2"

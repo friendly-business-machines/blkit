@@ -22,10 +22,6 @@ use std::{
     },
     time::Duration,
 };
-use testcontainers_modules::{
-    postgres::Postgres,
-    testcontainers::{ImageExt, runners::AsyncRunner},
-};
 
 #[path = "../../../test-support/inference.rs"]
 mod deployment;
@@ -108,11 +104,7 @@ async fn postgres_ai_takeover() {
     let objects = AttachmentStore::remote_from_env(AttachmentRole::Worker)
         .await
         .unwrap();
-    let node = Postgres::default()
-        .with_tag("17.6-alpine")
-        .start()
-        .await
-        .unwrap();
+    let node = blkit_test_containers::postgres().await;
     let host = std::env::var("BLKIT_TESTCONTAINERS_HOST")
         .unwrap_or(node.get_host().await.unwrap().to_string());
     let url = format!(

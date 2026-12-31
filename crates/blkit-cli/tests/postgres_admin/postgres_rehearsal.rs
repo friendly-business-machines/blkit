@@ -1,5 +1,6 @@
 //! Actual paired legacy/current backup restores, not a reload of the historical SQL.
 use blkit_core::postgres_config::DatabaseRole;
+use blkit_test_containers::ExecCommand;
 use serde_json::{Value, json};
 use std::{
     fs,
@@ -8,7 +9,6 @@ use std::{
     process::{Child, Command},
     time::Duration,
 };
-use testcontainers_modules::testcontainers::core::ExecCommand;
 use tokio::time::{sleep, timeout};
 use tokio_postgres::Client;
 
