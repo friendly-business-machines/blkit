@@ -828,6 +828,8 @@ Set `BLKIT_TEST_WARN_TARGET_GIB`, `BLKIT_TEST_MAX_TARGET_GIB` or `BLKIT_TEST_MIN
 
 Workspace development and test builds disable debug information and incremental compilation while keeping assertions and overflow checks. The runner applies the same settings to temporary consumers. For a manual debugging session use `CARGO_PROFILE_DEV_DEBUG=2 CARGO_INCREMENTAL=1 cargo build`. Release settings are unchanged.
 
+BLKit's workspace tests also strip symbols. To keep function names in backtraces, see [test executables](development/rust-tooling.md#test-executables).
+
 Use [the Cargo helper](../tools/test-support/cargo.rs) for nested builds. Fresh temporary consumers can reuse workspace lockfile versions offline. Existing lockfiles stay intact. Use `disposable()` for compile checks and tests that finish inside Cargo. For binaries that must survive restarts, keep a [fixture](../tools/test-support/fixture.rs) alive until all children have exited. It releases its packages while the manifest still exists. Give fixtures unique package names and keep unrelated manual consumers out of the shared target because Cargo cleans by package name. Inspect retained source and logs in the scratch directory when a test fails.
 
 The target size includes retained builds from earlier deliveries. Run [`just storage-report`](development/rust-tooling.md#shared-target-usage) from the primary Linux checkout to inspect headroom and prior growth. After removing a feature worktree, follow [delivery cleanup](development/rust-tooling.md#delivery-cleanup) to preview and retire verified obsolete outputs.

@@ -1,3 +1,10 @@
+#[path = "engine/attachments.rs"]
+mod attachments;
+#[path = "engine/concurrency.rs"]
+mod concurrency;
+#[path = "engine/store.rs"]
+mod store;
+
 #[path = "../../../tools/test-support/graph.rs"]
 mod fixture;
 use fixture::Fixture;

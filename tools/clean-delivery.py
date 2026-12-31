@@ -307,7 +307,13 @@ def outputs(unit, registry):
             yield identity, path, version, config
 
 
-def retirement(root, registered, runs):
+def unit_configuration(unit):
+    for stamp in (unit/'fingerprint').glob('*.json'):
+        if config := configuration(stamp.with_suffix('')):
+            return config
+
+
+def retirement(root, registered, runs, *, retire_config=None):
     """Absence from a run never authorises removal on its own."""
     target = root/'target'
     if registered != {root}:
@@ -327,6 +333,11 @@ def retirement(root, registered, runs):
         run = runs[op]['latest']
         for unit in run['units']:
             verified[unit] = max(verified.get(unit, 0), run['time'])
+    if retire_config is not None:
+        for key in verified:
+            config = unit_configuration(target/'debug/build'/key)
+            if config and config['config'] == retire_config:
+                return {}, f'configuration {retire_config} is still in use by {key}'
     replacements = {}
     old = []
     cutoff = time.time() - storage.DAY
@@ -339,14 +350,21 @@ def retirement(root, registered, runs):
             if key in verified:
                 if (modified <= verified[key] and (not version or version in locked)):
                     replacements.setdefault(identity, []).append((key, config, verified[key], version))
-            elif modified < cutoff and owned(path):
+            elif (modified < cutoff and owned(path)
+                  and (retire_config is None or config['config'] == retire_config)):
                 old.append((identity, path, version, config, modified))
     plan = {}
     for identity, path, version, config, modified in old:
         for replacement, other, checked, current_version in replacements.get(identity, []):
             if checked <= modified:
                 continue
-            if version and version not in locked:
+            if retire_config is not None:
+                # A migration may change only Cargo's configuration hash.
+                if (version != current_version or other['config'] == retire_config
+                        or config != {**other, 'config': retire_config}):
+                    continue
+                reason = f'configuration {retire_config} replaced by {other["config"]}'
+            elif version and version not in locked:
                 # Across versions the crate target, features and path may all change.
                 if any(config[k] != other[k] for k in ('rustc','profile','rustflags','config','compile_kind')):
                     continue
@@ -362,6 +380,61 @@ def retirement(root, registered, runs):
     return plan, None
 
 
+TOOL_DIRS = {'llvm-cov-target': 'coverage', 'miri': 'Miri', 'semver-checks': 'semver',
+             'zig-cache': 'Zig'}
+
+
+def tool_name(relative):
+    parts = relative.parts
+    if not parts:
+        return None
+    if len(parts) >= 2 and parts[1] == 'browser' and re.fullmatch(r'delivery\.[\w-]+', parts[0]):
+        return 'browser'
+    return TOOL_DIRS.get(parts[0])
+
+
+def tool_outputs(target, *, locks=None):
+    """Only regenerable files, never entire delivery or tool directories."""
+    cutoff = time.time() - storage.KEEP
+
+    def expired(path):
+        # Downloads may preserve a much older modification time.
+        info = path.stat()
+        return max(info.st_mtime, info.st_ctime) < cutoff
+
+    plan = {}
+    registry = Path(os.environ.get('CARGO_HOME', Path.home()/'.cargo')).absolute()/'registry/src'
+    for name in ('llvm-cov-target', 'miri'):
+        folder = target/name
+        if not artifact(folder/'CACHEDIR.TAG', storage.TAG.encode()):
+            continue
+        builds = [folder/'debug/build']
+        if name == 'miri':
+            builds.extend(folder.glob('*-*-*/debug/build'))
+        for build in builds:
+            if not build.is_dir() or build.resolve() != build:
+                continue
+            if locks is not None:
+                # Direct Cargo builds in these directories have their own locks.
+                locks.enter_context(idle(build.parent.parent))
+            for unit in build.glob('*/*'):
+                for _, path, _, _ in outputs(unit, registry):
+                    if owned(path) and expired(path):
+                        plan[path] = TOOL_DIRS[name] + ' build output'
+    for path in (target/'zig-cache/o').glob('*/*.o'):
+        if (re.fullmatch('[0-9a-f]{32}', path.parent.name)
+                and artifact(path, b'\x7fELF') and expired(path)):
+            plan[path] = 'legacy Zig object'
+    for folder in target.glob('delivery.*/browser'):
+        if tool_name(folder.relative_to(target)) != 'browser':
+            continue
+        for name in ('chromium', 'libEGL.so', 'libGLESv2.so', 'libvulkan.so.1', 'libvk_swiftshader.so'):
+            path = folder/name
+            if artifact(path, b'\x7fELF') and expired(path):
+                plan[path] = 'browser runtime'
+    return plan
+
+
 def inventory(target):
     """Account for hard-linked final binaries in their Cargo units first."""
     totals = {}
@@ -372,7 +445,7 @@ def inventory(target):
         if here.is_relative_to(build) and len(here.relative_to(build).parts) >= 2:
             unit = '/'.join(here.relative_to(build).parts[:2])
         else:
-            unit = None
+            unit = tool_name(here.relative_to(target))
         for name in files:
             try:
                 item = (here/name).lstat()
@@ -380,7 +453,7 @@ def inventory(target):
                 continue
             identity = (item.st_dev, item.st_ino)
             if item.st_nlink > 1:
-                if identity not in links or unit is not None:
+                if identity not in links or (unit and storage.UNIT.fullmatch(unit)):
                     links[identity] = (unit, item.st_blocks * 512)
                 continue
             totals[unit] = totals.get(unit, 0) + item.st_blocks * 512
@@ -389,7 +462,7 @@ def inventory(target):
     return totals
 
 
-def storage_command(root, registered, *, apply, report, details=False):
+def storage_command(root, registered, *, apply, report, details=False, retire_config=None, tooling=False):
     target = root/'target'
     tag = target/'CACHEDIR.TAG'
     if report and not target.exists():
@@ -413,28 +486,48 @@ def storage_command(root, registered, *, apply, report, details=False):
         if apply:
             stack.enter_context(idle(target))
         runs = storage.history(target)
-        plan, blocked = retirement(root, registered, runs)
+        if tooling:
+            if registered != {root}:
+                raise RuntimeError('another worktree is registered')
+            plan, blocked = tool_outputs(target, locks=stack if apply else None), None
+        else:
+            plan, blocked = retirement(root, registered, runs, retire_config=retire_config)
         total = sum(path.stat().st_blocks * 512 for path in plan)
         totals = inventory(target)
         used = sum(totals.values())
         kept = storage.protected(runs)
         recent = sum(size for unit, size in totals.items() if unit in kept)
-        if details:
-            for unit, size in sorted(totals.items(), key=lambda row: -row[1]):
-                if unit:
-                    touches = {op: time.strftime('%Y-%m-%d %H:%M', time.localtime(info['seen'][unit]))
-                               for op, info in runs.items() if unit in info['seen']}
-                    stamps = (target/'debug/build'/unit/'fingerprint').glob('*.json')
-                    config = next((c for s in stamps if (c := configuration(s.with_suffix('')))), None)
-                    label = (f'profile={config["profile"]} features={sorted(config["features"])}'
-                             if config else 'unknown configuration')
-                    print(f'{size:12} {unit} {label} {touches}')
+        configs = {}
+        latest = {unit for name in storage.COMMANDS if (run := runs.get(name, {}).get('latest'))
+                  for unit in run['units']}
+        observed = set()
+        for unit, size in sorted(totals.items(), key=lambda row: -row[1]):
+            if not unit or not storage.UNIT.fullmatch(unit):
+                continue
+            config = unit_configuration(target/'debug/build'/unit)
+            if config:
+                key = config['config']
+                configs[key] = configs.get(key, 0) + size
+                if unit in latest:
+                    observed.add(key)
+            if details:
+                touches = {op: time.strftime('%Y-%m-%d %H:%M', time.localtime(info['seen'][unit]))
+                           for op, info in runs.items() if unit in info['seen']}
+                label = (f'config={key} profile={config["profile"]} features={sorted(config["features"])}'
+                         if config else 'unknown configuration')
+                print(f'{size:12} {unit} {label} {touches}')
         print(f'Shared target             {used / storage.GIB:7.3f} GiB')
         print(f'Available headroom        {(maximum-used) / storage.GIB:7.3f} GiB')
         print(f'Protected observations    {recent / storage.GIB:7.3f} GiB')
         print(f'Other retained files      {(used-recent-total) / storage.GIB:7.3f} GiB')
         print(f'Eligible for retirement   {total / storage.GIB:7.3f} GiB')
         print(f'After cleanup             {(used-total) / storage.GIB:7.3f} GiB')
+        for key, size in sorted(configs.items()):
+            marker = ' (in latest runs)' if key in observed else ''
+            print(f'Cargo config {key}: {size/storage.GIB:.3f} GiB{marker}')
+        for name in (*TOOL_DIRS.values(), 'browser'):
+            if name in totals:
+                print(f'Tooling {name:16} {totals[name]/storage.GIB:7.3f} GiB')
         for op, info in sorted(runs.items()):
             if run := info.get('latest'):
                 size = sum(totals.get(u, 0) for u in run['units'])
@@ -448,6 +541,8 @@ def storage_command(root, registered, *, apply, report, details=False):
             for path, reason in sorted(plan.items()):
                 print(f'{path.relative_to(root)}  {reason}')
                 if apply:
+                    if not owned(path):
+                        raise RuntimeError(f'output ownership changed during cleanup: {path}')
                     path.unlink()
             print(f'{"retired" if apply else "would retire"} {len(plan)} files ({total/storage.GIB:.3f} GiB)')
 
@@ -462,6 +557,8 @@ def main():
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument('--storage-report', action='store_true')
     mode.add_argument('--storage-clean', action='store_true')
+    mode.add_argument('--tooling-clean', action='store_true', help='only inactive tool outputs over seven days old')
+    parser.add_argument('--retire-config', type=int, metavar='ID', help='only equivalent replacements for this inactive Cargo config')
     parser.add_argument('--details', action='store_true', help='list observed units and timestamps')
     args = parser.parse_args()
     if not sys.platform.startswith('linux'):
@@ -472,10 +569,13 @@ def main():
     trees = [Path(os.fsdecode(field[9:])).resolve() for field in data.split(b'\0') if field.startswith(b'worktree ')]
     if not trees or trees[0] != ROOT:
         parser.error('run from the primary checkout')
-    if args.storage_report or args.storage_clean:
+    if args.retire_config is not None and not (args.storage_report or args.storage_clean):
+        parser.error('--retire-config requires --storage-report or --storage-clean')
+    if args.storage_report or args.storage_clean or args.tooling_clean:
         if args.test_log or args.superseded_tests or (args.storage_report and args.apply):
             parser.error('storage reporting and retirement use the guarded build history')
-        storage_command(ROOT, set(trees), apply=args.apply, report=args.storage_report, details=args.details)
+        storage_command(ROOT, set(trees), apply=args.apply, report=args.storage_report, details=args.details,
+                        retire_config=args.retire_config, tooling=args.tooling_clean)
     else:
         clean(ROOT, set(trees), args.test_log, args.apply, superseded_tests=args.superseded_tests)
 

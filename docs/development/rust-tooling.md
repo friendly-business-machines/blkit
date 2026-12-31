@@ -247,6 +247,26 @@ parentheses inside its generated modules. Keep those exceptions local.
   Verify recovery rejects incompatible data before dispatch and preserves
   committed progress. Include restart and handoff when both are affected.
 
+### Test executables
+
+The workspace test profile strips symbols from BLKit executables. Assertions
+and overflow checks stay enabled. Registry dependencies keep the dev profile's
+stripping setting so nested builds can reuse them. For backtraces with
+function names, run `CARGO_PROFILE_TEST_STRIP=debuginfo RUST_BACKTRACE=1 just test-fast`.
+This can create an extra set of workspace artifacts.
+
+Tests with the same feature requirements share an executable. Run a group
+by passing its module path to libtest. Include the prefix in exact test names
+and stress tests.
+
+```sh
+python3 tools/cargo-test.py test --locked --workspace --test engine -- store::
+python3 tools/cargo-test.py test --locked -p blkit-transpiler --test language -- graph_syntax::
+```
+
+`engine` also includes `attachments::` and `concurrency::`. The other groups
+in `language` are `graph_validation::`, `nullable::` and `table_rows::`.
+
 ### Property tests
 
 Proptest runs as a development dependency in the transpiler and core.
@@ -318,7 +338,9 @@ delivery, before full verification and after a budget stop. It shows the
 allocated size of `target/`, remaining headroom, retained outputs and
 estimated savings. While a guarded build is active, only the size and
 headroom are available. Use `just storage-report --details` when
-idle to inspect package hashes, profiles, features and last observations.
+idle to inspect package hashes, Cargo configuration IDs, profiles, features
+and last observations. Configuration and tool sizes are breakdowns of the
+shared target. Only recognised Cargo units contribute to a configuration row.
 Hard links count once in the total. Several checks can use the same files,
 so their rows overlap.
 
@@ -393,6 +415,36 @@ needs a verified version from the current lockfile. Cargo can rebuild
 retired outputs if a different dependency combination needs them again.
 The tool preserves linked files, unknown outputs, source caches, build
 scripts, release builds, logs and container storage.
+
+### After a build environment change
+
+If `just storage-report` shows an old Cargo configuration ID, inspect its
+units with `--details`. Preview that ID separately and review every proposed
+replacement before applying. Substitute the decimal ID from the report.
+
+```sh
+just storage-clean --retire-config "$old_id"
+just storage-clean --retire-config "$old_id" --apply
+```
+
+This mode keeps the verification, age and history protections above. It
+refuses an ID still seen in the latest required runs. Only the Cargo
+configuration hash may differ. The compiler, source, version, features,
+profile, target and flags must all match. A configuration's total size
+can greatly exceed the space eligible for cleanup.
+
+### Temporary tool outputs
+
+Stop tool and test runs and close other worktrees first. Preview with
+`just tooling-clean`, inspect the paths, then use `just tooling-clean --apply`.
+This separate cleanup requires an idle primary Linux target. It keeps files
+modified or created within the last seven days and skips linked files.
+It can retire recognised coverage and Miri build products, legacy Zig
+object files and browser runtime binaries under `target/delivery.*/browser/`.
+Rerunning these tools may require rebuilding or reinstalling their binaries.
+Coverage data, screenshots, logs, scripts, Node dependencies and semver
+source snapshots stay in place. The tool sizes in `just storage-report`
+include those retained files.
 
 ### Recovering space between deliveries
 

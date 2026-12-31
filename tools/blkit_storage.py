@@ -25,8 +25,7 @@ COMMANDS = {
     'full': 'test --all --workspace -- --test-threads=1',
     'local': 'nextest run --locked --workspace --profile local',
     'generated': 'test --locked -p blkit-transpiler --test generated -- --test-threads=1',
-    'fast': ('test --locked -p blkit-transpiler --lib --test language --test graph_syntax '
-             '--test graph_validation --test nullable --test table_rows -- --skip '
+    'fast': ('test --locked -p blkit-transpiler --lib --test language -- --skip '
              'compiler::diagnostic_tests::many_invalid_declarations_bound_chumsky_errors_before_mapping'),
     'lint': 'clippy --workspace --all-targets --all-features --locked -- -D warnings',
     'features': 'hack check --locked -p blkit-core --lib --each-feature --message-format=short',

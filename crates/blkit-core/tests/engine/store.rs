@@ -1,5 +1,4 @@
-#[path = "../../../tools/test-support/graph.rs"]
-mod fixture;
+use crate::fixture;
 use blkit::compiled_graph::{
     GraphDefinition, GraphLink, GraphNode, GraphNodeKind, RequestSchema, RequestType,
 };
@@ -655,7 +654,10 @@ async fn acknowledged_write_survives_abrupt_process_exit() {
     let path = std::env::temp_dir().join(format!("blkit-crash-{}.db", std::process::id()));
     let _ = std::fs::remove_file(&path);
     let output = std::process::Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", "acknowledged_write_survives_abrupt_process_exit"])
+        .args([
+            "--exact",
+            "store::acknowledged_write_survives_abrupt_process_exit",
+        ])
         .env(KEY, &path)
         .output()
         .unwrap();

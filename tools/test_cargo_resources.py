@@ -4,6 +4,7 @@ import io
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -281,6 +282,15 @@ class CargoResources(unittest.TestCase):
                 BUILD.main(['build', '--target-dir', tmp])
             run.assert_not_called()
 
+    def assert_process_stopped(self, pid):
+        # PID 1 may reap the child before open or between open and read.
+        try:
+            state = Path(f'/proc/{pid}/stat').read_text()
+        except (FileNotFoundError, ProcessLookupError):
+            return
+        # An unreaped zombie is inert. The parenthesised name can contain spaces.
+        self.assertEqual(state.rsplit(')', 1)[1].split()[0], 'Z', f'process {pid} was orphaned')
+
     @unittest.skipUnless(os.name == 'posix', 'process-group assertion uses /proc')
     def test_budget_stops_build_and_its_grandchild(self):
         with self.temporary_directory(prefix='blkit-budget-test-') as tmp:
@@ -299,10 +309,8 @@ class CargoResources(unittest.TestCase):
                 BUILD.run([sys.executable, str(parent)], target, os.environ.copy(),
                           budget=BUILD.DiskBudget(max_target=32768, min_free=0), interval=0.05)
             pid = int((root / 'child.pid').read_text())
-            state = Path(f'/proc/{pid}/stat')
-            # A killed orphan can briefly remain as an inert zombie until PID 1 reaps it.
             try:
-                self.assertTrue(not state.exists() or state.read_text().split()[2] == 'Z')
+                self.assert_process_stopped(pid)
             finally:
                 try:
                     os.kill(pid, 9)
@@ -330,8 +338,7 @@ class CargoResources(unittest.TestCase):
                 pid = int((root / 'child.pid').read_text())
                 guard.terminate()
                 guard.wait(timeout=5)
-                state = Path(f'/proc/{pid}/stat')
-                self.assertTrue(not state.exists() or state.read_text().split()[2] == 'Z', 'build was orphaned')
+                self.assert_process_stopped(pid)
             finally:
                 if guard.poll() is None:
                     guard.kill()
@@ -510,8 +517,101 @@ class DeliveryCleanup(unittest.TestCase):
         for name in storage.COMMANDS:
             storage.record(self.target, self.root, name, units, 0, 100)
 
-    def plan(self, more=()):
-        return self.cleanup.retirement(self.root, {self.root, *more}, self.cleanup.storage.history(self.target))[0]
+    def plan(self, more=(), **options):
+        return self.cleanup.retirement(self.root, {self.root, *more},
+                                       self.cleanup.storage.history(self.target), **options)[0]
+
+    def test_config_retirement_requires_an_inactive_config_and_exact_replacement(self):
+        old = self.executable_fixture('1', config=4)
+        current = self.executable_fixture('2')
+        for key, change in enumerate([dict(config=3), dict(rustc=9), dict(profile=9),
+                                      dict(compile_kind=9), dict(path=9), dict(rustflags=['-g']),
+                                      dict(features='["a"]', declared_features='["a"]')], 3):
+            other = self.executable_fixture(str(key), **{'config': 4, **change})
+            os.utime(other, (1, 1))
+        os.utime(old, (1, 1))
+        self.enable_inventory([current])
+        self.assertFalse(self.plan())
+        self.assertEqual(set(self.plan(retire_config=4)), {old})
+        self.assertFalse(self.plan({self.tree}, retire_config=4))
+        active = self.executable_fixture('a', config=4, unit=True)
+        self.enable_inventory([current, active])
+        self.assertFalse(self.plan(retire_config=4))
+        self.enable_inventory([current, old])
+        self.enable_inventory([current])
+        self.assertFalse(self.plan(retire_config=4))
+
+    def test_config_retirement_keeps_other_versions_and_linked_files(self):
+        old = self.dependency('1', config=4)
+        current = self.dependency('2')
+        obsolete = self.dependency('3', '0.9.0', config=4)
+        for file in (old, obsolete):
+            os.utime(file, (1, 1))
+        with patch.dict(os.environ, CARGO_HOME=str(self.root)):
+            self.enable_inventory([current])
+            self.assertEqual(set(self.plan(retire_config=4)), {old})
+            os.link(old, self.root/'alias')
+            self.assertFalse(self.plan(retire_config=4))
+
+    def test_tool_cleanup_is_separate_scoped_and_preserves_delivery_evidence(self):
+        browser = self.target/'delivery.abc123/browser'
+        browser.mkdir(parents=True)
+        chromium = browser/'chromium'
+        obj = self.target/'zig-cache/o'/('a'*32)/'test.o'
+        obj.parent.mkdir(parents=True)
+        evidence = [browser/'check.log', browser/'shot.png', browser/'other',
+                    self.target/'chromium', browser/'libEGL.so']
+        for path in [chromium, obj, *evidence]:
+            path.write_bytes(b'\x7fELF')
+            os.utime(path, (1, 1))
+        os.link(browser/'libEGL.so', browser/'linked')
+        (browser/'libGLESv2.so').symlink_to(obj)
+        fresh = browser/'libvulkan.so.1'
+        fresh.write_bytes(b'\x7fELF')
+        future = time.time() + 8 * self.cleanup.storage.DAY
+        os.utime(fresh, (future, future))
+        self.assertNotIn(chromium, self.cleanup.tool_outputs(self.target))
+        self.assertFalse(self.plan())
+        with patch('sys.stdout', new_callable=io.StringIO) as output, patch('time.time', return_value=future):
+            def run(apply):
+                self.cleanup.storage_command(self.root, {self.root}, apply=apply,
+                                             report=False, tooling=True)
+            run(False)
+            self.assertIn('chromium', output.getvalue())
+            self.assertIn('Tooling browser', output.getvalue())
+            self.assertIn('Tooling Zig', output.getvalue())
+            self.assertTrue(chromium.exists())
+            with self.assertRaisesRegex(RuntimeError, 'worktree'):
+                self.cleanup.storage_command(self.root, {self.root, self.tree}, apply=True,
+                                             report=False, tooling=True)
+            run(True)
+        self.assertFalse(chromium.exists())
+        self.assertFalse(obj.exists())
+        self.assertTrue(all(path.exists() for path in evidence))
+        self.assertTrue((browser/'libGLESv2.so').is_symlink())
+        self.assertTrue(fresh.exists())
+
+    @patch('time.time', return_value=time.time() + 8 * 86400)
+    def test_tool_cleanup_checks_cargo_tag_and_preserves_primary_units(self, _clock):
+        main = self.executable_fixture('1')
+        os.utime(main, (1, 1))
+        for name in ('miri/x86_64-unknown-linux-gnu', 'llvm-cov-target'):
+            folder = self.target/name
+            copied = folder/main.relative_to(self.target)
+            shutil.copytree(self.debug, folder/'debug')
+            copied.with_suffix('.d').write_text(f'{copied}: crates/blkit-core/tests/engine.rs\n')
+            root = self.target/Path(name).parts[0]
+            self.assertNotIn(copied, self.cleanup.tool_outputs(self.target))
+            (root/'CACHEDIR.TAG').write_text(self.cleanup.storage.TAG)
+            plan = self.cleanup.tool_outputs(self.target)
+            self.assertIn(copied, plan)
+            self.assertNotIn(main, plan)
+            with self.cleanup.idle(folder), self.assertRaises(BlockingIOError):
+                self.cleanup.storage_command(self.root, {self.root}, apply=True, report=False, tooling=True)
+            self.assertTrue(copied.exists())
+            copied.write_bytes(b'unknown')
+            os.utime(copied, (1, 1))
+            self.assertNotIn(copied, self.cleanup.tool_outputs(self.target))
 
     def dependency(self, key, version='1.0.0', suffix='rlib', **overrides):
         name = 'example'

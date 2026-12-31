@@ -1,3 +1,12 @@
+#[path = "language/graph_syntax.rs"]
+mod graph_syntax;
+#[path = "language/graph_validation.rs"]
+mod graph_validation;
+#[path = "language/nullable.rs"]
+mod nullable;
+#[path = "language/table_rows.rs"]
+mod table_rows;
+
 use blkit::{parse, transpile, validate};
 use blkit_transpiler as blkit;
 

@@ -63,7 +63,7 @@ mutants +args:
 
 # Run quick transpiler tests without generated consumers or the 100k stress test
 test-fast:
-    python3 tools/cargo-test.py test --locked -p blkit-transpiler --lib --test language --test graph_syntax --test graph_validation --test nullable --test table_rows -- --skip compiler::diagnostic_tests::many_invalid_declarations_bound_chumsky_errors_before_mapping
+    python3 tools/cargo-test.py test --locked -p blkit-transpiler --lib --test language -- --skip compiler::diagnostic_tests::many_invalid_declarations_bound_chumsky_errors_before_mapping
 
 # Preview obsolete BLKit outputs in the shared target, or pass --apply
 clean-delivery *args:
@@ -76,6 +76,10 @@ storage-report *args:
 # Preview verified superseded outputs, or pass --apply
 storage-clean *args:
     python3 tools/clean-delivery.py --storage-clean "$@"
+
+# Preview regenerable tool outputs older than seven days, or pass --apply
+tooling-clean *args:
+    python3 tools/clean-delivery.py --tooling-clean "$@"
 
 # Run generated consumers in batches or select individual tests by name
 test-generated *names:

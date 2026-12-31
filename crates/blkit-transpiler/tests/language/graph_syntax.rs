@@ -3,7 +3,7 @@ use blkit_transpiler as blkit;
 
 #[test]
 fn parses_peer_flows_bindings_and_retry_policy() {
-    let source = include_str!("../../../tools/dev-harness/examples/graph.bl").replace(
+    let source = include_str!("../../../../tools/dev-harness/examples/graph.bl").replace(
         "process decide {",
         "process decide { retry max_retries 3 retry_for \"10m\" retry_delay \"1s\" backoff exponential;",
     );
@@ -75,7 +75,7 @@ fn repeat_max_duration_errors_locate_original_quoted_token() {
 
 #[test]
 fn decision_task_ports_are_checked_against_bindings() {
-    let source = include_str!("../../../examples/minimal.bl");
+    let source = include_str!("../../../../examples/minimal.bl");
     validate(&parse(source).unwrap()).unwrap();
     let invalid = source.replace(
         "decision_task calculate {\n  input amount: Number;",
@@ -90,7 +90,10 @@ fn decision_task_ports_are_checked_against_bindings() {
 
 #[test]
 fn parses_labeled_and_conditional_gateway_flows() {
-    let program = parse(include_str!("../../../tools/dev-harness/examples/graph.bl")).unwrap();
+    let program = parse(include_str!(
+        "../../../../tools/dev-harness/examples/graph.bl"
+    ))
+    .unwrap();
     let parallel = program
         .processes
         .iter()
@@ -116,7 +119,7 @@ fn parses_labeled_and_conditional_gateway_flows() {
 
 #[test]
 fn parses_subprocess_and_distinct_outcome_routes() {
-    let program = parse(include_str!("../../../examples/subprocess.bl")).unwrap();
+    let program = parse(include_str!("../../../../examples/subprocess.bl")).unwrap();
     assert!(program.peer_nodes.iter().any(|node| {
         node.name == "called"
             && matches!(&node.kind, PeerKind::Subprocess { process, .. } if process == "child")
@@ -143,9 +146,9 @@ fn parses_subprocess_and_distinct_outcome_routes() {
 #[test]
 fn documented_graphs_use_braced_peer_references() {
     for source in [
-        include_str!("../../../tools/dev-harness/examples/graph.bl"),
-        include_str!("../../../examples/approve.bl"),
-        include_str!("../../../examples/pricing.bl"),
+        include_str!("../../../../tools/dev-harness/examples/graph.bl"),
+        include_str!("../../../../examples/approve.bl"),
+        include_str!("../../../../examples/pricing.bl"),
     ] {
         let program = parse(source).unwrap();
         validate(&program).unwrap();
@@ -160,7 +163,7 @@ fn documented_graphs_use_braced_peer_references() {
 
 #[test]
 fn conditional_gateway_requires_fallback_and_valid_condition() {
-    let source = include_str!("../../../tools/dev-harness/examples/graph.bl");
+    let source = include_str!("../../../../tools/dev-harness/examples/graph.bl");
     let missing = source.replace(
         "flow offer_fork -> fallback else;",
         "flow offer_fork -> fallback when start.total > 5000;",
@@ -439,7 +442,7 @@ fn input_request_rejects_malformed_statements_and_missing_parts() {
 #[test]
 fn http_shipping_post_and_get() {
     for source in [
-        include_str!("../../../examples/shipping_quote.bl"),
+        include_str!("../../../../examples/shipping_quote.bl"),
         r#"namespace shipping; version "1";
         http_service carrier {}
         start_event start { output postcode: String; }
@@ -461,7 +464,7 @@ fn http_shipping_post_and_get() {
 
 #[test]
 fn http_rejects_unsafe_destinations_and_invalid_contracts_at_source() {
-    let source = include_str!("../../../examples/shipping_quote.bl");
+    let source = include_str!("../../../../examples/shipping_quote.bl");
     for (before, after) in [
         ("service carrier;", "service other;"),
         ("service carrier;", "service Carrier;"),
@@ -544,7 +547,7 @@ fn http_services_resolve_within_project_scope_only() {
         "blkit.toml",
         "[project]\nname='quotes'\nblkit='0.1.0'\nbuild_target='crate'",
     );
-    let source = include_str!("../../../examples/shipping_quote.bl");
+    let source = include_str!("../../../../examples/shipping_quote.bl");
     write(
         "process.bl",
         &source.replace("http_service carrier { auth bearer; }", ""),

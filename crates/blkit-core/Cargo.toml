@@ -60,19 +60,7 @@ name = "attachment_reader"
 required-features = ["worker", "attachment-local", "local-persistence"]
 
 [[test]]
-name = "attachments"
-required-features = ["worker", "local-persistence"]
-
-[[test]]
-name = "concurrency"
-required-features = ["worker", "local-persistence"]
-
-[[test]]
 name = "engine"
-required-features = ["worker", "local-persistence"]
-
-[[test]]
-name = "store"
 required-features = ["worker", "local-persistence"]
 
 [[test]]

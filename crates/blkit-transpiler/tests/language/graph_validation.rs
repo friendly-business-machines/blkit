@@ -48,7 +48,7 @@ fn reject(source: &str, expected: &str) {
 
 #[test]
 fn subprocess_outcomes_require_valid_routes_and_typed_bindings() {
-    let source = include_str!("../../../examples/subprocess.bl");
+    let source = include_str!("../../../../examples/subprocess.bl");
     transpile(source).unwrap();
     reject(
         &source.replace("process child;", "process missing;"),
@@ -79,7 +79,7 @@ fn subprocess_outcomes_require_valid_routes_and_typed_bindings() {
 
 #[test]
 fn subprocess_normal_and_exceptional_outputs_are_exclusive() {
-    let source = include_str!("../../../examples/subprocess.bl");
+    let source = include_str!("../../../../examples/subprocess.bl");
     let duplicate_error = source.replace(
         "flow called -> recover_error on error;",
         "flow called -> recover_error on error; flow called -> failed on error;",
@@ -150,7 +150,7 @@ fn deadlines_require_valid_origin_and_positive_duration() {
 
 #[test]
 fn cycles_require_deadlines_and_reachable_exit() {
-    let source = include_str!("../../../examples/iteration.bl");
+    let source = include_str!("../../../../examples/iteration.bl");
     transpile(source).unwrap();
     reject(&source.replace("deadline queued \"2s\";", ""), "deadline");
     let no_exit = source.replace("flow gate -> stopped else;", "flow gate -> echo else;");
@@ -161,7 +161,7 @@ fn cycles_require_deadlines_and_reachable_exit() {
 
 #[test]
 fn repetition_and_multi_instance_require_typed_bounded_inputs() {
-    let source = include_str!("../../../examples/iteration.bl");
+    let source = include_str!("../../../../examples/iteration.bl");
     reject(
         &source.replace(
             "done { input result: List<Number>;",
@@ -227,7 +227,7 @@ fn bindings_check_types_and_route_availability() {
 
 #[test]
 fn gateway_splits_and_joins_validate_branch_shape() {
-    let source = include_str!("../../../tools/dev-harness/examples/graph.bl");
+    let source = include_str!("../../../../tools/dev-harness/examples/graph.bl");
     transpile(source).unwrap();
     reject(
         &source.replace(
@@ -473,7 +473,8 @@ process run {
 
 #[test]
 fn decision_bindings_pass_rust_values_directly() {
-    let rust = blkit_transpiler::transpile(include_str!("../../../examples/minimal.bl")).unwrap();
+    let rust =
+        blkit_transpiler::transpile(include_str!("../../../../examples/minimal.bl")).unwrap();
     let task = rust
         .split("GraphNodeKind::Task(")
         .nth(1)
@@ -487,8 +488,8 @@ fn decision_bindings_pass_rust_values_directly() {
 
 #[test]
 fn typed_graph_names_cannot_collide_with_user_declarations() {
-    let collision =
-        include_str!("../../../examples/minimal.bl").replace("calculate", "__bl_required_nullable");
+    let collision = include_str!("../../../../examples/minimal.bl")
+        .replace("calculate", "__bl_required_nullable");
     assert!(
         transpile(&collision)
             .unwrap_err()
@@ -530,7 +531,7 @@ fn repetition_initializers_cannot_read_the_uninitialized_output() {
 
 #[test]
 fn batch_sources_cannot_read_the_uncollected_result() {
-    let batch = include_str!("../../../examples/iteration.bl");
+    let batch = include_str!("../../../../examples/iteration.bl");
     reject(
         &batch.replace("each list_start.values", "each echo.result"),
         "echo.result unavailable at echo",
@@ -604,7 +605,7 @@ process parent {
 
 #[test]
 fn successful_retry_reestablishes_the_child_result() {
-    let valid = include_str!("../../../examples/subprocess.bl")
+    let valid = include_str!("../../../../examples/subprocess.bl")
         .replace(
             "process parent {",
             "process parent { deadline queued \"10s\";",
@@ -617,7 +618,7 @@ fn successful_retry_reestablishes_the_child_result() {
     transpile(&valid).unwrap();
 }
 
-const ALTERNATIVES: &str = include_str!("../../../examples/alternatives.bl");
+const ALTERNATIVES: &str = include_str!("../../../../examples/alternatives.bl");
 
 #[test]
 fn alternative_inputs_cover_every_continuing_route() {
@@ -674,7 +675,7 @@ fn alternative_inputs_must_cover_tasks_children_and_waits() {
 
 #[test]
 fn child_success_and_recovery_can_supply_one_common_input() {
-    let mut joined = include_str!("../../../examples/subprocess.bl").to_owned();
+    let mut joined = include_str!("../../../../examples/subprocess.bl").to_owned();
     for outcome in ["error", "cancel", "terminate"] {
         joined = joined.replace(&format!("-> {outcome}_done"), "-> done");
     }
@@ -687,7 +688,7 @@ fn child_success_and_recovery_can_supply_one_common_input() {
 
 #[test]
 fn parallel_joins_drop_branch_local_bindings() {
-    let examples = include_str!("../../../tools/dev-harness/examples/graph.bl");
+    let examples = include_str!("../../../../tools/dev-harness/examples/graph.bl");
     let parallel = examples
         .replace(
             "pair_done { input result: Pair;",
@@ -744,7 +745,7 @@ fn xor_reentry_uses_current_join_result_and_cannot_reuse_branch_values() {
 
 #[test]
 fn parallel_join_reentry_matches_only_the_current_split() {
-    let cycle = include_str!("../../../tools/dev-harness/examples/graph.bl")
+    let cycle = include_str!("../../../../tools/dev-harness/examples/graph.bl")
         .replace("process parallel {", "xor_split again {} process parallel { deadline queued \"1s\";")
         .replace("flow both -> pair_done;", "flow both -> again; flow again -> parallel_fork when both.result.left < 0; flow again -> pair_done else;");
     transpile(&cycle).unwrap();
@@ -851,7 +852,7 @@ fn availability_locations_allow_nodes_named_like_statements() {
 
 #[test]
 fn unreachable_child_candidate_is_invalid_even_with_a_valid_recovery_binding() {
-    let source = include_str!("../../../examples/subprocess.bl").replace(
+    let source = include_str!("../../../../examples/subprocess.bl").replace(
         "bind called.result -> done.result;",
         "bind called.result -> done.result; bind called.result -> error_done.result;",
     );
@@ -860,7 +861,7 @@ fn unreachable_child_candidate_is_invalid_even_with_a_valid_recovery_binding() {
 
 #[test]
 fn and_join_discards_the_candidate_used_only_on_the_exceptional_path() {
-    let base = include_str!("../../../tools/dev-harness/examples/graph.bl");
+    let base = include_str!("../../../../tools/dev-harness/examples/graph.bl");
     let (definitions, _) = base.split_once("process decide").unwrap();
     let source = format!(
         r#"{definitions}
@@ -969,7 +970,7 @@ fn http_routes_clear_incompatible_outputs_and_reject_invalid_handlers() {
         .replace("call.reason", "call.price");
     reject(&cycle, "unavailable");
     let child =
-        include_str!("../../../examples/subprocess.bl").replace("on error", "on http_failure");
+        include_str!("../../../../examples/subprocess.bl").replace("on error", "on http_failure");
     assert!(validate(&parse(&child).unwrap()).is_err());
 }
 

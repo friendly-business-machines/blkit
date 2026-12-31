@@ -1,6 +1,4 @@
-#[path = "../../../tools/test-support/graph.rs"]
-mod fixture;
-use fixture::Fixture;
+use crate::fixture::Fixture;
 type GraphDefinition = blkit_core::compiled_graph::GraphDefinition<Fixture>;
 type GraphNodeKind = blkit_core::compiled_graph::GraphNodeKind<Fixture>;
 type GraphLink = blkit_core::compiled_graph::GraphLink<Fixture>;
