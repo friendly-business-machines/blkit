@@ -1,7 +1,25 @@
 schema: spec-driven
 
 rules:
+  proposal:
+    - >-
+      Frame proposals around general capabilities and their motivation.
+      Do not centre a proposal on an illustrative business use case
+      unless explicitly requested.
+  design:
+    - >-
+      Describe reusable architecture, semantics and constraints.
+      Keep illustrative examples separate from design requirements.
+  specs:
+    - >-
+      Specify general, domain-independent behavioural requirements.
+      Examples may illustrate requirements but must not introduce
+      use-case-specific constraints.
   tasks:
+    - >-
+      Describe implementation and verification of general capabilities.
+      Avoid prescribing illustrative business scenarios as required
+      deliverables unless explicitly requested.
     - >-
       End tasks.md with one review task requiring four independent read-only
       reviews of the same completed diff using .agents/reviews/review-rust-project/SKILL.md,
