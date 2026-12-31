@@ -35,7 +35,7 @@
           rustShell = rust: extra: pkgs.mkShell {
             name = "blkit";
             packages = with pkgs; [
-              rust python315 just cargo-nextest git curl podman
+              rust python315 just cargo-nextest git curl (platform.podman or podman)
               pkg-config gnumake cmake perl
             ] ++ platform.packages ++ extra;
 

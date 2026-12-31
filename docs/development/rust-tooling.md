@@ -64,7 +64,7 @@ supplies the C toolchain, Rust and Podman client.
 | All | [flake.nix](../../flake.nix) | Rust 1.100.1, Python, just and a shared Cargo target |
 | Linux x86-64 and ARM64 | [linux.nix](../../.config/nix/linux.nix) | GCC, binutils and rootless Podman socket detection |
 | Windows via WSL 2 | [wsl.sh](../../.config/nix/wsl.sh) | Linux shell with a warning for targets on Windows drives |
-| Apple Silicon | [macos.nix](../../.config/nix/macos.nix) | Clang and Apple SDK |
+| Apple Silicon | [macos.nix](../../.config/nix/macos.nix) | Clang, Apple SDK and Podman socket detection |
 
 On Windows, clone into the WSL distribution's Linux filesystem and run
 `./setup-dev-env.sh` and `nix develop` there. Native Windows and Intel Macs have
@@ -172,14 +172,15 @@ Set `DOCKER_HOST` before entering the shell if a Podman socket is also active.
 
 #### macOS
 
-On macOS, Podman runs Linux containers in a VM. Entering the shell
-leaves the VM and your current container connection alone. The local
-test suite can run without a VM.
+On macOS, the pinned Podman client uses the native per-user temporary
+directory so the VM socket stays accessible across Nix shells. When the
+default VM is already running, the shell sets `DOCKER_HOST` for Testcontainers
+unless you selected a Docker context, another engine or a Podman connection.
+Entering a shell never creates or starts a VM.
 
-To use Podman, check `podman machine list` inside the shell. Create the
-default VM once with `podman machine init` if it does not exist. Start it
-with `podman machine start` when stopped. In each shell where you want to
-use that VM, point Testcontainers and Podman at the same socket.
+Check `podman machine list` inside the shell. Run `podman machine init`
+once if the default VM does not exist, then `podman machine start` if
+stopped. Enter a new shell or connect the current one with these commands.
 
 ```sh
 format='{{.ConnectionInfo.PodmanSocket.Path}}'
@@ -189,8 +190,8 @@ socket=$(podman machine inspect --format "$format") &&
   scripts/test-container.sh version
 ```
 
-Check that the server is Podman before running the full suite. You can stop
-the VM with `podman machine stop` when finished.
+Check that both client and server report Podman before the full suite.
+You can stop the VM with `podman machine stop` when finished.
 
 ## Optional CodeGraph trial
 
