@@ -58,6 +58,24 @@ class Tracking(unittest.TestCase):
         (self.root / 'Cargo.lock').write_text('different')
         self.assertFalse(storage.confirmed(self.root, 'full', info))
 
+    def test_expire_previous_runs_and_ad_hoc_history_without_losing_shared_usage(self):
+        old, current, ad_hoc = self.units
+        storage.record(self.target, self.root, 'full', [old], 0, 0)
+        storage.record(self.target, self.root, 'full', [current], 0, 0)
+        storage.record(self.target, self.root, 'nextest', [current, ad_hoc], 0, 0)
+        runs = storage.history(self.target)
+        self.assertEqual(storage.protected(runs), set(self.units))
+        with patch('time.time', return_value=time.time() + 3 * storage.DAY):
+            self.assertEqual(storage.protected(runs), {old, current})
+        with patch('time.time', return_value=time.time() + 8 * storage.DAY):
+            self.assertEqual(storage.protected(runs), {current})
+
+    def test_measure_absolute_peak_separately_from_growth(self):
+        with storage.tracking(self.target, self.root, ['test'], start_size=4096) as usage:
+            (self.build / self.units[0] / 'fingerprint/lib-example').read_bytes()
+            usage.finish(0, 1024)
+        self.assertEqual(storage.history(self.target)['test']['latest']['peak'], 5120)
+
     def test_monitor_drains_bursts_while_a_build_is_busy(self):
         files = [self.build / unit / 'fingerprint/lib-example' for unit in self.units]
         with storage.tracking(self.target, self.root, ['test']) as usage:

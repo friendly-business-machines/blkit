@@ -4,19 +4,15 @@ use blkit_core::{
     postgres_store::PostgresStore,
 };
 
-mod support {
-    pub mod postgres;
-}
+use super::postgres_fixture;
 
-#[path = "support/managed_postgres.rs"]
-mod managed_postgres;
-use managed_postgres::Database;
+use super::managed_postgres::Database;
 
 impl Database {
     async fn snapshot(&self) -> Vec<String> {
         let mut snapshot: Vec<String> = self
             .client
-            .query(include_str!("support/postgres_schema_snapshot.sql"), &[])
+            .query(include_str!("../support/postgres_schema_snapshot.sql"), &[])
             .await
             .unwrap()
             .iter()
@@ -57,12 +53,12 @@ impl Database {
 #[test]
 fn runtime_checksum_matches_immutable_cli_asset_and_sidecar() {
     use sha2::{Digest, Sha256};
-    let digest = Sha256::digest(include_bytes!("../postgres/0001_initial.sql"));
+    let digest = Sha256::digest(include_bytes!("../../postgres/0001_initial.sql"));
     let expected = blkit_core::postgres_schema::SUPPORTED_SCHEMA_CHECKSUM;
     let actual: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
     assert_eq!(actual, expected);
     assert_eq!(
-        include_str!("../postgres/0001_initial.sha256")
+        include_str!("../../postgres/0001_initial.sha256")
             .split_whitespace()
             .next(),
         Some(expected)
@@ -78,11 +74,11 @@ async fn empty_database_startup_refuses_without_creating_schema() {
 async fn populated_unversioned_startup_refuses_without_backfilling_or_changing_checkpoints() {
     let db = Database::start().await;
     db.client
-        .batch_execute(include_str!("fixtures/postgres-legacy/schema.sql"))
+        .batch_execute(include_str!("../fixtures/postgres-legacy/schema.sql"))
         .await
         .unwrap();
     db.client
-        .batch_execute(include_str!("fixtures/postgres-legacy/data.sql"))
+        .batch_execute(include_str!("../fixtures/postgres-legacy/data.sql"))
         .await
         .unwrap();
     db.client
@@ -181,7 +177,7 @@ async fn incompatible_metadata_and_required_objects_refuse_without_mutation() {
             .batch_execute("DROP SCHEMA public CASCADE; CREATE SCHEMA public")
             .await
             .unwrap();
-        support::postgres::prepare_fresh_database(&mut db.client)
+        postgres_fixture::prepare_fresh_database(&mut db.client)
             .await
             .unwrap();
         db.client.batch_execute(mutation).await.unwrap();
@@ -200,7 +196,7 @@ async fn assert_side_effecting_metadata_refused_unchanged(
         .unwrap();
     // Seed as admin, without worker registration or immutable-policy publication.
     db.client
-        .batch_execute(include_str!("fixtures/postgres-legacy/data.sql"))
+        .batch_execute(include_str!("../fixtures/postgres-legacy/data.sql"))
         .await
         .unwrap();
     db.client.batch_execute(

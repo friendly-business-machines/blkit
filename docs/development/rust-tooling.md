@@ -267,6 +267,21 @@ python3 tools/cargo-test.py test --locked -p blkit-transpiler --test language --
 `engine` also includes `attachments::` and `concurrency::`. The other groups
 in `language` are `graph_validation::`, `nullable::` and `table_rows::`.
 
+The CLI's `postgres_admin` suite groups legacy, migration, preparation,
+rehearsal, privilege, runtime role and startup cases. Filter by the
+original module name. Run these and the harness's contention cases serially
+with the container engine available.
+
+```sh
+python3 tools/cargo-test.py test --locked --workspace --test postgres_admin -- postgres_roles:: --test-threads=1
+python3 tools/cargo-test.py test --locked --workspace --test postgres -- postgres_contention:: --test-threads=1
+```
+
+Generated consumer batches use the same minimal core and serialization
+features as generated library projects. Graph batches add the worker and
+local persistence features. Keep isolated role checks separate so accidental
+dependencies between roles still fail to compile.
+
 ### Property tests
 
 Proptest runs as a development dependency in the transpiler and core.
@@ -348,7 +363,7 @@ The Cargo wrapper tracks the primary target, including runs from feature
 worktrees that share it. On Linux it watches Cargo fingerprint reads and
 writes, including cache hits, and records newly created units. It keeps
 the last two successful sets per operation, recent observations and
-sampled peak growth under `target/.blkit-storage/`. No command arguments
+sampled peak usage and growth under `target/.blkit-storage/`. No command arguments
 or environment values go into the history. The preflight compares past
 growth with available space. A warm build can underestimate the space a
 changed dependency will need. The [disk limits](../reference.md#build-storage)
@@ -360,6 +375,35 @@ registrations before enforcing the budget. Recovery uses offline Cargo
 cleanup for the registered dev packages only, with the original manifest,
 an exited owner and an idle target. It preserves logs and scratch files.
 Normal fixture release can also finish above the build cap.
+
+### Storage benchmark
+
+From the primary Linux checkout, take a snapshot before starting a delivery
+and compare it with the result after verification and cleanup. Save both
+JSON files alongside the delivery logs, outside `target/.blkit-storage/`.
+Use a fresh directory for each delivery.
+
+```sh
+just storage-benchmark > "$evidence/storage-before.json"
+just storage-benchmark --baseline "$evidence/storage-before.json" > "$evidence/storage-after.json"
+jq '.delta, .variants["chrono-tz"]' "$evidence/storage-after.json"
+```
+
+Compare the same target and suite mix. The snapshot records HEAD, whether
+the working tree is dirty and the observation time for each suite. Check
+for missing suites, incomplete observations and unconfirmed runs before
+attributing growth to a change.
+
+- `target_bytes` covers the whole shared target. `verification_bytes` counts
+  the union of units from the latest successful routine checks once.
+- `historical_bytes` counts other Cargo units in `debug/build`. These can
+  include useful ad hoc builds. Tool files and logs count toward the total.
+- `peak_bytes` is the largest recorded absolute peak among the latest
+  successful checks. Older runs without a recorded peak have a null value.
+- `variants` shows dependency crates with multiple compiled library units,
+  including metadata-only checks. Different features and dependencies can
+  require distinct builds. Their combined size is an investigation lead.
+- `delta` gives signed changes in bytes where both snapshots have measurements.
 
 ### Delivery cleanup
 
@@ -380,8 +424,7 @@ The log adds integration-test executables over 24 hours old when a newer
 executable for the same package and test passed. The log must end with
 `cargo-test-exit=0`. Omit `--test-log` if another worktree is registered or
 the log is unavailable. Defer cleanup while builds or tests are running.
-Both log-based modes preserve the last two successful sets per operation
-and all units observed within the last seven days.
+Both log-based modes follow the history protections below.
 
 Next, check the broader inventory. Save the preview, review each path
 and replacement and apply only when the target is idle and the plan is
@@ -402,8 +445,10 @@ and the serial full workspace test must have passed within seven days
 with the current workspace manifests and lockfile. Incomplete monitoring
 blocks retirement. A failed check cannot certify a replacement.
 
-The planner protects both successful sets for each operation and all
-observations from the last seven days, including failed attempts. An
+The planner protects the latest successful set for each routine check
+and all routine observations from the last seven days, including failed
+attempts. Ad hoc commands such as filtered nextest runs protect their
+observations for 48 hours. Shared units keep the longest protection. An
 unobserved file over 24 hours old still needs positive evidence. The tool
 checks rustc dep-info, Cargo fingerprints, source location, ownership,
 file format and a verified replacement for the same crate, target and
@@ -415,6 +460,23 @@ needs a verified version from the current lockfile. Cargo can rebuild
 retired outputs if a different dependency combination needs them again.
 The tool preserves linked files, unknown outputs, source caches, build
 scripts, release builds, logs and container storage.
+
+When an integration test moves from `tests/name.rs` to `tests/suite/name.rs`,
+the planner requires the old source to be gone and the new module to appear
+in the newer executable's compiler dependency record. That executable must
+have passed full verification in the same package. For a test profile
+change, use `just storage-report --details` to find the inactive profile ID.
+Preview `just storage-clean --retire-test-profile "$old_profile"` and repeat
+with `--apply` after review. This only considers test executables. The
+compiler, features, flags and Cargo configuration must still match.
+
+For a smaller cache between deliveries, preview
+`just storage-clean --validation` and repeat with `--apply` after review.
+This option expires standalone library metadata from successful feature,
+lint and documentation checks after 48 hours. The seven-day verification
+requirement still applies. It skips units observed by other commands and
+units with compiled libraries or other outputs. The next check may have
+to regenerate metadata. Normal cleanup preserves it.
 
 ### After a build environment change
 

@@ -345,7 +345,7 @@ def execute(args, budget, *, tracked=None):
     start_size = budget.peak
     if tracked == target:
         storage.preflight(target, args, start_size, budget.max_target, budget.warn_target)
-        monitor = storage.tracking(target, ROOT, args)
+        monitor = storage.tracking(target, ROOT, args, start_size=start_size)
     private = not nested and args[0] in ('test', 'nextest')
     # Keep a timestamped build report per suite. Generating one for each
     # disposable consumer would flood the shared target with reports.

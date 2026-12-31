@@ -133,19 +133,15 @@ fn project(graph: bool) -> tempfile::TempDir {
     let src = directory.join("src");
     fs::create_dir(&src).unwrap();
     let core = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../blkit-core");
-    let dependencies = if graph {
-        format!(
-            r#"blkit-core = {{ path = {core:?}, default-features = false, features = ["worker", "local-persistence"] }}
-rust_decimal = {{ version = "1.39", features = ["serde-str"] }}
-serde = {{ version = "1", features = ["derive"] }}
-tokio = {{ version = "1", features = ["macros", "rt-multi-thread", "time"] }}"#
+    // Match the generated crate's dependency features so Cargo can reuse
+    // the same minimal core build. Only graph tests need the local runtime.
+    let (features, runtime) = if graph {
+        (
+            r#"["worker", "local-persistence"]"#,
+            r#"tokio = { version = "1", features = ["macros", "rt-multi-thread", "time"] }"#,
         )
     } else {
-        format!(
-            r#"blkit-core = {{ path = {core:?} }}
-rust_decimal = "1.39"
-serde = "1""#
-        )
+        ("[]", "")
     };
     let manifest = directory.join("Cargo.toml");
     fs::write(
@@ -156,9 +152,12 @@ name = "{name}"
 version = "0.0.0"
 edition = "2024"
 [dependencies]
-{dependencies}
+blkit-core = {{ path = {core:?}, default-features = false, features = {features} }}
+rust_decimal = {{ version = "1.39", features = ["serde-str"] }}
+serde = {{ version = "1", features = ["derive"] }}
 chrono = {{ version = "0.4", features = ["serde"] }}
 serde_json = "1"
+{runtime}
 "#
         ),
     )

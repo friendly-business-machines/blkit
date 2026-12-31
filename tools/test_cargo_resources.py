@@ -448,22 +448,40 @@ class DeliveryCleanup(unittest.TestCase):
             self.cleanup.clean(self.root, {self.root, *registered}, log, apply)
             return output.getvalue()
 
-    def executable_fixture(self, key, *, unit=False, **changes):
+    def executable_fixture(self, key, *, unit=False, name='engine', **changes):
         if unit:
             path = self.artifact(key, 'crates/blkit-transpiler/src/lib.rs',
                                  name='blkit_transpiler', crate='blkit-transpiler')
         else:
-            path = self.artifact(key, 'crates/blkit-core/tests/engine.rs', name='engine')
+            path = self.artifact(key, f'crates/blkit-core/tests/{name}.rs', name=name)
         directory = path.parent.parent / 'fingerprint'
         directory.mkdir()
         record = directory / ('test-lib-blkit_transpiler.json' if unit
-                              else 'test-integration-test-engine.json')
+                              else f'test-integration-test-{name}.json')
         record.with_suffix('').write_text('0' * 16)
         data = dict(rustc=1, features='[]', declared_features='[]', target=2, profile=3,
                     path=4, rustflags=[], config=5, compile_kind=0, deps=[[key]], local=[key])
         record.write_text(json.dumps({**data, **changes}))
         return path
 
+
+    def test_benchmark_distinguishes_live_history_tools_and_dependency_variants(self):
+        active = [self.dependency('1'), self.dependency('2')]
+        old = self.executable_fixture('3')
+        os.link(old, self.debug/'alias')
+        self.enable_inventory(active)
+        totals = self.cleanup.inventory(self.target)
+        before = self.cleanup.benchmark(self.root, self.cleanup.storage.history(self.target), totals)
+        self.assertEqual(before['verification_bytes'], sum(p for k, p in totals.items() if k and 'example/' in k))
+        self.assertEqual(before['historical_bytes'], totals['blkit-core/'+'3'*16])
+        self.assertEqual(before['variants']['example']['units'], 2)
+        self.assertEqual(before['target_bytes'], BUILD.allocated_bytes(self.target))
+        self.assertIsNone(before['peak_bytes'])
+        self.enable_inventory([active[0]])
+        after = self.cleanup.benchmark(self.root, self.cleanup.storage.history(self.target), totals, before)
+        self.assertEqual(after['delta']['verification_bytes'], -totals['example/'+'2'*16])
+        self.assertNotIn('example', after['variants'])
+        self.assertEqual(after['delta']['target_bytes'], 0)
 
     def test_storage_report_counts_links_once_including_files_outside_units(self):
         unit = self.executable_fixture('1')
@@ -520,6 +538,76 @@ class DeliveryCleanup(unittest.TestCase):
     def plan(self, more=(), **options):
         return self.cleanup.retirement(self.root, {self.root, *more},
                                        self.cleanup.storage.history(self.target), **options)[0]
+
+    def test_merged_tests_need_module_in_verified_full_dep_info(self):
+        old = self.executable_fixture('1', name='store', target=8, path=9)
+        other = self.executable_fixture('2', name='store', profile=7, target=8, path=9)
+        changed = self.executable_fixture('3', name='store', rustflags=['-g'])
+        current = self.executable_fixture('4')
+        for path in (old, other, changed):
+            os.utime(path, (1, 1))
+        self.enable_inventory([current])
+        module = self.root/'crates/blkit-core/tests/engine/store.rs'
+        module.parent.mkdir(parents=True)
+        module.touch()
+        self.assertFalse(self.plan())
+        dep = current.with_suffix('.d')
+        dep.write_text(dep.read_text().strip() + ' crates/blkit-core/tests/engine/store.rs\n')
+        self.assertEqual(set(self.plan()), {old})
+        self.assertEqual(set(self.plan(test_profile=7)), {other})
+        original = module.parent.parent/'store.rs'
+        original.touch()
+        self.assertFalse(self.plan())
+        original.unlink()
+        self.cleanup.storage.record(self.target, self.root, 'full', ['example/'+'1'*16], 0, 0)
+        self.assertFalse(self.plan())
+
+    def test_retire_test_profile_only_with_newer_compatible_full_test(self):
+        old = self.executable_fixture('1', profile=7)
+        unrelated = self.executable_fixture('2', profile=7, config=8)
+        current = self.executable_fixture('3')
+        for path in (old, unrelated):
+            os.utime(path, (1, 1))
+        self.enable_inventory([current])
+        self.assertFalse(self.plan())
+        self.assertEqual(set(self.plan(test_profile=7)), {old})
+        self.assertFalse(self.plan(test_profile=3))
+        self.enable_inventory([current, self.executable_fixture('4', unit=True, profile=7)])
+        self.assertFalse(self.plan(test_profile=7))
+
+    def test_validation_retirement_only_expires_exclusive_metadata(self):
+        metadata, shared, linked, paired = [self.dependency(n, suffix='rmeta') for n in '1234']
+        os.link(linked, self.root/'linked')
+        paired.with_suffix('.rlib').write_bytes(b'!<arch>\n')
+        library = self.dependency('5')
+        files = [metadata, shared, linked, paired, library]
+        storage = self.cleanup.storage
+        with patch.dict(os.environ, CARGO_HOME=str(self.root)):
+            self.enable_inventory([shared])
+            units = [p.parents[1].relative_to(self.debug/'build').as_posix() for p in files]
+            for name in storage.VALIDATION:
+                storage.record(self.target, self.root, name, units, 0, 100)
+            self.assertFalse(self.plan(validation=True))
+            with patch('time.time', return_value=time.time() + 3 * storage.DAY):
+                self.assertFalse(self.plan())
+                self.assertEqual(set(self.plan(validation=True)), {metadata})
+                self.assertFalse(self.plan({self.tree}, validation=True))
+                storage.record(self.target, self.root, 'check', units, 0, 0)
+                self.assertFalse(self.plan(validation=True))
+
+    def test_hashed_and_unhashed_libraries_never_qualify_as_moved_tests(self):
+        old = self.dependency('1', path=9)
+        current = self.dependency('2')
+        name = 'example-' + '2' * 16
+        dep = current.with_name('example.d')
+        renamed = current.with_name('lib' + name + '.rlib')
+        current.rename(renamed)
+        dep.write_text(dep.read_text().replace(str(current), str(renamed)))
+        dep.rename(dep.with_name(name + '.d'))
+        os.utime(old, (1, 1))
+        with patch.dict(os.environ, CARGO_HOME=str(self.root)):
+            self.enable_inventory([renamed])
+            self.assertFalse(self.plan())
 
     def test_config_retirement_requires_an_inactive_config_and_exact_replacement(self):
         old = self.executable_fixture('1', config=4)
@@ -622,7 +710,7 @@ class DeliveryCleanup(unittest.TestCase):
         out = unit/'out'
         out.mkdir(parents=True)
         binary = out/f'libexample.{suffix}'
-        binary.write_bytes(b'!<arch>\n')
+        binary.write_bytes(b'rust\0' if suffix == 'rmeta' else b'!<arch>\n')
         (out/'example.d').write_text(f'{binary}: {source}\n')
         fp = unit/'fingerprint'
         fp.mkdir()

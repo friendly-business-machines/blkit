@@ -1,4 +1,4 @@
-#[path = "../../../tools/test-support/graph.rs"]
+#[path = "../../../../tools/test-support/graph.rs"]
 mod fixture;
 use std::{sync::Arc, time::Duration};
 
@@ -14,9 +14,7 @@ use blkit_core::{
 };
 use tokio::time::{sleep, timeout};
 
-#[path = "support/managed_postgres.rs"]
-mod managed_postgres;
-use managed_postgres::Database;
+use super::managed_postgres::Database;
 
 async fn stores(db: &Database) -> (PostgresStore, PostgresStore) {
     let settings = db.settings();

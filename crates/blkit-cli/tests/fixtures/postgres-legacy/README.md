@@ -25,11 +25,11 @@ Coverage:
 - Start/reply attachments, multiple ordinals, nullable media type and zero bytes.
 - Live/expired interests, active/draining workers, capabilities and policies.
 
-`tests/postgres_legacy.rs` loads the fixture standalone, checks all rows against
+`tests/postgres_admin/postgres_legacy.rs` loads the fixture standalone, checks all rows against
 independent expectations, and checks request IDs against the stored activations.
 These frozen checkpoints predate the current runtime. Schema adoption preserves
 their bytes without making them executable. The managed backup rehearsal seeds
 current-format checkpoints separately before taking the managed backup. The temporary runtime-constructor catalog oracle was retired when
-startup DDL was removed. `tests/postgres_preparation.rs` independently compares the
+startup DDL was removed. `tests/postgres_admin/postgres_preparation.rs` independently compares the
 frozen application schema with canonical CLI preparation; the historical loader
 never depends on that preparation path.

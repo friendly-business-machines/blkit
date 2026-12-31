@@ -1,10 +1,7 @@
 //! Measurements require an already CLI-prepared disposable PostgreSQL 17 database,
 //! explicit plaintext test transport, pg_stat_statements preloaded, and the opt-in gates below.
-#[path = "../../test-support/graph.rs"]
-mod fixture;
+use super::{fixture, postgres_fixture};
 type Evaluate = blkit_core::evaluation::Evaluate<fixture::Fixture>;
-#[path = "../../../crates/blkit-cli/tests/support/postgres.rs"]
-mod postgres_fixture;
 
 use axum::{
     body::{Body, to_bytes},

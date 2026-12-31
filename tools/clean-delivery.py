@@ -313,7 +313,65 @@ def unit_configuration(unit):
             return config
 
 
-def retirement(root, registered, runs, *, retire_config=None):
+def validation_outputs(target, runs, registry, locked):
+    """Opt-in expiry of check-only metadata. Never retire a linked library."""
+    cutoff = time.time() - storage.SHORT_KEEP
+    used = set()
+    checked = {}
+    for name, info in runs.items():
+        if name in storage.VALIDATION:
+            run = info['latest']
+            for key in run['units']:
+                checked[key] = max(checked.get(key, 0), run['time'])
+        else:
+            for slot in ('latest', 'previous'):
+                if run := info.get(slot):
+                    used.update(run['units'])
+        used.update(key for key, stamp in info['seen'].items()
+                    if name not in storage.VALIDATION or stamp >= cutoff)
+    plan = {}
+    for key in checked.keys() - used:
+        unit = target/'debug/build'/key
+        if checked[key] >= cutoff or any(p.suffix not in ('.rmeta', '.d') for p in (unit/'out').glob('*')):
+            continue
+        for identity, path, version, _ in outputs(unit, registry):
+            if (identity[1] == 'lib' and path.suffix == '.rmeta' and owned(path)
+                    and (not version or version in locked)
+                    and max(path.stat().st_mtime, path.stat().st_ctime) <= checked[key]):
+                plan[path] = 'validation-only metadata unused for two days'
+    return plan
+
+
+def replacement_candidates(root, identity, replacements):
+    """Match exact targets first, then test modules compiled into a suite."""
+    for candidate in replacements.get(identity, ()):
+        yield candidate, False
+    crate, role, name, suffix = identity
+    if role != 'test-integration-test' or suffix:
+        return
+    tests = Path(PACKAGES[crate])/'tests'
+    if os.path.lexists(root/tests/f'{name}.rs'):
+        return
+    for (package, kind, suite, ext), candidates in replacements.items():
+        if (package, kind, ext) != (crate, role, suffix) or suite == name:
+            continue
+        module = tests/suite/f'{name}.rs'
+        if not owned(root/module):
+            continue
+        for candidate in candidates:
+            binary = candidate[-1]
+            dep = binary.with_suffix('.d')
+            if not owned(dep):
+                continue
+            for line in dep.read_text(errors='replace').splitlines():
+                output, _, inputs = line.partition(': ')
+                if (output == str(binary) and inputs.startswith(f'{tests}/{suite}.rs ')
+                        and str(module) in inputs.split()):
+                    yield candidate, True
+                    break
+
+
+def retirement(root, registered, runs, *, retire_config=None, test_profile=None, validation=False):
     """Absence from a run never authorises removal on its own."""
     target = root/'target'
     if registered != {root}:
@@ -327,17 +385,21 @@ def retirement(root, registered, runs, *, retire_config=None):
     locked = {item['name'] + '-' + item['version']
               for item in tomllib.loads((root/'Cargo.lock').read_text())['package']}
     registry = Path(os.environ.get('CARGO_HOME', Path.home()/'.cargo')).absolute()/'registry/src'
+    if validation:
+        return validation_outputs(target, runs, registry, locked), None
     protected = storage.protected(runs)
     verified = {}
     for op in storage.COMMANDS:
         run = runs[op]['latest']
         for unit in run['units']:
             verified[unit] = max(verified.get(unit, 0), run['time'])
-    if retire_config is not None:
+    if retire_config is not None or test_profile is not None:
         for key in verified:
             config = unit_configuration(target/'debug/build'/key)
             if config and config['config'] == retire_config:
                 return {}, f'configuration {retire_config} is still in use by {key}'
+            if config and config['profile'] == test_profile:
+                return {}, f'profile {test_profile} is still in use by {key}'
     replacements = {}
     old = []
     cutoff = time.time() - storage.DAY
@@ -349,16 +411,32 @@ def retirement(root, registered, runs, *, retire_config=None):
             modified = path.stat().st_mtime
             if key in verified:
                 if (modified <= verified[key] and (not version or version in locked)):
-                    replacements.setdefault(identity, []).append((key, config, verified[key], version))
+                    replacements.setdefault(identity, []).append((key, config, verified[key], version, path))
             elif (modified < cutoff and owned(path)
                   and (retire_config is None or config['config'] == retire_config)):
                 old.append((identity, path, version, config, modified))
     plan = {}
+    full = runs['full']['latest']
+    passed = set(full['units'])
     for identity, path, version, config, modified in old:
-        for replacement, other, checked, current_version in replacements.get(identity, []):
+        if test_profile is not None and (config['profile'] != test_profile or identity[3]
+                                         or not identity[1].startswith('test-')):
+            continue
+        for candidate, moved in replacement_candidates(root, identity, replacements):
+            replacement, other, checked, current_version, binary = candidate
             if checked <= modified:
                 continue
-            if retire_config is not None:
+            if moved or test_profile is not None:
+                if (retire_config is not None or replacement not in passed
+                        or not modified < binary.stat().st_mtime <= full['time']):
+                    continue
+                allowed = {'target', 'path'} if moved else set()
+                if test_profile is not None:
+                    allowed.add('profile')
+                if any(config[k] != other[k] for k in config if k not in allowed):
+                    continue
+                reason = f'test superseded by {binary.name}'
+            elif retire_config is not None:
                 # A migration may change only Cargo's configuration hash.
                 if (version != current_version or other['config'] == retire_config
                         or config != {**other, 'config': retire_config}):
@@ -462,7 +540,50 @@ def inventory(target):
     return totals
 
 
-def storage_command(root, registered, *, apply, report, details=False, retire_config=None, tooling=False):
+def benchmark(root, runs, totals, baseline=None):
+    """Count each Cargo unit once, including units shared by several suites."""
+    active = set()
+    suites = {}
+    for name in storage.COMMANDS:
+        info = runs.get(name, {})
+        if run := info.get('latest'):
+            active.update(run['units'])
+            suites[name] = dict(bytes=sum(totals.get(u, 0) for u in run['units']),
+                                peak_bytes=run.get('peak'), time=run['time'],
+                                confirmed=storage.confirmed(root, name, info))
+    variants = {}
+    historical = 0
+    for key, size in totals.items():
+        if not key or not storage.UNIT.fullmatch(key):
+            continue
+        if key not in active:
+            historical += size
+            continue
+        crate = key.split('/')[0]
+        directory = root/'target/debug/build'/key
+        if crate in PACKAGES or not any((directory/'fingerprint').glob('lib-*.json')):
+            continue
+        if not any(p.suffix in ('.rlib', '.rmeta', '.so') for p in (directory/'out').glob('lib*')):
+            continue
+        row = variants.setdefault(crate, dict(units=0, bytes=0))
+        row['units'] += 1
+        row['bytes'] += size
+    peaks = [s['peak_bytes'] for s in suites.values() if s['peak_bytes'] is not None]
+    result = dict(version=1, time=time.time(), target_bytes=sum(totals.values()),
+                  verification_bytes=sum(totals.get(u, 0) for u in active),
+                  historical_bytes=historical, peak_bytes=max(peaks, default=None),
+                  suites=suites, variants={k: v for k, v in variants.items() if v['units'] > 1})
+    if baseline is not None:
+        if baseline.get('version') != 1:
+            raise ValueError('unsupported storage benchmark version')
+        result['delta'] = {k: result[k] - baseline[k] for k in
+                           ('target_bytes', 'verification_bytes', 'historical_bytes', 'peak_bytes')
+                           if result[k] is not None and baseline[k] is not None}
+    return result
+
+
+def storage_command(root, registered, *, apply, report, details=False, retire_config=None, tooling=False,
+                    measure=False, baseline=None, test_profile=None, validation=False):
     target = root/'target'
     tag = target/'CACHEDIR.TAG'
     if report and not target.exists():
@@ -486,17 +607,28 @@ def storage_command(root, registered, *, apply, report, details=False, retire_co
         if apply:
             stack.enter_context(idle(target))
         runs = storage.history(target)
+        if measure:
+            snapshot = benchmark(root, runs, inventory(target), baseline)
+            snapshot['revision'] = subprocess.check_output(['git', '-C', root, 'rev-parse', 'HEAD'],
+                                                            text=True).strip()
+            snapshot['dirty'] = bool(subprocess.check_output(['git', '-C', root, 'status', '--porcelain']))
+            snapshot['incomplete'] = sorted(p.stem for p in storage.directory(target).glob('*.incomplete'))
+            print(json.dumps(snapshot, indent=2, sort_keys=True))
+            return
         if tooling:
             if registered != {root}:
                 raise RuntimeError('another worktree is registered')
             plan, blocked = tool_outputs(target, locks=stack if apply else None), None
         else:
-            plan, blocked = retirement(root, registered, runs, retire_config=retire_config)
+            plan, blocked = retirement(root, registered, runs, retire_config=retire_config,
+                                       test_profile=test_profile, validation=validation)
         total = sum(path.stat().st_blocks * 512 for path in plan)
         totals = inventory(target)
         used = sum(totals.values())
         kept = storage.protected(runs)
         recent = sum(size for unit, size in totals.items() if unit in kept)
+        if validation:
+            recent -= total
         configs = {}
         latest = {unit for name in storage.COMMANDS if (run := runs.get(name, {}).get('latest'))
                   for unit in run['units']}
@@ -557,10 +689,19 @@ def main():
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument('--storage-report', action='store_true')
     mode.add_argument('--storage-clean', action='store_true')
+    mode.add_argument('--benchmark', action='store_true')
+    parser.add_argument('--baseline', type=Path, help='earlier JSON benchmark to compare')
     mode.add_argument('--tooling-clean', action='store_true', help='only inactive tool outputs over seven days old')
-    parser.add_argument('--retire-config', type=int, metavar='ID', help='only equivalent replacements for this inactive Cargo config')
+    selection = parser.add_mutually_exclusive_group()
+    selection.add_argument('--retire-config', type=int, metavar='ID', help='only equivalent replacements for this inactive Cargo config')
+    selection.add_argument('--retire-test-profile', type=int, metavar='ID', help='only replaced tests from this inactive profile')
+    selection.add_argument('--validation', action='store_true', help='only validation metadata older than two days')
     parser.add_argument('--details', action='store_true', help='list observed units and timestamps')
     args = parser.parse_args()
+    if args.baseline and not args.benchmark:
+        parser.error('--baseline requires --benchmark')
+    if args.benchmark and (args.apply or args.details or args.test_log or args.superseded_tests):
+        parser.error('benchmarks are read-only and use the guarded history')
     if not sys.platform.startswith('linux'):
         parser.error('requires a Linux Cargo target')
     if Path(os.environ.get('CARGO_TARGET_DIR', ROOT / 'target')).resolve() != ROOT / 'target':
@@ -569,13 +710,16 @@ def main():
     trees = [Path(os.fsdecode(field[9:])).resolve() for field in data.split(b'\0') if field.startswith(b'worktree ')]
     if not trees or trees[0] != ROOT:
         parser.error('run from the primary checkout')
-    if args.retire_config is not None and not (args.storage_report or args.storage_clean):
-        parser.error('--retire-config requires --storage-report or --storage-clean')
-    if args.storage_report or args.storage_clean or args.tooling_clean:
+    if ((args.retire_config is not None or args.retire_test_profile is not None or args.validation)
+            and not (args.storage_report or args.storage_clean)):
+        parser.error('retirement options require --storage-report or --storage-clean')
+    if args.storage_report or args.storage_clean or args.tooling_clean or args.benchmark:
         if args.test_log or args.superseded_tests or (args.storage_report and args.apply):
             parser.error('storage reporting and retirement use the guarded build history')
         storage_command(ROOT, set(trees), apply=args.apply, report=args.storage_report, details=args.details,
-                        retire_config=args.retire_config, tooling=args.tooling_clean)
+                        retire_config=args.retire_config, tooling=args.tooling_clean,
+                        test_profile=args.retire_test_profile, validation=args.validation,
+                        measure=args.benchmark, baseline=json.loads(args.baseline.read_text()) if args.baseline else None)
     else:
         clean(ROOT, set(trees), args.test_log, args.apply, superseded_tests=args.superseded_tests)
 

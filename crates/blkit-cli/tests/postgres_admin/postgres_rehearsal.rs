@@ -12,21 +12,19 @@ use testcontainers_modules::testcontainers::core::ExecCommand;
 use tokio::time::{sleep, timeout};
 use tokio_postgres::Client;
 
-#[path = "support/container_cli.rs"]
+#[path = "../support/container_cli.rs"]
 mod container_cli;
-#[path = "../../../tools/test-support/generated_remote.rs"]
+#[path = "../../../../tools/test-support/generated_remote.rs"]
 mod generated_remote;
-#[path = "support/managed_postgres.rs"]
-mod managed_postgres;
-#[path = "../../../tools/test-support/managed_runtime.rs"]
+#[path = "../../../../tools/test-support/managed_runtime.rs"]
 #[allow(dead_code)]
 mod managed_runtime;
-#[path = "../../../tools/test-support/remote_attachment_reader.rs"]
+#[path = "../../../../tools/test-support/remote_attachment_reader.rs"]
 mod remote_attachment_reader;
-#[path = "../../../tools/test-support/seaweed.rs"]
+#[path = "../../../../tools/test-support/seaweed.rs"]
 mod seaweed;
+use super::managed_postgres::Database;
 use generated_remote::Generated;
-use managed_postgres::Database;
 
 const TABLES: [&str; 7] = [
     "instances",
@@ -97,7 +95,7 @@ impl RuntimeFixtures {
         private_directory(&worker.root.join("backup"));
         fs::write(
             worker.root.join(".blkit/src/bin/legacy-objects.rs"),
-            include_str!("support/legacy_objects.rs"),
+            include_str!("../support/legacy_objects.rs"),
         )
         .unwrap();
         fs::write(
@@ -284,7 +282,7 @@ fn sorted(mut data: Value) -> Value {
 
 async fn snapshot(client: &Client) -> Vec<String> {
     let mut result: Vec<String> = client
-        .query(include_str!("support/postgres_schema_snapshot.sql"), &[])
+        .query(include_str!("../support/postgres_schema_snapshot.sql"), &[])
         .await
         .unwrap()
         .iter()
@@ -493,15 +491,18 @@ async fn legacy_upgrade_and_paired_backup_restores_preserve_data_and_private_obj
         client.batch_execute("SET TIME ZONE 'UTC'").await.unwrap();
     }
     db.client
-        .batch_execute(include_str!("fixtures/postgres-legacy/schema.sql"))
+        .batch_execute(include_str!("../fixtures/postgres-legacy/schema.sql"))
         .await
         .unwrap();
     db.client
-        .batch_execute(include_str!("fixtures/postgres-legacy/data.sql"))
+        .batch_execute(include_str!("../fixtures/postgres-legacy/data.sql"))
         .await
         .unwrap();
     let frozen = sorted(
-        serde_json::from_str(include_str!("fixtures/postgres-legacy/expected-data.json")).unwrap(),
+        serde_json::from_str(include_str!(
+            "../fixtures/postgres-legacy/expected-data.json"
+        ))
+        .unwrap(),
     );
     assert_eq!(rows(&db.client, &TABLES).await, frozen);
     // Additional owned rehearsal rows exercise NULL-only backfill and cancelled retention;

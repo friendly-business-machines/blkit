@@ -17,6 +17,8 @@ import tomllib
 
 DAY = 86400
 KEEP = 7 * DAY
+SHORT_KEEP = 2 * DAY
+VALIDATION = {'lint', 'features', 'docs'}
 GIB = 1024**3
 MAX_TARGET = 32 * GIB
 UNIT = re.compile(r'[\w.-]+/[a-f0-9]{16}')
@@ -104,7 +106,9 @@ def history(target):
             if run is not None and (not isinstance(run, dict) or not isinstance(run['units'], list)
                                     or not all(UNIT.fullmatch(u) for u in run['units'])
                                     or not math.isfinite(run['time']) or not isinstance(run['lock'], str)
-                                    or type(run['growth']) is not int or run['growth'] < 0):
+                                    or type(run['growth']) is not int or run['growth'] < 0
+                                    or ('peak' in run and (type(run['peak']) is not int
+                                                          or run['peak'] < run['growth']))):
                 raise ValueError('invalid build history')
         if info['ok'] and (not info.get('latest') or not set(info['latest']['units']) <= info['seen'].keys()):
             raise ValueError('inconsistent build history')
@@ -131,15 +135,17 @@ def confirmed(root, name, info):
 
 def protected(runs):
     keep = set()
-    for info in runs.values():
-        for key in ('latest', 'previous'):
-            if info.get(key):
-                keep.update(info[key]['units'])
-        keep.update(unit for unit, last in info['seen'].items() if time.time() - last < KEEP)
+    now = time.time()
+    for name, info in runs.items():
+        lifetime = KEEP if name in COMMANDS else SHORT_KEEP
+        # A one-off invocation must not pin its last successful build forever.
+        if name in COMMANDS and (latest := info.get('latest')):
+            keep.update(latest['units'])
+        keep.update(unit for unit, last in info['seen'].items() if now - last < lifetime)
     return keep
 
 
-def record(target, root, name, units, status, growth):
+def record(target, root, name, units, status, growth, *, start_size=None):
     now = time.time()
     info = history(target).get(name, {'seen': {}})
     info['seen'] = {u: t for u, t in info['seen'].items() if now - t < KEEP}
@@ -148,6 +154,8 @@ def record(target, root, name, units, status, growth):
     if info['ok']:
         info['previous'] = info.get('latest')
         info['latest'] = dict(time=now, lock=lock_id(root), growth=growth, units=sorted(units))
+        if start_size is not None:
+            info['latest']['peak'] = start_size + growth
     write_json(directory(target) / (name + '.json'), info)
 
 
@@ -210,7 +218,7 @@ class Usage:
 
 
 @contextlib.contextmanager
-def tracking(target, root, args):
+def tracking(target, root, args, *, start_size=None):
     from concurrent.futures import ThreadPoolExecutor
     usage = Usage()
     build = target / 'debug/build'
@@ -249,7 +257,7 @@ def tracking(target, root, args):
                 print(f'storage observation incomplete for {name}, retirement deferred', file=sys.stderr)
             after = fingerprints(build)
             used = (usage.used | (after.keys() - before.keys())) & after.keys() if not usage.lost else set()
-            record(target, root, name, used, usage.status, usage.growth)
+            record(target, root, name, used, usage.status, usage.growth, start_size=start_size)
             if not usage.lost:
                 marker.unlink()
         except (OSError, ValueError, TypeError, KeyError) as error:

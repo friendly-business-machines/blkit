@@ -1,6 +1,4 @@
-mod support {
-    pub mod postgres;
-}
+use super::postgres_fixture;
 
 use serde_json::Value;
 use testcontainers_modules::{
@@ -17,7 +15,7 @@ async fn connect(config: &Config) -> Client {
 
 async fn schema(client: &Client) -> Vec<Value> {
     client
-        .query(include_str!("support/postgres_schema_snapshot.sql"), &[])
+        .query(include_str!("../support/postgres_schema_snapshot.sql"), &[])
         .await
         .unwrap()
         .iter()
@@ -45,7 +43,7 @@ async fn canonical_preparation_installs_application_schema_and_compatibility_met
         .password("postgres")
         .dbname("postgres");
     let mut fresh = connect(&config).await;
-    support::postgres::prepare_fresh_database(&mut fresh)
+    postgres_fixture::prepare_fresh_database(&mut fresh)
         .await
         .unwrap();
 
@@ -92,7 +90,7 @@ async fn canonical_preparation_installs_application_schema_and_compatibility_met
     let legacy = connect(&config).await;
     // Historical baseline is an independent oracle, never the preparation input.
     legacy
-        .batch_execute(include_str!("fixtures/postgres-legacy/schema.sql"))
+        .batch_execute(include_str!("../fixtures/postgres-legacy/schema.sql"))
         .await
         .unwrap();
     let expected = schema(&legacy).await;
@@ -122,7 +120,7 @@ async fn canonical_preparation_rolls_back_schema_when_metadata_creation_fails() 
         .batch_execute("CREATE TABLE public.blkit_deployment (unrelated TEXT)")
         .await
         .unwrap();
-    let error = support::postgres::prepare_fresh_database(&mut fresh)
+    let error = postgres_fixture::prepare_fresh_database(&mut fresh)
         .await
         .unwrap_err();
     assert_eq!(

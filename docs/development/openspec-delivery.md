@@ -58,6 +58,8 @@ cat "$evidence/environment.log"
 ```
 
 - From the primary checkout, record [`just storage-report`](rust-tooling.md#shared-target-usage).
+  Save a [storage benchmark](rust-tooling.md#storage-benchmark) alongside
+  the baseline logs with `just storage-benchmark > "$evidence/storage-before.json"`.
   Compare disk headroom against the previous peak and the
   [test budgets](../reference.md#build-storage).
   At the warning threshold, report the size, age and
@@ -154,6 +156,10 @@ cat "$evidence/environment.log"
    Then preview `just storage-clean` and review the verified replacements
    before applying. Record the before and after sizes or the reason for
    deferral. Preserve active builds, shared caches and other worktrees.
+   Capture `just storage-benchmark --baseline "$evidence/storage-before.json" > "$evidence/storage-after.json"`.
+   Record changes in total, verification and historical storage, sampled
+   peak and duplicate dependency variants. Explain significant growth or
+   differences in the checks run before comparing deliveries.
 7. Link the tested revision and full run to the final feature tip and
    published squash commit in the delivery record. Check the intervening
    diff and note any differences for the next baseline. Summarize failures,

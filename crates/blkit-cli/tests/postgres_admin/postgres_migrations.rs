@@ -70,7 +70,7 @@ impl Database {
         let mut result = vec![self.client.query_one(sql, &[]).await.unwrap().get(0)];
         result.extend(
             self.client
-                .query(include_str!("support/postgres_schema_snapshot.sql"), &[])
+                .query(include_str!("../support/postgres_schema_snapshot.sql"), &[])
                 .await
                 .unwrap()
                 .iter()
@@ -277,7 +277,7 @@ async fn unknown_and_unversioned_schemas_are_not_adopted_by_init() {
         .await
         .unwrap();
     db.client
-        .batch_execute(include_str!("fixtures/postgres-legacy/schema.sql"))
+        .batch_execute(include_str!("../fixtures/postgres-legacy/schema.sql"))
         .await
         .unwrap();
     let error = db
@@ -291,7 +291,7 @@ async fn tampered_history_metadata_and_managed_shapes_fail_before_grant_repair()
     let db = Database::start().await;
     db.init().await.unwrap();
     db.client
-        .batch_execute(include_str!("fixtures/postgres-legacy/data.sql"))
+        .batch_execute(include_str!("../fixtures/postgres-legacy/data.sql"))
         .await
         .unwrap();
     assert!(
@@ -710,7 +710,7 @@ async fn assert_unknown_behavior_refused_before_reconciliation(ddl: &str) {
     let db = Database::start().await;
     db.init().await.unwrap();
     db.client
-        .batch_execute(include_str!("fixtures/postgres-legacy/data.sql"))
+        .batch_execute(include_str!("../fixtures/postgres-legacy/data.sql"))
         .await
         .unwrap();
     db.client
@@ -764,7 +764,7 @@ async fn blocked_sql_lock_wait_is_bounded_and_preserves_prepared_state() {
     let db = Database::start().await;
     db.init().await.unwrap();
     db.client
-        .batch_execute(include_str!("fixtures/postgres-legacy/data.sql"))
+        .batch_execute(include_str!("../fixtures/postgres-legacy/data.sql"))
         .await
         .unwrap();
     db.client
@@ -807,18 +807,21 @@ async fn load_legacy(db: &Database) {
         .await
         .unwrap();
     db.client
-        .batch_execute(include_str!("fixtures/postgres-legacy/schema.sql"))
+        .batch_execute(include_str!("../fixtures/postgres-legacy/schema.sql"))
         .await
         .unwrap();
     db.client
-        .batch_execute(include_str!("fixtures/postgres-legacy/data.sql"))
+        .batch_execute(include_str!("../fixtures/postgres-legacy/data.sql"))
         .await
         .unwrap();
     assert_legacy_data(db, &expected_legacy_data()).await;
 }
 
 fn expected_legacy_data() -> serde_json::Value {
-    serde_json::from_str(include_str!("fixtures/postgres-legacy/expected-data.json")).unwrap()
+    serde_json::from_str(include_str!(
+        "../fixtures/postgres-legacy/expected-data.json"
+    ))
+    .unwrap()
 }
 
 async fn assert_legacy_data(db: &Database, expected: &serde_json::Value) {
@@ -1528,7 +1531,7 @@ async fn assert_table_profile_drift_refused(managed: bool, ddl: &str) {
     if managed {
         db.init().await.unwrap();
         db.client
-            .batch_execute(include_str!("fixtures/postgres-legacy/data.sql"))
+            .batch_execute(include_str!("../fixtures/postgres-legacy/data.sql"))
             .await
             .unwrap();
         db.client
@@ -1650,7 +1653,7 @@ async fn managed_internal_fk_trigger_drift_is_refused_before_stale_acl_reconcili
     let db = Database::start().await;
     db.init().await.unwrap();
     db.client
-        .batch_execute(include_str!("fixtures/postgres-legacy/data.sql"))
+        .batch_execute(include_str!("../fixtures/postgres-legacy/data.sql"))
         .await
         .unwrap();
     db.client
@@ -1676,7 +1679,7 @@ async fn assert_internal_fk_trigger_drift_revalidated_under_lock(managed: bool) 
     if managed {
         db.init().await.unwrap();
         db.client
-            .batch_execute(include_str!("fixtures/postgres-legacy/data.sql"))
+            .batch_execute(include_str!("../fixtures/postgres-legacy/data.sql"))
             .await
             .unwrap();
         db.client

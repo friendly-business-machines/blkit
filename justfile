@@ -73,6 +73,10 @@ clean-delivery *args:
 storage-report *args:
     python3 tools/clean-delivery.py --storage-report "$@"
 
+# Record a JSON storage snapshot or compare with --baseline FILE
+storage-benchmark *args:
+    python3 tools/clean-delivery.py --benchmark "$@"
+
 # Preview verified superseded outputs, or pass --apply
 storage-clean *args:
     python3 tools/clean-delivery.py --storage-clean "$@"

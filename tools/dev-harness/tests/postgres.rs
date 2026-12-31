@@ -4,6 +4,8 @@ mod ai_handoff;
 mod http_handoff;
 #[path = "../../test-support/managed_runtime.rs"]
 mod managed_runtime;
+#[path = "postgres/postgres_contention.rs"]
+mod postgres_contention;
 #[path = "../../../crates/blkit-cli/tests/support/postgres.rs"]
 mod postgres_fixture;
 

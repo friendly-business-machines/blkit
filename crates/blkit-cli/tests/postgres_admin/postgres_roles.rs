@@ -9,10 +9,10 @@ use testcontainers_modules::{
 };
 use tokio_postgres::{Client, Config, NoTls};
 
-#[path = "support/postgres_privileges.rs"]
+#[path = "../support/postgres_privileges.rs"]
 mod privileges;
 
-const INITIAL: &str = include_str!("../postgres/0001_initial.sql");
+const INITIAL: &str = include_str!("../../postgres/0001_initial.sql");
 const API_PASSWORD: &str = "api'\\'; CREATE ROLE injected SUPERUSER LOGIN;--% /?";
 const WORKER_PASSWORD: &str = "worker\\' dollar$ quote\" colon: at@ plus+";
 

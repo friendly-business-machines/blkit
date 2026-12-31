@@ -39,7 +39,7 @@ executes the canonical SQL and records version/deployment metadata atomically.
 It requires a fresh **disposable** database and an administrative test connection;
 callers explicitly use `NoTls` with Testcontainers. Core and dev-harness tests
 can import the helper with `#[path]`; no production dependency on the CLI or
-migration feature is necessary. `tests/postgres_preparation.rs` is a shared
+migration feature is necessary. `tests/postgres_admin/postgres_preparation.rs` is a shared
 contract exercised by all three packages.
 
 The helper records fixed `blkit_test_*` names but does **not** provision roles,
