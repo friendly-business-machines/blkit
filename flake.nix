@@ -47,6 +47,10 @@
               fi
               unset blkit_cargo_bin
 
+              if [[ -t 0 && -z "''${GPG_TTY:-}" ]]; then
+                export GPG_TTY="$(tty)"
+              fi
+
               # Reuse the primary checkout's target across Git worktrees.
               blkit_git_dir="$(git rev-parse --path-format=absolute --git-common-dir)"
               export CARGO_TARGET_DIR="''${CARGO_TARGET_DIR:-''${blkit_git_dir%/.git}/target}"

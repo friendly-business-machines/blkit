@@ -37,7 +37,7 @@ let
 in
 with pkgs;
 [
-  ast-grep fd ripgrep jq gh uv nodejs_24 pre-commit hadolint trufflehog
+  ast-grep fd ripgrep jq gh gnupg uv nodejs_24 pre-commit hadolint trufflehog
   codex rtk skills rustDocs
   # CodeGraph 1.6.7 refuses Node 25 and later.
   (codegraph.override { nodejs-slim = nodejs_24; })
