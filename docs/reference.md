@@ -855,7 +855,7 @@ Compare elapsed time and allocated target size on repeated runs against the same
 
 ### Build storage
 
-Reuse one disk-backed target across runs. On a Linux checkout, use the default `target/` or a directory beneath it. On a Windows-mounted checkout, set `CARGO_TARGET_DIR` to a persistent Linux path outside the checkout. Choose an existing Cargo-managed cache or let the runner create the directory so Cargo can identify it for cleanup. Avoid RAM-backed `/tmp` for build artifacts.
+Reuse one disk-backed target across runs. On a Linux or macOS checkout, use the default `target/` or a directory beneath it. On a Windows-mounted checkout, set `CARGO_TARGET_DIR` to a persistent Linux path outside the checkout. Choose an existing Cargo-managed cache or let the runner create the directory so Cargo can identify it for cleanup. Avoid RAM-backed `/tmp` for build artifacts.
 
 Each test run owns a directory under `<target>/blkit-tmp` for temporary projects, compiler scratch files and databases. The runner removes that directory on success and prints its location on failure. Once you finish diagnosing a failure, remove only that run's directory. Small Git discovery fixtures use a directory outside the checkout so they can exercise repository detection.
 
@@ -869,7 +869,7 @@ BLKit's workspace tests also strip symbols. To keep function names in backtraces
 
 Use [the Cargo helper](../tools/test-support/cargo.rs) for nested builds. Fresh temporary consumers can reuse workspace lockfile versions offline. Existing lockfiles stay intact. Use `disposable()` for compile checks and tests that finish inside Cargo. For binaries that must survive restarts, keep a [fixture](../tools/test-support/fixture.rs) alive until all children have exited. It releases its packages while the manifest still exists. Give fixtures unique package names and keep unrelated manual consumers out of the shared target because Cargo cleans by package name. Inspect retained source and logs in the scratch directory when a test fails.
 
-The target size includes retained builds from earlier deliveries. Run [`just storage-report`](development/rust-tooling.md#shared-target-usage) from the primary Linux checkout to inspect headroom and prior growth. After removing a feature worktree, follow [delivery cleanup](development/rust-tooling.md#delivery-cleanup) to preview and retire verified obsolete outputs.
+The target size includes retained builds from earlier deliveries. Run [`just storage-report`](development/rust-tooling.md#shared-target-usage) from the primary Linux or macOS checkout to inspect headroom and prior growth. After removing a feature worktree, follow [delivery cleanup](development/rust-tooling.md#delivery-cleanup) to preview and retire verified obsolete outputs.
 
 ## PostgreSQL integration tests
 

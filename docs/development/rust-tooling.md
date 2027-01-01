@@ -68,7 +68,8 @@ supplies the C toolchain, Rust and Podman client.
 
 On Windows, clone into the WSL distribution's Linux filesystem and run
 `./setup-dev-env.sh` and `nix develop` there. Native Windows and Intel Macs have
-no shell. Storage inventory and artifact retirement require Linux.
+no shell. Storage inventory and artifact retirement work on Linux,
+including WSL 2, and Apple Silicon macOS.
 
 Development binaries use the loader and libraries in your local Nix store.
 Keep that store available when running them outside the shell. Build
@@ -386,7 +387,7 @@ download caches and container storage are separate from both figures.
 
 ### Shared target usage
 
-Run `just storage-report` from the primary Linux checkout before a
+Run `just storage-report` from the primary checkout before a
 delivery, before full verification and after a budget stop. It shows the
 allocated size of `target/`, remaining headroom, retained outputs and
 estimated savings. While a guarded build is active, only the size and
@@ -399,9 +400,14 @@ so their rows overlap.
 
 The Cargo wrapper tracks the primary target, including runs from feature
 worktrees that share it. On Linux it watches Cargo fingerprint reads and
-writes, including cache hits, and records newly created units. It keeps
-the last two successful sets per operation, recent observations and
-sampled peak usage and growth under `target/.blkit-storage/`. No command arguments
+writes and records newly created units. On macOS it reads Cargo's JSON
+build messages, including cache hits and nested fixture builds. When
+Cargo reports only an unhashed output, the wrapper protects matching
+variants without treating them as verified replacements.
+
+The wrapper keeps the last two successful sets per operation, recent
+observations and sampled peak usage and growth under
+`target/.blkit-storage/`. No command arguments
 or environment values go into the history. The preflight compares past
 growth with available space. A warm build can underestimate the space a
 changed dependency will need. The [disk limits](../reference.md#build-storage)
@@ -416,7 +422,7 @@ Normal fixture release can also finish above the build cap.
 
 ### Storage benchmark
 
-From the primary Linux checkout, take a snapshot before starting a delivery
+From the primary checkout, take a snapshot before starting a delivery
 and compare it with the result after verification and cleanup. Save both
 JSON files alongside the delivery logs, outside `target/.blkit-storage/`.
 Use a fresh directory for each delivery.
@@ -446,7 +452,7 @@ attributing growth to a change.
 ### Delivery cleanup
 
 After publication and worktree removal, run these commands in the primary
-Linux checkout with the shared `target/` idle. Use the absolute path to the
+checkout with the shared `target/` idle. Use the absolute path to the
 [passing workspace log](openspec-delivery.md#integrate-and-publish).
 Review the file list and reasons before applying. Save the output alongside
 the delivery evidence.
@@ -537,7 +543,7 @@ can greatly exceed the space eligible for cleanup.
 
 Stop tool and test runs and close other worktrees first. Preview with
 `just tooling-clean`, inspect the paths, then use `just tooling-clean --apply`.
-This separate cleanup requires an idle primary Linux target. It keeps files
+This separate cleanup requires an idle primary target. It keeps files
 modified or created within the last seven days and skips linked files.
 It can retire recognised coverage and Miri build products, legacy Zig
 object files and browser runtime binaries under `target/delivery.*/browser/`.
@@ -587,9 +593,12 @@ size in a shared target reflects multiple dependency selections. Use
 Only the separate `storage-clean` command can retire superseded dependency
 outputs.
 
-The `clean-delivery` command recognises the Linux debug output layout
-of the pinned toolchain.
-It leaves dependencies, linked files, unknown outputs, logs and failed
+The cleanup commands recognise the pinned toolchain's debug outputs,
+including ELF binaries on Linux and thin arm64 Mach-O binaries and
+`.dylib` libraries on macOS. On macOS the tools use the system `ps` and
+`lsof` to check for active builds and tests before removing files.
+They leave universal binaries and `.dSYM` bundles in place.
+`clean-delivery` leaves dependencies, linked files, unknown outputs, logs and failed
 test scratch directories in place. If the command cannot establish
 ownership or obtain the locks, record what it skipped and why. Never
 clear the shared target or container storage to meet a budget.

@@ -1,4 +1,4 @@
-"""Linux inventory for the shared BLKit target. Never stores Cargo arguments."""
+"""Build inventory for the shared BLKit target. Never stores Cargo arguments."""
 import contextlib
 import ctypes
 import hashlib
@@ -9,6 +9,7 @@ from pathlib import Path
 import re
 import select
 import struct
+import subprocess
 import sys
 import tempfile
 import threading
@@ -145,10 +146,11 @@ def protected(runs):
     return keep
 
 
-def record(target, root, name, units, status, growth, *, start_size=None):
+def record(target, root, name, units, status, growth, *, start_size=None, possible=()):
     now = time.time()
     info = history(target).get(name, {'seen': {}})
     info['seen'] = {u: t for u, t in info['seen'].items() if now - t < KEEP}
+    info['seen'].update(dict.fromkeys(possible, now))
     info['seen'].update(dict.fromkeys(units, now))
     info['ok'] = status == 0 and bool(units)
     if info['ok']:
@@ -183,6 +185,8 @@ class Usage:
 
     def __init__(self):
         self.used = set()
+        self.possible = set()
+        self.reports = None
         self.lost = False
         self.done = threading.Event()
 
@@ -218,8 +222,39 @@ class Usage:
 
 
 @contextlib.contextmanager
-def tracking(target, root, args, *, start_size=None):
+def linux_monitor(usage, before):
     from concurrent.futures import ThreadPoolExecutor
+    try:
+        flags = os.O_CLOEXEC | os.O_NONBLOCK
+        usage.fd = ctypes.CDLL(None, use_errno=True).inotify_init1(flags)
+        if usage.fd < 0:
+            usage.fd = None
+            raise OSError('cannot initialise inotify')
+        usage.watchers = observe(usage.fd, before)
+    except OSError as error:
+        usage.lost = True
+        print(f'storage observation unavailable: {error}', file=sys.stderr)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        collector = None if usage.lost else pool.submit(usage.collect)
+        try:
+            yield usage
+        finally:
+            usage.done.set()
+            if collector:
+                try:
+                    collector.result()
+                except Exception as error:
+                    usage.lost = True
+                    print(f'storage collector failed: {error}', file=sys.stderr)
+
+
+@contextlib.contextmanager
+def tracking(target, root, args, *, start_size=None):
+    if sys.platform == 'darwin':
+        from blkit_cargo_messages import merge, supported
+        if not supported(args):
+            yield None
+            return
     usage = Usage()
     build = target / 'debug/build'
     name = operation(args)
@@ -228,41 +263,42 @@ def tracking(target, root, args, *, start_size=None):
     marker = folder / (name + '.incomplete')
     write_json(marker, {})
     try:
-        try:
-            before = fingerprints(build)
-            flags = os.O_CLOEXEC | os.O_NONBLOCK
-            usage.fd = ctypes.CDLL(None, use_errno=True).inotify_init1(flags)
-            if usage.fd < 0:
-                usage.fd = None
-                raise OSError('cannot initialise inotify')
-            usage.watchers = observe(usage.fd, before)
-        except OSError as error:
-            usage.lost = True
-            print(f'storage observation unavailable: {error}', file=sys.stderr)
-        with ThreadPoolExecutor(max_workers=1) as pool:
-            collector = None if usage.lost else pool.submit(usage.collect)
-            try:
+        before = fingerprints(build)
+    except OSError as error:
+        print(f'storage observation unavailable: {error}', file=sys.stderr)
+        yield None
+        return
+    reports = None
+    try:
+        if sys.platform == 'darwin':
+            reports = tempfile.TemporaryDirectory(dir=folder, prefix='reports-')
+            usage.reports = Path(reports.name)
+            yield usage
+        else:
+            with linux_monitor(usage, before):
                 yield usage
-            finally:
-                usage.done.set()
-                if collector:
-                    try:
-                        collector.result()
-                    except Exception as error:
-                        usage.lost = True
-                        print(f'storage collector failed: {error}', file=sys.stderr)
     finally:
         try:
+            after = fingerprints(build)
+            created = after.keys() - before.keys()
+            if reports:
+                merge(usage, after)
+                usage.possible.update(created)
+            else:
+                usage.used.update(created)
             if usage.lost:
                 print(f'storage observation incomplete for {name}, retirement deferred', file=sys.stderr)
-            after = fingerprints(build)
-            used = (usage.used | (after.keys() - before.keys())) & after.keys() if not usage.lost else set()
-            record(target, root, name, used, usage.status, usage.growth, start_size=start_size)
+                usage.possible.update(usage.used)
+            used = usage.used & after.keys() if not usage.lost else set()
+            record(target, root, name, used, usage.status, usage.growth, start_size=start_size,
+                   possible=usage.possible & after.keys())
             if not usage.lost:
                 marker.unlink()
         except (OSError, ValueError, TypeError, KeyError) as error:
             print(f'storage observation incomplete: {error}', file=sys.stderr)
         finally:
+            if reports:
+                reports.cleanup()
             if usage.fd is not None:
                 os.close(usage.fd)
 
@@ -319,6 +355,14 @@ def unregister(target, manifest):
 
 
 def owner_alive(pid):
+    if sys.platform == 'darwin':
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return False
+        except (PermissionError, OverflowError):
+            pass  # An unknown owner cannot be presumed dead.
+        return True
     return Path('/proc', str(pid)).exists()
 
 
@@ -354,7 +398,33 @@ def recover(target):
         release_abandoned(target)
 
 
+def darwin_idle(target):
+    # comm omits arguments. Inspect working directories only for build tools.
+    listing = subprocess.check_output(['/bin/ps', '-axww', '-o', 'pid=,stat=,comm='])
+    if not listing.strip():
+        raise RuntimeError('cannot inspect active processes')
+    for line in listing.splitlines():
+        pid, state, command = line.split(None, 2)
+        if state.startswith(b'Z'):
+            continue
+        exe = Path(os.fsdecode(command))
+        if exe.is_relative_to(target):
+            raise RuntimeError(f'build or test still running: {exe}')
+        if exe.name not in ('cargo', 'rustc', 'cargo-nextest'):
+            continue
+        cwd = subprocess.run(['/usr/sbin/lsof', '-nP', '-a', '-p', pid, '-d', 'cwd', '-Fn'],
+                             capture_output=True)
+        paths = [Path(os.fsdecode(row[1:])) for row in cwd.stdout.splitlines() if row.startswith(b'n/')]
+        if cwd.returncode or len(paths) != 1:
+            if owner_alive(int(pid)):
+                raise RuntimeError(f'cannot inspect working directory of {exe.name}')
+        elif paths[0].resolve().is_relative_to(target.parent):
+            raise RuntimeError(f'build or test still running: {exe}')
+
+
 def ensure_idle(target):
+    if sys.platform == 'darwin':
+        return darwin_idle(target)
     for proc in Path('/proc').glob('[0-9]*'):
         try:
             exe = (proc / 'exe').readlink()
@@ -367,7 +437,6 @@ def ensure_idle(target):
 
 
 def release_abandoned(target):
-    import subprocess
     for manifest, name in pending(target, abandoned=True):
         tag = target / 'CACHEDIR.TAG'
         build = target / 'debug/build'

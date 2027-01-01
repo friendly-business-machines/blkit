@@ -17,6 +17,14 @@ BUILD = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(BUILD)
 
 
+def native_header(kind):
+    if sys.platform == 'darwin':
+        # Native arm64 Mach-O header, with the specified file type.
+        import struct
+        return struct.pack('<8I', 0xfeedfacf, 0x100000c, 0, kind, 0, 0, 0, 0)
+    return b'\x7fELF'
+
+
 class CargoResources(unittest.TestCase):
     def test_timing_reports_only_for_top_level_test_builds(self):
         with self.temporary_directory() as tmp, patch.object(BUILD, 'run', return_value=0) as run:
@@ -168,7 +176,7 @@ class CargoResources(unittest.TestCase):
                     BUILD.main(args)
                 run.assert_called_once()
 
-    @unittest.skipUnless(sys.platform == 'linux', 'sharing a supervisor requires procfs')
+    @unittest.skipUnless(sys.platform in ('linux', 'darwin'), 'supported build supervisors')
     def test_outer_monitor_only_covers_its_live_session_and_target(self):
         with self.temporary_directory() as tmp:
             target = Path(tmp)
@@ -283,6 +291,12 @@ class CargoResources(unittest.TestCase):
             run.assert_not_called()
 
     def assert_process_stopped(self, pid):
+        if sys.platform == 'darwin':
+            result = subprocess.run(['/bin/ps', '-p', str(pid), '-o', 'stat='],
+                                    capture_output=True, text=True)
+            if BUILD.storage.owner_alive(pid):
+                self.assertTrue(result.stdout.strip().startswith('Z'), f'process {pid} was orphaned')
+            return
         # PID 1 may reap the child before open or between open and read.
         try:
             state = Path(f'/proc/{pid}/stat').read_text()
@@ -291,7 +305,7 @@ class CargoResources(unittest.TestCase):
         # An unreaped zombie is inert. The parenthesised name can contain spaces.
         self.assertEqual(state.rsplit(')', 1)[1].split()[0], 'Z', f'process {pid} was orphaned')
 
-    @unittest.skipUnless(os.name == 'posix', 'process-group assertion uses /proc')
+    @unittest.skipUnless(os.name == 'posix', 'requires process groups')
     def test_budget_stops_build_and_its_grandchild(self):
         with self.temporary_directory(prefix='blkit-budget-test-') as tmp:
             root = Path(tmp)
@@ -317,7 +331,7 @@ class CargoResources(unittest.TestCase):
                 except ProcessLookupError:
                     pass
 
-    @unittest.skipUnless(os.name == 'posix', 'process-group assertion uses /proc')
+    @unittest.skipUnless(os.name == 'posix', 'requires process groups')
     def test_terminating_guard_does_not_orphan_build(self):
         with self.temporary_directory(prefix='blkit-interrupt-test-') as tmp:
             root = Path(tmp)
@@ -415,7 +429,7 @@ class CargoResources(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr.decode())
 
 
-@unittest.skipUnless(sys.platform.startswith("linux"), "Linux Cargo target layout")
+@unittest.skipUnless(sys.platform in ("linux", "darwin"), "supported Cargo target layout")
 class DeliveryCleanup(unittest.TestCase):
     def setUp(self):
         spec = importlib.util.spec_from_file_location('cleanup', Path(__file__).with_name('clean-delivery.py'))
@@ -438,7 +452,7 @@ class DeliveryCleanup(unittest.TestCase):
         out.mkdir(parents=True)
         stem = f'{name}-{key * 16}'
         binary = out / (f'lib{stem}.rlib' if name == 'blkit_core' else stem)
-        binary.write_bytes(b'!<arch>\n' if name == 'blkit_core' else b'\x7fELF')
+        binary.write_bytes(b'!<arch>\n' if name == 'blkit_core' else native_header(2))
         binary.chmod(0o755)
         (out / f'{stem}.d').write_text(f'{binary}: {source}\n')
         return binary
@@ -647,15 +661,17 @@ class DeliveryCleanup(unittest.TestCase):
         chromium = browser/'chromium'
         obj = self.target/'zig-cache/o'/('a'*32)/'test.o'
         obj.parent.mkdir(parents=True)
+        library = browser/('libEGL' + self.cleanup.DYLIB)
+        symlink = browser/('libGLESv2' + self.cleanup.DYLIB)
         evidence = [browser/'check.log', browser/'shot.png', browser/'other',
-                    self.target/'chromium', browser/'libEGL.so']
+                    self.target/'chromium', library]
         for path in [chromium, obj, *evidence]:
-            path.write_bytes(b'\x7fELF')
+            path.write_bytes(native_header({obj: 1, library: 6}.get(path, 2)))
             os.utime(path, (1, 1))
-        os.link(browser/'libEGL.so', browser/'linked')
-        (browser/'libGLESv2.so').symlink_to(obj)
-        fresh = browser/'libvulkan.so.1'
-        fresh.write_bytes(b'\x7fELF')
+        os.link(library, browser/'linked')
+        symlink.symlink_to(library)
+        fresh = browser/('libvulkan.1.dylib' if sys.platform == 'darwin' else 'libvulkan.so.1')
+        fresh.write_bytes(native_header(6))
         future = time.time() + 8 * self.cleanup.storage.DAY
         os.utime(fresh, (future, future))
         self.assertNotIn(chromium, self.cleanup.tool_outputs(self.target))
@@ -676,7 +692,7 @@ class DeliveryCleanup(unittest.TestCase):
         self.assertFalse(chromium.exists())
         self.assertFalse(obj.exists())
         self.assertTrue(all(path.exists() for path in evidence))
-        self.assertTrue((browser/'libGLESv2.so').is_symlink())
+        self.assertTrue(symlink.is_symlink())
         self.assertTrue(fresh.exists())
 
     @patch('time.time', return_value=time.time() + 8 * 86400)
@@ -719,6 +735,42 @@ class DeliveryCleanup(unittest.TestCase):
                     path=4, rustflags=[], config=5, compile_kind=0, deps=[[key]], local=[key])
         (fp/'lib-example.json').write_text(json.dumps({**data, **overrides}))
         return binary
+
+    def test_native_library_requires_matching_format_and_type(self):
+        suffix = 'dylib' if sys.platform == 'darwin' else 'so'
+        binary = self.dependency('1', suffix=suffix)
+        def files():
+            return [p for _, p, _, _ in self.cleanup.outputs(binary.parents[1], self.root/'registry/src')]
+        self.assertEqual(files(), [])
+        if sys.platform == 'darwin':
+            for content in (b'\x7fELF', native_header(2), native_header(6)[:4]):
+                binary.write_bytes(content)
+                self.assertEqual(files(), [])
+        binary.write_bytes(native_header(6))
+        self.assertEqual(files(), [binary])
+
+    def test_active_binary_blocks_retirement(self):
+        executable = self.debug / 'active test'
+        # macOS kills relocated platform binaries. Build a disposable executable.
+        subprocess.run(['rustc', '-o', executable, '-'], check=True,
+                       input=b'fn main() {std::thread::sleep(std::time::Duration::from_secs(10))}')
+        with subprocess.Popen([executable]) as child:
+            try:
+                self.assertIsNone(child.poll())
+                with self.assertRaisesRegex(RuntimeError, 'still running'):
+                    self.clean(apply=True)
+            finally:
+                child.terminate()
+
+    @unittest.skipUnless(sys.platform == 'darwin', 'macOS process inspection')
+    def test_uninspectable_or_active_cargo_blocks_cleanup(self):
+        listing = f'{os.getpid()} S /some path/bin/cargo\n'.encode()
+        with patch.object(subprocess, 'check_output', return_value=listing):
+            with self.assertRaisesRegex(RuntimeError, 'still running'):
+                self.cleanup.storage.ensure_idle(Path.cwd() / 'target')
+            with patch.object(subprocess, 'run', return_value=subprocess.CompletedProcess([], 1, b'')):
+                with self.assertRaisesRegex(RuntimeError, 'cannot inspect'):
+                    self.clean(apply=True)
 
     def test_storage_retires_only_verified_outputs_and_obsolete_registry_versions(self):
         old = self.dependency('1')

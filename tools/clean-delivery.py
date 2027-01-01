@@ -1,4 +1,4 @@
-"""Preview or retire BLKit-owned artifacts in the primary Linux Cargo target."""
+"""Preview or retire BLKit-owned artifacts in the primary Cargo target."""
 import argparse
 import contextlib
 import json
@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import re
 import stat
+import struct
 import subprocess
 import sys
 import time
@@ -33,11 +34,26 @@ def owned(path):
     return stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and info.st_uid == os.getuid()
 
 
-def artifact(path, magic):
-    if not owned(path):
-        return False
+DYLIB = '.dylib' if sys.platform == 'darwin' else '.so'
+
+
+def matches(path, magic):
     with path.open('rb') as binary:
-        return binary.read(len(magic)) == magic
+        if isinstance(magic, bytes):
+            return binary.read(len(magic)) == magic
+        if sys.platform == 'darwin':
+            # The pinned Darwin target emits thin little-endian arm64 images.
+            header = binary.read(32)
+            if len(header) != 32:
+                return False
+            tag, cpu, _, kind = struct.unpack_from('<4I', header)
+            return (tag == 0xfeedfacf and cpu == 0x100000c
+                    and kind == {'object': 1, 'executable': 2, 'library': 6}[magic])
+        return binary.read(4) == b'\x7fELF'
+
+
+def artifact(path, magic):
+    return owned(path) and matches(path, magic)
 
 
 @contextlib.contextmanager
@@ -193,7 +209,7 @@ def candidates(root, registered, passed, *, superseded_tests=False):
                             and artifact(path, magic)):
                         yield path, source
                 elif (passed and path == dep.with_suffix('') and os.access(path, os.X_OK)
-                      and artifact(path, b'\x7fELF')):
+                      and artifact(path, 'executable')):
                     if source == f'{package}/tests/{name}.rs':
                         tests.setdefault((package, name, 'integration-test'), set()).add(path)
                     elif (superseded_tests and source == f'{package}/src/lib.rs'
@@ -270,7 +286,7 @@ def outputs(unit, registry):
             if path.parent != dep.parent:
                 continue
             magic = {'.rlib': b'!<arch>\n', '.a': b'!<arch>\n', '.rmeta': b'rust\0',
-                     '.so': b'\x7fELF', '': b'\x7fELF'}.get(path.suffix)
+                     DYLIB: 'library', '': 'executable'}.get(path.suffix)
             if (not magic or path.stem != ('lib' if path.suffix else '') + dep.stem
                     or (role == 'lib' and not path.suffix)
                     or (role != 'lib' and path.suffix not in ('', '.rmeta'))
@@ -301,9 +317,8 @@ def outputs(unit, registry):
                         or source.resolve() != registry.resolve().joinpath(*parts)):
                     continue
                 version = parts[1]
-            with path.open('rb') as stream:
-                if stream.read(len(magic)) != magic:
-                    continue
+            if not matches(path, magic):
+                continue
             identity = (crate, role, name, path.suffix)
             yield identity, path, version, config
 
@@ -502,14 +517,16 @@ def tool_outputs(target, *, locks=None):
                         plan[path] = TOOL_DIRS[name] + ' build output'
     for path in (target/'zig-cache/o').glob('*/*.o'):
         if (re.fullmatch('[0-9a-f]{32}', path.parent.name)
-                and artifact(path, b'\x7fELF') and expired(path)):
+                and artifact(path, 'object') and expired(path)):
             plan[path] = 'legacy Zig object'
     for folder in target.glob('delivery.*/browser'):
         if tool_name(folder.relative_to(target)) != 'browser':
             continue
-        for name in ('chromium', 'libEGL.so', 'libGLESv2.so', 'libvulkan.so.1', 'libvk_swiftshader.so'):
+        libraries = ('libEGL', 'libGLESv2', 'libvk_swiftshader')
+        vulkan = 'libvulkan.1.dylib' if sys.platform == 'darwin' else 'libvulkan.so.1'
+        for name in ('chromium', vulkan, *(lib + DYLIB for lib in libraries)):
             path = folder/name
-            if artifact(path, b'\x7fELF') and expired(path):
+            if artifact(path, 'executable' if name == 'chromium' else 'library') and expired(path):
                 plan[path] = 'browser runtime'
     return plan
 
@@ -564,7 +581,7 @@ def benchmark(root, runs, totals, baseline=None):
         directory = root/'target/debug/build'/key
         if crate in PACKAGES or not any((directory/'fingerprint').glob('lib-*.json')):
             continue
-        if not any(p.suffix in ('.rlib', '.rmeta', '.so') for p in (directory/'out').glob('lib*')):
+        if not any(p.suffix in ('.rlib', '.rmeta', DYLIB) for p in (directory/'out').glob('lib*')):
             continue
         row = variants.setdefault(crate, dict(units=0, bytes=0))
         row['units'] += 1
@@ -703,8 +720,8 @@ def main():
         parser.error('--baseline requires --benchmark')
     if args.benchmark and (args.apply or args.details or args.test_log or args.superseded_tests):
         parser.error('benchmarks are read-only and use the guarded history')
-    if not sys.platform.startswith('linux'):
-        parser.error('requires a Linux Cargo target')
+    if sys.platform not in ('linux', 'darwin'):
+        parser.error('requires a Linux or macOS Cargo target')
     if Path(os.environ.get('CARGO_TARGET_DIR', ROOT / 'target')).resolve() != ROOT / 'target':
         parser.error('only the primary checkout target/ is supported')
     data = subprocess.check_output(['git', '-C', ROOT, 'worktree', 'list', '--porcelain', '-z'])

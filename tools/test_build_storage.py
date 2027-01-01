@@ -1,4 +1,5 @@
-"""Linux integration tests for BLKit's Cargo inventory and recovery."""
+"""Integration tests for BLKit's Cargo inventory and recovery."""
+import io
 import json
 import os
 from pathlib import Path
@@ -12,7 +13,7 @@ from unittest.mock import patch
 import blkit_storage as storage
 
 
-@unittest.skipUnless(sys.platform == "linux", "Linux Cargo layout")
+@unittest.skipUnless(sys.platform in ("linux", "darwin"), "supported Cargo layout")
 class Tracking(unittest.TestCase):
     def setUp(self):
         parent = Path(os.environ.get('CARGO_TARGET_DIR', Path(__file__).resolve().parents[1] / 'target'))
@@ -28,6 +29,7 @@ class Tracking(unittest.TestCase):
             (self.build / unit / 'fingerprint').mkdir(parents=True)
             (self.build / unit / 'fingerprint/lib-example').write_text('a' * 16)
 
+    @unittest.skipUnless(sys.platform == "linux", "inotify")
     def test_reads_and_new_units_only_and_no_command_secrets(self):
         with storage.tracking(self.target, self.root, ['test','--','secret-value']) as usage:
             (self.build / self.units[0] / 'fingerprint/lib-example').read_bytes()
@@ -70,12 +72,112 @@ class Tracking(unittest.TestCase):
         with patch('time.time', return_value=time.time() + 8 * storage.DAY):
             self.assertEqual(storage.protected(runs), {current})
 
+    @unittest.skipUnless(sys.platform == 'darwin', 'Cargo message tracking')
+    def test_warm_artifacts_nested_builds_and_program_output(self):
+        from blkit_cargo_messages import Messages
+        with storage.tracking(self.target, self.root, ['test', '--', 'secret']) as usage:
+            for i, unit in enumerate(self.units):
+                msg = Messages(self.target, usage.reports, nested=i > 0)
+                path = self.build / unit / 'out/libexample.rlib'
+                line = json.dumps(dict(reason='compiler-artifact', filenames=[str(path)], fresh=True,
+                                       target={'name':'example'})).encode() + b'\n'
+                start = b'{"reason":"build-started","run_id":"secret"}\n'
+                finish = json.dumps(dict(reason='build-finished', success=i != 2)).encode() + b'\n'
+                output = io.BytesIO()
+                msg.collect(io.BytesIO(start + line + finish + b'program output\n' + line), output)
+                msg.finish(0 if i != 2 else 101)
+                self.assertEqual(output.getvalue(), b'program output\n' + line)
+            extra = 'unrelated/' + 'd' * 16
+            (self.build / extra / 'fingerprint').mkdir(parents=True)
+            usage.finish(0, 32)
+        info = storage.history(self.target)['test']
+        self.assertEqual(info['latest']['units'], self.units[:2])
+        self.assertEqual(set(info['seen']), {*self.units, extra})
+        self.assertNotIn('secret', str(info))
+        self.assertNotIn(str(self.root), str(info))
+
+    @unittest.skipUnless(sys.platform == 'darwin', 'Cargo message tracking')
+    def test_nested_target_has_its_own_storage(self):
+        from blkit_cargo_messages import observe
+        with storage.tracking(self.target, self.root, ['test']) as usage:
+            command = ['cargo', 'build']
+            env = {'BLKIT_CARGO_REPORTS': str(usage.reports)}
+            self.assertIsNone(observe(command, self.target / 'fixture', env, nested=True))
+            self.assertEqual(command, ['cargo', 'build'])
+            self.assertFalse(list(usage.reports.iterdir()))
+
+    @unittest.skipUnless(sys.platform == 'darwin', 'Cargo message tracking')
+    def test_nextest_format_and_unhashed_outputs(self):
+        from blkit_cargo_messages import observe
+        for unit in self.units:
+            (self.build / unit / 'fingerprint/lib-example.json').touch()
+        with storage.tracking(self.target, self.root, ['nextest', 'run']) as usage:
+            command = ['cargo', 'nextest', 'run', '--', '--message-format=short']
+            msg = observe(command, self.target, {'BLKIT_CARGO_REPORTS': str(usage.reports)}, nested=False)
+            self.assertEqual(command[3:], ['--cargo-message-format=json-render-diagnostics',
+                                           '--', '--message-format=short'])
+            data = (b'{"reason":"compiler-artifact","filenames":["debug/libexample.rlib"],'
+                    b'"target":{"name":"example"}}\n{"reason":"build-finished","success":true}\n')
+            msg.collect(io.BytesIO(data), io.BytesIO())
+            msg.finish(0)
+            usage.finish(0, 0)
+        info = storage.history(self.target)['nextest']
+        self.assertFalse(info['ok'])
+        self.assertEqual(set(info['seen']), set(self.units))
+
+    @unittest.skipUnless(sys.platform == 'darwin', 'Cargo message tracking')
+    def test_explicit_json_and_incomplete_build(self):
+        from blkit_cargo_messages import observe
+        with storage.tracking(self.target, self.root, ['check']) as usage:
+            command = ['cargo', 'check', '--message-format', 'json']
+            msg = observe(command, self.target, {'BLKIT_CARGO_REPORTS': str(usage.reports)}, nested=False)
+            data = b'{"reason":"compiler-message","message":"secret"}\n{"reason":"broken"}\n'
+            output = io.BytesIO()
+            msg.collect(io.BytesIO(data), output)
+            msg.finish(0)
+            self.assertEqual(output.getvalue(), data)
+            usage.finish(0, 0)
+        self.assertTrue((self.target / '.blkit-storage/check.incomplete').exists())
+        self.assertNotIn('secret', str(storage.history(self.target)))
+
+    @unittest.skipUnless(sys.platform == 'darwin', 'Cargo message tracking')
+    def test_cargo_rejection_before_build_has_no_artifacts(self):
+        from blkit_cargo_messages import Messages
+        for status in (101, -9, 0):
+            with self.subTest(status=status), storage.tracking(self.target, self.root, ['test']) as usage:
+                (usage.reports / 'primary').write_text(json.dumps([True, self.units, []]))
+                msg = Messages(self.target, usage.reports, nested=True)
+                msg.collect(io.BytesIO(), io.BytesIO())
+                msg.finish(status)
+                usage.finish(0, 0)
+            self.assertEqual(storage.history(self.target)['test']['ok'], status == 101)
+
+    @unittest.skipUnless(sys.platform == 'darwin', 'Cargo message tracking')
+    def test_interrupted_nested_observation_cannot_certify_a_run(self):
+        from blkit_cargo_messages import Messages
+        with storage.tracking(self.target, self.root, ['test']) as usage:
+            (usage.reports / 'primary').write_text(json.dumps([True, self.units, []]))
+            Messages(self.target, usage.reports, nested=True)
+            usage.finish(0, 0)
+        self.assertFalse(storage.history(self.target)['test']['ok'])
+        self.assertTrue((self.target / '.blkit-storage/test.incomplete').exists())
+
+    def test_owner_liveness(self):
+        self.assertTrue(storage.owner_alive(os.getpid()))
+        with subprocess.Popen([sys.executable, '-c', 'pass']) as child:
+            child.wait()
+            self.assertFalse(storage.owner_alive(child.pid))
+
     def test_measure_absolute_peak_separately_from_growth(self):
         with storage.tracking(self.target, self.root, ['test'], start_size=4096) as usage:
-            (self.build / self.units[0] / 'fingerprint/lib-example').read_bytes()
+            if usage.reports:
+                (usage.reports / 'primary').write_text(json.dumps([True, self.units[:1], []]))
+            else:
+                (self.build / self.units[0] / 'fingerprint/lib-example').read_bytes()
             usage.finish(0, 1024)
         self.assertEqual(storage.history(self.target)['test']['latest']['peak'], 5120)
 
+    @unittest.skipUnless(sys.platform == "linux", "inotify")
     def test_monitor_drains_bursts_while_a_build_is_busy(self):
         files = [self.build / unit / 'fingerprint/lib-example' for unit in self.units]
         with storage.tracking(self.target, self.root, ['test']) as usage:
@@ -109,6 +211,7 @@ class Tracking(unittest.TestCase):
         manifest.write_text('[workspace]\nmembers=[]\nresolver="2"\n')
         self.assertFalse(storage.confirmed(self.root, 'full', info))
 
+    @unittest.skipUnless(sys.platform == "linux", "inotify")
     def test_missing_coverage_and_inotify_failure_block_retirement(self):
         storage.record(self.target, self.root, 'full', self.units, 0, 100)
         with patch.object(storage, 'observe', side_effect=OSError("watch limit")):

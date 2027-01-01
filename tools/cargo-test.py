@@ -75,17 +75,22 @@ def check_limits(target_size, free_spaces, max_target=MAX_TARGET, min_free=MIN_F
 
 
 def supervised(target):
-    """Only share the live monitor of the enclosing Cargo session on Linux."""
+    """Only share the live monitor of the enclosing Cargo session."""
     guard = os.environ.get('BLKIT_TEST_GUARD')
-    if not guard or not sys.platform.startswith('linux'):
+    if not guard or sys.platform not in ('linux', 'darwin'):
         return False
     try:
         # run() starts Cargo in a new session. Its parent is the guard even
         # through multiple generations of libtest and fixture subprocesses.
-        session = Path(f'/proc/{os.getsid(0)}/stat').read_text()
-        parent = session.rsplit(')', 1)[1].split()[1]
-        return guard == f'{parent}:{target}'
-    except OSError:
+        sid = os.getsid(0)
+        if sys.platform == 'darwin':
+            parent = subprocess.check_output(['/bin/ps', '-p', str(sid), '-o', 'ppid='],
+                                             text=True).strip()
+        else:
+            session = Path(f'/proc/{sid}/stat').read_text()
+            parent = session.rsplit(')', 1)[1].split()[1]
+        return parent.isdecimal() and int(parent) > 0 and guard == f'{parent}:{target}'
+    except (OSError, subprocess.CalledProcessError):
         return False
 
 
@@ -164,10 +169,23 @@ def run(command, target, env, *, budget, interval=1, nested=False):
     previous = signal.signal(signal.SIGTERM, interrupted)
     process = None
     try:
-        process = subprocess.Popen(command, env=env, start_new_session=os.name == 'posix')
+        messages = None
+        if sys.platform == 'darwin' and env.get('BLKIT_CARGO_REPORTS'):
+            from blkit_cargo_messages import observe
+            messages = observe(command, target, env, nested=nested)
+        process = subprocess.Popen(command, env=env, start_new_session=os.name == 'posix',
+                                   stdout=subprocess.PIPE if messages else None)
+        if messages:
+            from threading import Thread
+            reader = Thread(target=messages.collect, args=(process.stdout, sys.stdout.buffer), daemon=True)
+            reader.start()
         while True:
             try:
                 status = process.wait(timeout=interval)
+                if messages:
+                    reader.join()
+                    process.stdout.close()
+                    messages.finish(status)
                 budget.check_disk(target, nested=nested)
                 return status
             except subprocess.TimeoutExpired:
@@ -283,7 +301,7 @@ def main(args):
     budget = DiskBudget.from_env()
     target = Path(option(args, '--target-dir') or os.environ.get('CARGO_TARGET_DIR', ROOT / 'target')).resolve()
     primary = ROOT.parent.parent if ROOT.parent.name == '.worktree' else ROOT
-    tracked = (sys.platform == 'linux' and args and args[0] != '--nested'
+    tracked = (sys.platform in ('linux', 'darwin') and args and args[0] != '--nested'
                and target == primary / 'target')
     try:
         if tracked:
@@ -309,6 +327,8 @@ def execute(args, budget, *, tracked=None):
         raise RuntimeError('provide Cargo arguments, e.g. test --all --workspace -- --test-threads=1')
     manifest = Path(option(args, '--manifest-path') or 'Cargo.toml').resolve()
     env = os.environ.copy()
+    if not nested:
+        env.pop('BLKIT_CARGO_REPORTS', None)
     if nested:
         # Cargo supplies each package's own metadata. Leaking the enclosing
         # test's values invalidates build scripts tracking them (e.g. ring).
@@ -363,13 +383,15 @@ def execute(args, budget, *, tracked=None):
     status = None
     try:
         with context, monitor as usage:
+            if usage and usage.reports:
+                env['BLKIT_CARGO_REPORTS'] = str(usage.reports)
             if release:
                 clean_generated(manifest, packages, target, env)
                 storage.unregister(target, manifest)
                 return 0
             if nested:
                 seed_lockfile(manifest, scratch, args)
-                if sys.platform == 'linux' and args[0] in ('build', 'test', 'check'):
+                if sys.platform in ('linux', 'darwin') and args[0] in ('build', 'test', 'check'):
                     storage.register(target, scratch, manifest)
             try:
                 lifecycle = contextlib.nullcontext()
