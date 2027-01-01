@@ -1,0 +1,10 @@
+namespace reminders;
+version "1";
+
+test reminder_keeps_request {
+  process approve;
+  input {}
+  reply receipt { seen: true }
+  reply review { approved: true }
+  expect completed true;
+}

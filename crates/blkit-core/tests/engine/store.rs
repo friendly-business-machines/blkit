@@ -712,3 +712,186 @@ async fn concurrent_acknowledged_transitions_survive_reopen() {
     drop(reopened);
     std::fs::remove_file(path).unwrap();
 }
+
+#[tokio::test]
+async fn boundary_commit_serializes_with_an_accepted_reply() {
+    let path = std::env::temp_dir().join(format!("blkit-boundary-{}.db", std::process::id()));
+    let store = LocalStore::open(&path).await.unwrap();
+    let graph = fixture::boundary_graph();
+    let mut live = graph.checkpoint_at(&json!(null), 1000).unwrap();
+    let initial = live.snapshot().unwrap();
+    let id = initial.requests()[0].id.clone();
+    graph.resume_due(&json!(null), &mut live, 1150).unwrap();
+    assert_eq!(live.outcome(), Some(&json!("first")));
+    let interrupt = live.snapshot().unwrap();
+    graph.restore(&interrupt).unwrap();
+    for invalid in [0, u64::MAX] {
+        let mut bad = serde_json::to_value(&interrupt).unwrap();
+        bad["boundaries"]["closed"][0]["id"] = json!(invalid);
+        assert!(
+            graph
+                .restore(&serde_json::from_value(bad).unwrap())
+                .is_err()
+        );
+    }
+    let engine = Engine::new(
+        Registry::new(Vec::<blkit::compiled_graph::Executable>::new()).unwrap(),
+        store.clone(),
+        1,
+    )
+    .unwrap();
+    for job in ["before", "after"] {
+        let mut instance = Instance::new(job, "test", "1", "boundary_test", json!(null));
+        instance.checkpoint = Some(initial.clone());
+        store.create(&instance).await.unwrap();
+        if job == "before" {
+            engine
+                .respond(job, &id, json!({"proceed":true}))
+                .await
+                .unwrap();
+            assert!(store.commit_checkpoint(job, &interrupt).await.is_err());
+            assert_eq!(
+                store
+                    .get(job)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .checkpoint
+                    .unwrap()
+                    .requests()[0]
+                    .id,
+                id
+            );
+        } else {
+            store.commit_checkpoint(job, &interrupt).await.unwrap();
+            assert!(
+                engine
+                    .respond(job, &id, json!({"proceed":true}))
+                    .await
+                    .is_err()
+            );
+            assert!(store.requests(job).await.unwrap().is_empty());
+        }
+    }
+    drop(engine);
+    drop(store);
+    std::fs::remove_file(path).unwrap();
+}
+
+#[tokio::test]
+async fn boundary_request_wakes_after_restart_without_retry() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("boundary");
+    let graph = fixture::boundary_graph();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64;
+    for (id, entry) in [("reply", now + 60000), ("timer", now - 1000)] {
+        let state = graph.checkpoint_at(&json!(null), entry).unwrap();
+        let mut job = Instance::new(id, "test", "1", "boundary_test", json!(null));
+        job.status = "waiting".into();
+        job.wake_at_ms = graph.waiting_until(&state);
+        job.checkpoint = Some(state.snapshot().unwrap());
+        LocalStore::open(&db)
+            .await
+            .unwrap()
+            .create(&job)
+            .await
+            .unwrap();
+    }
+    let store = LocalStore::open(&db).await.unwrap();
+    let request = store.requests("reply").await.unwrap()[0].id.clone();
+    let engine = Engine::new(Registry::new(vec![graph]).unwrap(), store.clone(), 1).unwrap();
+    engine.recover().await.unwrap();
+    engine
+        .respond("reply", &request, json!({"proceed":true}))
+        .await
+        .unwrap();
+    for (id, expected) in [
+        ("reply", json!({"proceed":true})),
+        ("timer", json!("first")),
+    ] {
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                let saved = store.get(id).await.unwrap().unwrap();
+                if saved.status == "completed" {
+                    assert_eq!(saved.result, Some(expected));
+                    assert!(saved.attempt <= 1);
+                    assert!(store.requests(id).await.unwrap().is_empty());
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+    }
+}
+
+#[test]
+fn boundary_pause_and_equal_due_timer_use_flow_order() {
+    let mut graph = fixture::boundary_graph();
+    graph.nodes[1].kind =
+        blkit::compiled_graph::GraphNodeKind::PauseFor(std::time::Duration::from_millis(150));
+    let state = graph.checkpoint_at(&json!(null), 1000).unwrap();
+    let mut live = graph.restore(&state.snapshot().unwrap()).unwrap();
+    graph.resume_due(&json!(null), &mut live, 1150).unwrap();
+    assert_eq!(live.outcome(), Some(&json!("first")));
+    assert!(graph.waiting_until(&live).is_none());
+}
+
+#[test]
+fn boundary_rejects_non_interrupting_error_metadata() {
+    let mut graph = fixture::boundary_graph();
+    graph.name = "invalid_error";
+    assert!(matches!(graph.checkpoint(&json!(null)),Err(error) if error.contains("interrupting")));
+}
+
+#[test]
+fn boundary_controlled_clock_rejects_invalid_instants_before_mutation() {
+    let mut graph = fixture::boundary_graph();
+    graph.nodes[1].kind = GraphNodeKind::Task(std::sync::Arc::new(|_, _| Ok(json!(true))));
+    let input = json!(null);
+    for at in [0, -1] {
+        assert!(graph.checkpoint_at(&input, at).is_err());
+        let mut live = graph.checkpoint_at(&input, 1).unwrap();
+        let before = serde_json::to_value(live.snapshot().unwrap()).unwrap();
+        let task = graph.runnable(&live)[0].0;
+        assert!(graph.step_at(&input, &mut live, task, at).is_err());
+        assert!(graph.resume_due(&input, &mut live, at).is_err());
+        assert_eq!(
+            before,
+            serde_json::to_value(live.snapshot().unwrap()).unwrap()
+        );
+    }
+}
+
+#[test]
+fn boundary_pending_json_null_survives_restart() {
+    use std::sync::Arc;
+    let mut graph = fixture::boundary_graph();
+    graph.name = "pending_null";
+    let mut side = fixture::boundary_graph().nodes.remove(1);
+    side.name = "receipt";
+    graph.nodes.push(side);
+    graph.links[1].value = Some(Arc::new(|_, _| Ok(json!(null))));
+    graph.links[2].target = "receipt";
+    graph.links[2].value = None;
+    graph.links[3].source = "receipt";
+    graph.links[3].value = None;
+    let input = json!(null);
+    let mut state = graph.checkpoint_at(&input, 1).unwrap();
+    let id = state.requests()[0].id.clone();
+    graph.resume_due(&input, &mut state, 101).unwrap();
+    graph
+        .complete_request(&input, &mut state, &id, json!({"proceed":true}))
+        .unwrap();
+    assert!(state.outcome().is_none());
+    let mut state = graph.restore(&state.snapshot().unwrap()).unwrap();
+    let receipt = state.requests()[0].id.clone();
+    graph
+        .complete_request(&input, &mut state, &receipt, json!({"proceed":true}))
+        .unwrap();
+    assert_eq!(state.outcome(), Some(&json!(null)));
+}

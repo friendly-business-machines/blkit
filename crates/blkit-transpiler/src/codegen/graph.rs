@@ -1,4 +1,5 @@
 use super::*;
+mod boundary;
 
 fn request_type(ty: &Type, program: &Program) -> String {
     match ty {
@@ -122,6 +123,10 @@ fn emit_source_graph(
                 PeerKind::Join { kind, split, .. } => format!(
                     "::blkit_core::compiled_graph::GraphNodeKind::Join {{ kind: {kind:?}, split: {split:?} }}"
                 ),
+                // A side end has no result evaluator and closes only its firing.
+                PeerKind::Terminal {
+                    kind: "BoundaryEnd",
+                } => "::blkit_core::compiled_graph::GraphNodeKind::End".into(),
                 PeerKind::Terminal { kind } => {
                     format!("::blkit_core::compiled_graph::GraphNodeKind::{kind}")
                 }
@@ -658,7 +663,7 @@ impl Scope {
         .unwrap();
     }
 
-    fn emit(self, out: &mut String) {
+    fn emit(self, out: &mut String, boundaries: &str) {
         let Self {
             variants,
             fields,
@@ -702,6 +707,7 @@ impl ::blkit_core::compiled_graph::GraphData for __BlData {{
     type Value = __BlValue;
     type Output<R> = __BlPort<R>;
     type Fields = __BlFields;
+    {boundaries}
     fn mark_reply(fields:&mut __BlFields,node:&::std::primitive::str,id: ::std::primitive::u64){{ {mark_reply} }}
     fn has_field(fields:&__BlFields,node:&::std::primitive::str,batch: ::std::primitive::bool)->::std::primitive::bool{{
         match (node,batch) {{ {has_field} _=>false }}
@@ -931,7 +937,7 @@ impl ::blkit_core::compiled_graph::Producer<__BlData> for __BlTask_{name} {{
             writeln!(scope.ends,"__BlValue::End_{name}(result)=>::serde_json::to_value(result).map_err(|e|e.to_string()),").unwrap();
         }
     }
-    scope.emit(out);
+    scope.emit(out, &boundary::metadata(program)?);
     out.push_str("#[allow(unused_variables,unused_parens)]\npub fn named_graph_definitions() -> Vec<::blkit_core::compiled_graph::CompiledGraph<__BlData>> { vec![\n");
     for process in program
         .processes

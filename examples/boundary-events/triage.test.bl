@@ -1,0 +1,26 @@
+namespace support;
+version "1";
+
+test handle_refusal {
+  process label;
+  use_mock "triage.mock.bl";
+  input { message: "refuse" }
+  expect business_error refused_label;
+  expect calls classify 1;
+}
+
+test handle_unknown {
+  process label;
+  use_mock "triage.mock.bl";
+  input { message: "unknown" }
+  expect business_error unavailable;
+  expect calls classify 1;
+}
+
+test stop_inference {
+  process label;
+  use_mock "triage.mock.bl";
+  input { message: "slow" }
+  expect business_error expired;
+  expect calls classify 1;
+}

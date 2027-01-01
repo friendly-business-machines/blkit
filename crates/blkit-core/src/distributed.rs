@@ -628,12 +628,13 @@ impl DistributedWorker {
                     let worker_id = self.id.clone();
                     let permits = self.permits.clone();
 
-                    tasks.spawn(async move {
-                        (
-                            id,
-                            execute_claimed(graph, instance, store, worker_id, permits).await,
-                        )
-                    });
+                    // PostgreSQL sets lease_until to the claim time plus
+                    // lease_ms. This worker has yet to renew the lease.
+                    let claimed_at = instance.lease_until.map(|until| until - self.lease_ms);
+                    let work = execute_claimed(graph, instance, store, worker_id, permits);
+                    tasks.spawn(crate::store::claim_clock(claimed_at, async move {
+                        (id, work.await)
+                    }));
                 }
                 if active.is_empty() {
                     return Ok(count);

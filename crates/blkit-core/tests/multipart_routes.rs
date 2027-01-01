@@ -1089,3 +1089,183 @@ async fn distributed_multipart_reply_notifies_and_resumes_after_atomic_commit() 
     );
     std::fs::remove_dir_all(root).unwrap();
 }
+
+#[cfg(feature = "attachment-local")]
+fn boundary_reply(job: &str, id: &str, multipart: bool) -> Request<Body> {
+    let path = format!("/instances/{job}/requests/{id}/response");
+    let answer = br#"{"proceed":true}"#;
+    if multipart {
+        multipart_request(
+            &path,
+            Body::from(multipart_body(&[
+                ("response", None, answer),
+                ("files", Some("reply.txt"), b"accepted"),
+            ])),
+        )
+    } else {
+        Request::post(path)
+            .header("content-type", "application/json")
+            .body(Body::from(&answer[..]))
+            .unwrap()
+    }
+}
+
+#[cfg(feature = "attachment-local")]
+#[tokio::test]
+async fn local_boundary_multipart_and_json_commit_order() {
+    use blkit_core::{
+        attachment_store::AttachmentStore, runtime::Instance, server::router_with_attachments,
+    };
+    use futures_util::StreamExt;
+    use serde_json::json;
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("local");
+    let store = LocalStore::open(&db).await.unwrap();
+    let objects = AttachmentStore::local(&db, None).await.unwrap();
+    let engine = Arc::new(
+        Engine::new(
+            Registry::new(vec![fixture::boundary_graph()]).unwrap(),
+            store.clone(),
+            1,
+        )
+        .unwrap(),
+    );
+    let app = router_with_attachments(engine, objects.clone());
+    let graph = fixture::boundary_graph();
+    let mut live = graph.checkpoint_at(&json!(null), 1000).unwrap();
+    let initial = live.snapshot().unwrap();
+    let id = &initial.requests()[0].id;
+    graph.resume_due(&json!(null), &mut live, 1150).unwrap();
+    let expired = live.snapshot().unwrap();
+    let mut unrelated = store.subscribe("other");
+    let mut files = 0;
+    for (job, early, multipart) in [
+        ("early", true, true),
+        ("late", false, true),
+        ("answer", true, false),
+        ("expired", false, false),
+    ] {
+        let mut instance = Instance::new(job, "test", "1", "boundary_test", json!(null));
+        instance.checkpoint = Some(initial.clone());
+        store.create(&instance).await.unwrap();
+        let mut change = store.subscribe(job);
+        if !early {
+            store.commit_checkpoint(job, &expired).await.unwrap();
+        }
+        let response = app
+            .clone()
+            .oneshot(boundary_reply(job, id, multipart))
+            .await
+            .unwrap();
+        if early {
+            assert_eq!(response.status(), StatusCode::ACCEPTED);
+            assert!(store.commit_checkpoint(job, &expired).await.is_err());
+            files += usize::from(multipart);
+        } else {
+            assert_eq!(response.status(), StatusCode::CONFLICT);
+        }
+        tokio::time::timeout(std::time::Duration::from_secs(3), change.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(30), unrelated.recv())
+                .await
+                .is_err()
+        );
+        assert!(store.requests(job).await.unwrap().is_empty());
+        assert_eq!(
+            store.attachments(job, Some(id)).await.unwrap().len(),
+            usize::from(early && multipart)
+        );
+        assert_eq!(objects.object_store().list(None).count().await, files);
+    }
+}
+
+#[cfg(all(feature = "attachment-local", feature = "remote-persistence"))]
+#[tokio::test]
+async fn boundary_remote_multipart_and_json_commit_order() {
+    use blkit_core::{
+        attachment_store::AttachmentStore, distributed::DistributedControl,
+        postgres_store::PostgresStore, runtime::Instance,
+        server::router_distributed_with_attachments,
+    };
+    use futures_util::StreamExt;
+    use serde_json::json;
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("local");
+    let node = blkit_test_containers::postgres().await;
+    let host = std::env::var("BLKIT_TESTCONTAINERS_HOST")
+        .unwrap_or(node.get_host().await.unwrap().to_string());
+    let url = format!(
+        "postgres://postgres:postgres@{host}:{}/postgres",
+        node.get_host_port_ipv4(5432).await.unwrap()
+    );
+    postgres_fixture::prepare_fresh_database_url(&url).await;
+    let store =
+        PostgresStore::connect_with_options(&url, 4, &postgres_fixture::plaintext_options())
+            .await
+            .unwrap();
+    store
+        .register_worker("live", &[("test", "1", "boundary_test")])
+        .await
+        .unwrap();
+    let objects = AttachmentStore::local(&db, None).await.unwrap();
+    let control = Arc::new(DistributedControl::new(store.clone()));
+    let app = router_distributed_with_attachments(control.clone(), objects.clone());
+    let graph = fixture::boundary_graph();
+    let mut live = graph.checkpoint_at(&json!(null), 1000).unwrap();
+    let initial = live.snapshot().unwrap();
+    let id = &initial.requests()[0].id;
+    graph.resume_due(&json!(null), &mut live, 1150).unwrap();
+    let expired = live.snapshot().unwrap();
+
+    let mut files = 0;
+    for (job, early, multipart) in [
+        ("early", true, true),
+        ("late", false, true),
+        ("answer", true, false),
+        ("expired", false, false),
+    ] {
+        let mut instance = Instance::new(job, "test", "1", "boundary_test", json!(null));
+        instance.checkpoint = Some(initial.clone());
+        store.create(&instance).await.unwrap();
+        let claim = store.claim("live", 1, 30000).await.unwrap().pop().unwrap();
+        let (_, mut change, _guard) = control.subscribe(job).await.unwrap();
+        if !early {
+            assert!(
+                store
+                    .commit_checkpoint(job, "live", claim.generation, &expired)
+                    .await
+                    .unwrap()
+            );
+        }
+        let response = app
+            .clone()
+            .oneshot(boundary_reply(job, id, multipart))
+            .await
+            .unwrap();
+        if early {
+            assert_eq!(response.status(), StatusCode::ACCEPTED);
+            assert!(
+                store
+                    .commit_checkpoint(job, "live", claim.generation, &expired)
+                    .await
+                    .is_err()
+            );
+            files += usize::from(multipart);
+        } else {
+            assert_eq!(response.status(), StatusCode::CONFLICT);
+        }
+        tokio::time::timeout(std::time::Duration::from_secs(3), change.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(store.requests(job).await.unwrap().is_empty());
+        assert_eq!(
+            store.attachments(job, Some(id)).await.unwrap().len(),
+            usize::from(early && multipart)
+        );
+        assert_eq!(objects.object_store().list(None).count().await, files);
+    }
+}

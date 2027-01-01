@@ -144,6 +144,134 @@ mod offline {
         assert!(!item.error.unwrap().contains("private"));
     }
 
+    #[tokio::test]
+    async fn boundary_preserves_closed_http_reservation_on_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = LocalStore::open(&dir.path().join("first")).await.unwrap();
+        let mut delayed = response(200, r#""late""#);
+        delayed["delay_ms"] = json!(60000);
+        let mock = instance_script(vec![delayed]);
+        let make =
+            |db: &LocalStore| engine(fixture::interrupt_call(can_resume()), db, mock.clone());
+        let first = make(&db);
+        let id = first
+            .start("shipping", "1", "interrupt_call", json!({"id":"0800"}))
+            .await
+            .unwrap();
+        let mut saved = wait(&db, &id, |i| {
+            matches!(i.status.as_str(), "failed" | "completed")
+        })
+        .await;
+        assert_eq!(
+            saved.result.take(),
+            Some(json!("expired")),
+            "{:?}",
+            saved.error
+        );
+        let checkpoint = serde_json::to_value(&saved.checkpoint).unwrap();
+        assert!(
+            checkpoint["boundaries"]["closed"][0]["role"]["Http"]["Active"]["operation"]
+                .is_string()
+        );
+        assert!(checkpoint.get("generated").is_none());
+        assert_eq!(mock.invocations(&id).len(), 1);
+        saved.status = "running".into();
+        let restored = LocalStore::open(&dir.path().join("second")).await.unwrap();
+        restored.create(&saved).await.unwrap();
+        let second = make(&restored);
+        second.recover().await.unwrap();
+        let item = wait(&restored, &id, |i| i.status == "completed").await;
+        assert_eq!(item.result, Some(json!("expired")));
+        assert_eq!(mock.invocations(&id).len(), 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn boundary_reply_wins_while_publishing_a_successful_post() {
+        let (_dir, db) = store().await;
+        let mock = instance_script(vec![response(200, r#""priced""#)]);
+        let mut g = graph();
+        g.name = "watch_quote";
+        g.nodes.push(fixture::boundary_graph().nodes.remove(1));
+        g.nodes.push(GraphNode {
+            name: "fork",
+            kind: GraphNodeKind::Split("and"),
+        });
+        g.nodes.push(GraphNode {
+            name: "join",
+            kind: GraphNodeKind::Join {
+                split: "fork",
+                kind: "and",
+            },
+        });
+        let link = |source, target, label, value| GraphLink {
+            source,
+            target,
+            label,
+            value,
+            condition: None,
+            fallback: false,
+        };
+        let api = Engine::new(
+            Registry::new(Vec::<blkit_core::compiled_graph::Executable>::new()).unwrap(),
+            db.clone(),
+            1,
+        )
+        .unwrap();
+        let metadata = db.clone();
+        // Deliver the accepted answer after evaluating the condition, just
+        // before the worker can commit the proposed replacement checkpoint.
+        let answer = Arc::new(
+            move |_: &Value, _: &std::collections::HashMap<String, Value>| {
+                tokio::task::block_in_place(|| {
+                    tokio::runtime::Handle::current().block_on(async {
+                        let request = metadata.requests("race").await.unwrap()[0].id.clone();
+                        api.respond("race", &request, json!({"proceed":true}))
+                            .await
+                            .unwrap();
+                    })
+                });
+                Ok(json!("expired"))
+            },
+        );
+        g.links = vec![
+            link("start", "fork", None, None),
+            link("fork", "ask", Some("answer"), None),
+            link("fork", "quote", Some("price"), None),
+            link(
+                "ask",
+                "join",
+                None,
+                Some(Arc::new(|_, v| Ok(v["ask"].clone()))),
+            ),
+            link("ask", "join", None, Some(answer)),
+            link(
+                "quote",
+                "join",
+                None,
+                Some(Arc::new(|_, v| Ok(v["quote"].clone()))),
+            ),
+            link(
+                "join",
+                "done",
+                None,
+                Some(Arc::new(|_, v| Ok(v["join"].clone()))),
+            ),
+        ];
+        let mut job = Instance::new("race", "shipping", "1", "watch_quote", json!({"id":"0800"}));
+        job.checkpoint = Some(g.checkpoint(&job.input).unwrap().snapshot().unwrap());
+        db.create(&job).await.unwrap();
+        let worker = engine(g, &db, mock.clone());
+        worker.recover().await.unwrap();
+        let saved = wait(&db, "race", terminal).await;
+        assert_eq!(
+            saved.result,
+            Some(json!({"answer":{"proceed":true},"price":"priced"})),
+            "{:?}",
+            saved.error
+        );
+        assert_eq!(mock.invocations("race").len(), 1);
+    }
+
     fn can_resume() -> GraphDefinition<Fixture> {
         let mut graph = graph();
         graph.retry = Some(policy());

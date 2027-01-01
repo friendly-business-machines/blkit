@@ -333,6 +333,7 @@ impl Project {
                     merged.http_services.extend(parsed.http_services);
                     merged.ai_services.extend(parsed.ai_services);
                     merged.peer_nodes.extend(parsed.peer_nodes);
+                    merged.boundaries.extend(parsed.boundaries);
                     merged.processes.extend(parsed.processes);
                 }
             }
@@ -1084,4 +1085,27 @@ pub(crate) fn discover(
         }
     }
     Ok(())
+}
+
+#[test]
+fn discovers_inference_reached_only_via_a_boundary() {
+    let project = Project::load(
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../examples/boundary-events")
+            .as_path(),
+    )
+    .unwrap();
+    let programs = project.programs().unwrap();
+    assert!(project.services(&programs).ai);
+    let mut ordinary = programs;
+    for process in ordinary.iter_mut().flat_map(|p| &mut p.processes) {
+        if let Some(graph) = &mut process.source_graph {
+            graph.flows = std::mem::take(&mut graph.flows)
+                .into_iter()
+                .enumerate()
+                .filter_map(|(index, flow)| (!graph.events.contains_key(&index)).then_some(flow))
+                .collect();
+        }
+    }
+    assert!(!project.services(&ordinary).ai);
 }

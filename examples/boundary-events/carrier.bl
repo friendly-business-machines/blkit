@@ -1,0 +1,55 @@
+namespace shipping;
+version "1";
+
+http_service carrier { auth bearer; }
+start_event parcel { output postcode: String; }
+http_request quote {
+  input postcode: String;
+  method POST;
+  service carrier;
+  path "/quotes";
+  body { destination: postcode }
+  timeout "5s";
+  idempotency provider;
+  retry max_retries 1 retry_for "5s" retry_delay "50ms" backoff exponential;
+  output rate: Number;
+}
+end_event quoted { input rate: Number; }
+error_event unsupported {}
+error_event unavailable {}
+error_event reconcile {}
+error_event expired {}
+
+boundary_error rejected {
+  attached_to quote;
+  when outcome == "http_failure" and reason == "http_status" and coalesce(status, 0) == 422;
+}
+boundary_error unconfirmed {
+  attached_to quote;
+  when outcome == "uncertain";
+}
+boundary_error other { attached_to quote; }
+boundary_timer limit {
+  attached_to quote;
+  duration "1s";
+  interrupting true;
+}
+
+process send {
+  flow parcel -> quote;
+  bind parcel.postcode -> quote.postcode;
+  flow quote -> quoted;
+  bind quote.rate -> quoted.rate;
+  flow quote.rejected -> unsupported;
+  flow quote.unconfirmed -> reconcile;
+  flow quote.other -> unavailable;
+  flow quote.limit -> expired;
+}
+
+process strict_send {
+  flow parcel -> quote;
+  bind parcel.postcode -> quote.postcode;
+  flow quote -> quoted;
+  bind quote.rate -> quoted.rate;
+  flow quote.rejected -> unsupported;
+}

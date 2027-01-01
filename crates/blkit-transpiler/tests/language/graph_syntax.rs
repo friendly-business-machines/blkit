@@ -672,3 +672,89 @@ fn ai_invalid_contracts_have_locations() {
         assert!(error.span.is_some(), "{after}: {error}");
     }
 }
+
+#[test]
+fn boundary_declarations_and_qualified_flow_sources() {
+    let source = r#"namespace events; version "1";
+        boundary_condition early { attached_to ask; interrupting true; when start.stop; }
+        boundary_timer late { duration "1m"; attached_to ask; interrupting false; }
+        boundary_timer late { attached_to wait; interrupting true; duration "2m"; }
+        boundary_error failed { attached_to call; when reason == "rejected"; }
+        boundary_end notified {}
+        process run {
+            flow ask.early -> done;
+            flow ask.late -> notified;
+            flow wait.late -> done;
+            flow call.failed -> done;
+        }"#;
+    let program = parse(source).unwrap();
+    let graph = program.processes[0].source_graph.as_ref().unwrap();
+    assert_eq!(graph.flows[0], ("ask".into(), "done".into()));
+    assert_eq!(graph.flows.len(), 4);
+    for invalid in [
+        "ask.",
+        ".early",
+        "ask.early.more",
+        "ask .early",
+        "ask. early",
+    ] {
+        assert!(
+            parse(&source.replace("ask.early", invalid)).is_err(),
+            "{invalid}"
+        );
+    }
+    for invalid in ["when true", "else", "as first", "on error"] {
+        assert!(
+            parse(&source.replace(
+                "ask.early -> done;",
+                &format!("ask.early -> done {invalid};")
+            ))
+            .is_err()
+        );
+    }
+}
+
+#[test]
+fn boundary_project_resolution_is_independent_of_file_order() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut project = blkit::project::Project {
+        root: dir.path().into(),
+        name: "demo".into(),
+        build_target: "library".into(),
+        persistence: None,
+        sources: vec![],
+        dependencies: Default::default(),
+    };
+    for (i, body) in [
+        r#"start_event start { output stop: Bool; }
+           pause_for first { duration "2s"; }
+           pause_for second { duration "2s"; }
+           cancel_event done {}
+           process run { flow start -> first; flow first -> second; flow second -> done;
+               flow first.skip -> done; flow second.skip -> done; }"#,
+        "boundary_condition skip { attached_to first; interrupting true; when start.stop; }",
+        r#"boundary_timer skip { attached_to second; interrupting true; duration "1s"; }"#,
+    ]
+    .iter()
+    .enumerate()
+    {
+        let path = dir.path().join(format!("{i}.bl"));
+        std::fs::write(&path, format!("namespace events; version \"1\"; {body}")).unwrap();
+        project.sources.push(path);
+    }
+    assert_eq!(project.programs().unwrap().len(), 1);
+    project.sources.reverse();
+    assert_eq!(project.programs().unwrap().len(), 1);
+    project.sources.push(project.sources[0].clone());
+    assert!(project.programs().is_err());
+}
+
+#[test]
+fn boundary_reference_examples() {
+    for source in [
+        include_str!("../../../../examples/boundary.bl"),
+        include_str!("../../../../examples/boundary-events/concurrent.bl"),
+    ] {
+        validate(&parse(source).unwrap()).unwrap();
+    }
+}

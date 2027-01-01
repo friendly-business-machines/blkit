@@ -760,6 +760,43 @@ A process can use `repeat_pre echo while echo.result < 3 initial 0 max_iteration
 
 **Breaking syntax change:** legacy `task`, `decision`, `node =`, and `link` declarations are rejected. Use named `decision_task` peers, braced processes, typed bindings, and explicit flows. Distributed API and worker binaries are described below.
 
+### Attached events
+
+Declare an event beside its host in the same namespace and version.
+A process enables it with one `flow activity.event -> target;` and keeps
+the ordinary flow for success. In a value expression, `activity.port`
+still reads a port. An event name must be distinct from its host's ports.
+The same name can be used on another host.
+
+In [the approval example](../examples/boundary.bl), `start.skip` can bypass
+the request before anyone sees it. Otherwise the reminder fires once after
+one second and ends at `boundary_end notified {}`. The request remains open.
+
+- Attach `boundary_condition` or `boundary_timer` to a `decision_task`,
+  `input_request`, `pause_for`, `pause_until`, `subprocess`, `http_request`
+  or `ai_task`. Each needs `attached_to` and an explicit `interrupting` mode.
+  The subscription spans one visit, including all iterations or batch items.
+- A condition requires a Boolean `when` without clock reads. A concurrent
+  AND or OR sibling can supply a value within that split visit. Missing
+  outputs leave the predicate pending. A published nullable value counts
+  as available. A first true result fires, then a false result rearms it.
+  This visibility applies only to the predicate.
+- A timer takes a positive quoted duration in `ms`, `s`, `m` or `h`. Its
+  due time survives restart. A committed answer wins over a later interrupt.
+  Interruption removes the open request and invalidates late replies.
+- With `interrupting true`, the replacement inherits the branch's join
+  obligations. It cannot read the interrupted result. With `interrupting false`,
+  the additional path has its own joins and must finish at a `boundary_end`.
+  Normal process completion waits for all such paths.
+- A `boundary_error` always interrupts an HTTP, AI or subprocess call.
+  Optional Boolean filters read `outcome` and `reason` as strings and,
+  for HTTP or AI, `status` as `Number?`. The first matching qualified
+  flow wins. Place one optional unfiltered fallback last. Existing error
+  `on` routes remain valid on hosts without selected error events.
+  Child cancellation and termination keep their own routes. Errors are
+  considered after provider retries. Interruption cannot undo a submission
+  or authorize replay of an uncertain operation.
+
 ## Run the development server
 
 The development harness builds [`tools/dev-harness/examples/graph.bl`](../tools/dev-harness/examples/graph.bl) into the binary automatically; it never parses `.bl` per request. Start the server with:
@@ -1194,3 +1231,29 @@ In this devcontainer, the host Podman loopback is **not** reachable from inside 
 To drain a worker, identify its ID in `workers` (standalone generated workers log `worker_id` on `worker ready`), then execute `UPDATE workers SET draining=TRUE WHERE id='<id>';` in PostgreSQL. It stops claiming, renews existing leases until each attempt finishes or releases for retry, then unregisters and exits. Keep another rebuilt compatible worker with the **same exact namespace/version/process** for old business-version backlog; new business-version workers do not take it.
 
 Generated API listeners bind to loopback by default. The API has **no built-in authentication or TLS**: for remote clients, put it behind an operator-managed authenticated TLS ingress; do not expose the listener or PostgreSQL port directly. Checkpoints prevent replay of committed tasks, but interrupted or uncommitted tasks and their external side effects are **at least once**. Make side-effecting tasks idempotent; lease fencing prevents stale database writes, not external effects.
+
+## Step a boundary timer from Rust
+
+Use [boundary.bl](../examples/boundary.bl) to generate the definitions.
+`checkpoint_at`, `step_at` and `resume_due` take Unix milliseconds.
+Use `step_at` for a runnable task under a controlled clock. An eligible
+timer can replace the task before it runs. With a real clock, `step`
+checks again before accepting the result. Save the checkpoint
+before dispatch and after each successful transition. A pending timer
+can coexist with an unanswered request. The following example advances
+one second without sleeping.
+
+```rust
+let graph = named_graph_definitions().remove(0);
+let input = serde_json::json!({"skip": false});
+let source = (graph.decode_input)(input.clone())?;
+let state = graph.checkpoint_at(&input, 1000)?;
+let request = state.requests()[0].id.clone();
+assert_eq!(graph.waiting_until(&state), Some(2000));
+let mut state = graph.restore(&state.snapshot()?)?;
+graph.resume_due(&source, &mut state, 2000)?;
+assert_eq!(graph.waiting_until(&state), None);
+assert_eq!(state.requests()[0].id, request);
+graph.complete_request(&source, &mut state, &request, serde_json::json!({"approved": true}))?;
+assert_eq!(graph.run(&input, &mut state)?, true);
+```

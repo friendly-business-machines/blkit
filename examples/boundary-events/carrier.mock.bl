@@ -1,0 +1,21 @@
+namespace shipping;
+version "1";
+
+mock quote {
+  when { postcode: "0800" }
+  respond { status: 422, body: {} }
+}
+mock quote {
+  when { postcode: "slow" }
+  delay "3s";
+  respond { status: 200, body: 12 }
+}
+mock quote {
+  when { postcode: "retry" }
+  respond { status: 503, body: {} }
+  respond { status: 422, body: {} }
+}
+mock quote {
+  when { postcode: "denied" }
+  respond { status: 403, body: {} }
+}

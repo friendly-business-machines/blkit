@@ -1174,3 +1174,131 @@ fn ai_shared_record_expansion_is_bounded_before_codegen() {
     let error = validate(&parsed).unwrap_err();
     assert!(error.contains("schema"), "{error}");
 }
+
+#[test]
+fn boundary_selection_and_hosts() {
+    let source = SIMPLE
+        .replace(
+            "process route",
+            r#"
+        boundary_timer overdue { attached_to echo; duration "1s"; interrupting false; }
+        boundary_end noted {}
+        process other { flow start -> echo; flow echo -> done;
+            bind start.amount -> echo.amount; bind echo.result -> done.result; }
+        process route"#,
+        )
+        .replace(
+            "flow echo -> done;\n  bind",
+            "flow echo -> done; flow echo.overdue -> noted;\n  bind",
+        );
+    validate(&parse(&source).unwrap()).unwrap();
+    for (from, to) in [
+        ("echo.overdue", "overdue"),
+        ("echo.overdue", "start.overdue"),
+        ("echo.overdue", "echo.result"),
+        ("attached_to echo", "attached_to start"),
+        ("attached_to echo", "attached_to done"),
+        ("1s", "0s"),
+        ("overdue", "result"),
+        ("interrupting false;", ""),
+        (
+            "interrupting false;",
+            "interrupting false; interrupting false;",
+        ),
+        (
+            "echo.overdue -> noted;",
+            "echo.overdue -> noted; flow echo.overdue -> done;",
+        ),
+        ("duration", "when true; duration"),
+    ] {
+        assert!(transpile(&source.replace(from, to)).is_err(), "{to}");
+    }
+}
+
+#[test]
+fn boundary_error_order_and_filter_environment() {
+    let source = include_str!("../../../../examples/subprocess.bl")
+        .replace(
+            "process parent",
+            r#"
+            boundary_error named { attached_to called; when reason == "failed"; }
+            boundary_error other { attached_to called; }
+            process parent"#,
+        )
+        .replace(
+            "flow called -> recover_error on error;",
+            "flow called.named -> recover_error; flow called.other -> recover_error;",
+        );
+    validate(&parse(&source).unwrap()).unwrap();
+    for (from, to) in [
+        (
+            "named -> recover_error; flow called.other",
+            "other -> recover_error; flow called.named",
+        ),
+        ("when reason == \"failed\";", ""),
+        ("reason", "status"),
+        (
+            "called.other -> recover_error",
+            "called -> recover_error on error",
+        ),
+        ("when reason", "interrupting false; when reason"),
+    ] {
+        assert!(transpile(&source.replace(from, to)).is_err(), "{to}");
+    }
+}
+
+#[test]
+fn boundary_predicate_and_handler_availability() {
+    let source = SIMPLE
+        .replace(
+            "process route",
+            r#"
+        boundary_condition skip { attached_to echo; when start.amount > 2; interrupting true; }
+        end_event skipped { input result: Number; }
+        process route"#,
+        )
+        .replace(
+            "flow echo -> done;",
+            "flow echo -> done; flow echo.skip -> skipped; bind start.amount -> skipped.result;",
+        );
+    validate(&parse(&source).unwrap()).unwrap();
+    for (from, to) in [
+        ("start.amount > 2", "echo.result > 2"),
+        ("start.amount > 2", "start.amount"),
+        ("start.amount -> skipped", "echo.result -> skipped"),
+        ("interrupting true", "interrupting false"),
+        ("echo.skip -> skipped", "echo.skip -> echo"),
+        (
+            "flow echo.skip -> skipped; bind start.amount -> skipped.result;",
+            "flow echo.skip -> done;",
+        ),
+    ] {
+        assert!(transpile(&source.replace(from, to)).is_err(), "{to}");
+    }
+}
+
+#[test]
+fn boundary_sibling_visibility_is_limited_to_the_predicate() {
+    let src = include_str!("../../../../tools/dev-harness/examples/graph.bl")
+        .replace("process parallel", r#"
+            boundary_condition priced { attached_to left; when right.result > 0; interrupting true; }
+            process parallel"#)
+        .replace("flow left -> both;", "flow left -> both; flow left.priced -> fallback; flow fallback -> both; bind start.total -> fallback.total; bind fallback.result -> both.left;");
+    validate(&parse(&src).unwrap()).unwrap();
+    for (from, to) in [
+        ("right.result > 0", "review_order.result == Decision.review"),
+        ("right.result > 0", "both.result.left > 0"),
+        ("right.result > 0", "now() == now()"),
+        (
+            "start.total -> fallback.total",
+            "right.result -> fallback.total",
+        ),
+        (
+            "fallback.result -> both.left",
+            "fallback.result -> both.right",
+        ),
+        ("flow fallback -> both;", "flow fallback -> pair_done;"),
+    ] {
+        assert!(transpile(&src.replacen(from, to, 1)).is_err(), "{to}");
+    }
+}

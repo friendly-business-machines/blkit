@@ -1,0 +1,34 @@
+namespace support;
+version "1";
+
+ai_service triage {}
+start_event opened { output message: String; }
+input_request review { prompt "Label"; output topic: String; }
+ai_task classify {
+  service triage;
+  input message: String;
+  prompt "Classify the message by topic. Return a short label.";
+  output topic: String;
+}
+boundary_condition automatic { attached_to review; when opened.message != ""; interrupting true; }
+boundary_error refused { attached_to classify; when outcome == "ai_refusal"; }
+boundary_error other { attached_to classify; }
+boundary_timer limit { attached_to classify; duration "1s"; interrupting true; }
+end_event labelled { input label: String; }
+end_event manual { input label: String; }
+error_event refused_label {}
+error_event unavailable {}
+error_event expired {}
+
+process label {
+  flow opened -> review;
+  flow review -> manual;
+  bind review.topic -> manual.label;
+  flow review.automatic -> classify;
+  bind opened.message -> classify.message;
+  flow classify -> labelled;
+  bind classify.topic -> labelled.label;
+  flow classify.refused -> refused_label;
+  flow classify.other -> unavailable;
+  flow classify.limit -> expired;
+}

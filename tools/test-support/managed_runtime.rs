@@ -89,6 +89,8 @@ pub async fn assert_sessions(admin_url: &str, roles: &[&str]) {
 
 #[allow(dead_code)]
 pub fn assert_child_configuration(child: &std::process::Child, roles: &[&str]) {
+    #[cfg(not(target_os = "linux"))]
+    let _ = (child, roles);
     #[cfg(target_os = "linux")]
     {
         let args = std::fs::read(format!("/proc/{}/cmdline", child.id())).unwrap();

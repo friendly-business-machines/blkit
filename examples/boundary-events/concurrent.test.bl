@@ -1,0 +1,15 @@
+namespace offers;
+version "1";
+
+test concurrent_price {
+  process quote;
+  input { amount: 9 }
+  expect completed { left: 10, right: 9 };
+}
+
+test keep_request {
+  process quote;
+  input { amount: 0 }
+  reply approval { amount: 11 }
+  expect completed { left: 11, right: 0 };
+}

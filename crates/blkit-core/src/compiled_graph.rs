@@ -6,8 +6,11 @@ use std::{
 use crate::compiled_scope::Definitions;
 pub use crate::compiled_scope::{Executable, IntoExecutables};
 pub(crate) mod ai;
+mod boundary;
 pub(crate) mod http;
 mod recovery;
+use boundary::Events;
+pub use boundary::{Boundary, Condition, Trigger};
 mod work;
 use crate::evaluation::{AsyncEvaluate, Cancel, Evaluate};
 use crate::temporal::{Calendar, CalendarEntry, DTDuration, Date, DateTime, Time, YMDuration};
@@ -48,6 +51,12 @@ pub trait GraphData: Send + Sync + 'static {
     type Output<R>: Into<Self::Value> + Send + Sync;
     type Fields: Default + Clone + Send + Sync + Serialize + serde::de::DeserializeOwned;
 
+    fn boundaries(_process: &str) -> &'static [Boundary<Self>]
+    where
+        Self: Sized,
+    {
+        &[]
+    }
     fn restore_fields(
         fields: &mut Self::Fields,
         valid: &dyn Fn(&str, bool) -> bool,
@@ -678,6 +687,7 @@ enum Role<V> {
     NewChild { entered_at_ms: i64 },
     RunningChild { entered_at_ms: i64 },
     Timer,
+    BoundaryEntry { link: usize },
     Continuation,
 }
 
@@ -798,6 +808,10 @@ pub(crate) struct ChildActivation<V, F> {
 pub struct Checkpoint<V, F> {
     #[serde(default)]
     version: u8,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    boundaries: Option<Events<V, F>>,
+    #[serde(skip)]
+    clock: Option<i64>,
     #[serde(skip)]
     execution: std::sync::Arc<()>,
     #[serde(default)]
@@ -838,6 +852,8 @@ impl<V, F: Default> Default for Checkpoint<V, F> {
     fn default() -> Self {
         Self {
             version: 4,
+            boundaries: None,
+            clock: None,
             execution: Default::default(),
             owner: Vec::new(),
             identity: None,
@@ -870,10 +886,26 @@ impl<V: Serialize, F: Serialize> Checkpoint<V, F> {
 }
 
 impl<V, F> Checkpoint<V, F> {
+    fn now(&self) -> i64 {
+        self.clock.unwrap_or_else(crate::store::now_ms)
+    }
+    fn next_wake(&self) -> Option<i64> {
+        self.waiting
+            .iter()
+            .map(|w| w.at_ms)
+            .chain(self.boundaries.as_ref().and_then(Events::wake))
+            .min()
+    }
+    fn close(&mut self, id: u64) {
+        if let Some(events) = &mut self.boundaries {
+            events.close(id);
+        }
+    }
+
     #[cfg(all(feature = "worker", feature = "local-persistence"))]
     pub(crate) fn initial_wait(&self) -> Option<i64> {
         if self.ready.is_empty() && self.pending.is_empty() {
-            self.waiting.iter().map(|w| w.at_ms).min()
+            self.next_wake()
         } else {
             None
         }
@@ -894,6 +926,15 @@ impl<V, F> Checkpoint<V, F> {
     }
 
     pub(crate) fn finish(&mut self, status: Result<V, GraphTerminal>) {
+        if let Some(events) = &mut self.boundaries {
+            if !events.sides.is_empty()
+                && let Ok(value) = status
+            {
+                events.hold(value);
+                return;
+            }
+            events.clear();
+        }
         self.finish = Some(status);
         self.ready.clear();
         self.waiting.clear();
@@ -950,7 +991,10 @@ impl<V, F> Checkpoint<V, F> {
     }
 
     pub fn ensure_supported(&self) -> Result<(), String> {
-        if self.version != 4 {
+        if !matches!(
+            (self.version, self.boundaries.is_some()),
+            (4, false) | (5, true)
+        ) {
             return Err(format!("unsupported checkpoint version: {}", self.version));
         }
         for child in self.children.values() {
@@ -967,6 +1011,9 @@ impl<D: GraphData> GraphDefinition<D> {
 
     fn check_identity<V, F>(&self, state: &Checkpoint<V, F>) -> Result<(), String> {
         state.ensure_supported()?;
+        if self.events().is_empty() != state.boundaries.is_none() {
+            return Err("incompatible boundary checkpoint".into());
+        }
         if !matches!(&state.identity, Some((namespace, version, name))
             if namespace == self.namespace && version == self.version && name == self.name)
         {
@@ -1034,10 +1081,31 @@ impl<D: GraphData> GraphDefinition<D> {
         self.begin(&(self.decode_input)(input.clone())?)
     }
 
+    fn validate_time(now: i64) -> Result<(), String> {
+        if now <= 0 {
+            return Err("graph time must be positive Unix milliseconds".into());
+        }
+        Ok(())
+    }
+
+    /// Start with an explicit entry time in Unix milliseconds.
+    ///
+    /// # Errors
+    /// Rejects non-positive times, invalid inputs and failed entry transitions.
+    pub fn checkpoint_at(&self, input: &Value, now: i64) -> Result<LiveState<D>, String> {
+        Self::validate_time(now)?;
+        self.begin_at(&(self.decode_input)(input.clone())?, now)
+    }
     pub(crate) fn begin(&self, input: &D::Value) -> Result<LiveState<D>, String> {
+        self.begin_at(input, crate::store::now_ms())
+    }
+    fn begin_at(&self, input: &D::Value, now: i64) -> Result<LiveState<D>, String> {
         let mut state = Live {
             inner: Checkpoint {
                 identity: Some(self.identity()),
+                version: if self.events().is_empty() { 4 } else { 5 },
+                boundaries: (!self.events().is_empty()).then(Events::new),
+                clock: Some(now),
                 ..Default::default()
             },
         };
@@ -1054,6 +1122,7 @@ impl<D: GraphData> GraphDefinition<D> {
             D::Fields::default(),
             &mut 64,
         )?;
+        state.inner.clock = None;
         Ok(state)
     }
 
@@ -1192,6 +1261,18 @@ impl<D: GraphData> GraphDefinition<D> {
                 deferred.push(token);
                 continue;
             }
+            if let Role::BoundaryEntry { link } = token.role {
+                let edge = self.links.get(link).ok_or("unknown pending boundary")?;
+                self.enter(
+                    input,
+                    &mut next,
+                    edge,
+                    token.path,
+                    token.values,
+                    &mut budget,
+                )?;
+                continue;
+            }
             self.advance_with_budget(
                 input,
                 &mut next,
@@ -1305,20 +1386,27 @@ impl<D: GraphData> GraphDefinition<D> {
     }
 
     pub fn waiting_until(&self, state: &LiveState<D>) -> Option<i64> {
-        state.inner.waiting.iter().map(|wait| wait.at_ms).min()
+        state.next_wake()
     }
 
+    /// Advance eligible timers and pauses at a positive Unix millisecond instant.
+    ///
+    /// # Errors
+    /// Rejects non-positive times, incompatible checkpoints and failed transitions.
     pub fn resume_due(
         &self,
         input: &D::Value,
         state: &mut LiveState<D>,
         at_ms: i64,
     ) -> Result<(), String> {
+        Self::validate_time(at_ms)?;
         self.check_identity(state)?;
         if state.finish.is_some() {
             return Ok(());
         }
         let mut next = state.fork();
+        next.inner.clock = Some(at_ms);
+        self.fire_due(input, &mut next, at_ms)?;
         let mut future = Vec::new();
         let waiting = std::mem::take(&mut next.inner.waiting);
         for wait in waiting {
@@ -1327,6 +1415,7 @@ impl<D: GraphData> GraphDefinition<D> {
                 break;
             }
             if wait.at_ms <= at_ms {
+                next.inner.close(wait.token.id);
                 self.advance(
                     input,
                     &mut next,
@@ -1341,6 +1430,7 @@ impl<D: GraphData> GraphDefinition<D> {
         if next.finish.is_none() {
             next.inner.waiting.extend(future);
         }
+        next.inner.clock = None;
         *state = next;
         Ok(())
     }
@@ -1373,16 +1463,24 @@ impl<D: GraphData> GraphDefinition<D> {
         let mut token = next.inner.ready.remove(index);
         next.inner.children.remove(&id);
         D::clear(&mut token.values, &token.node);
+        next.inner.close(id);
         let outcome = match &terminal {
             GraphTerminal::Error(_) => "error",
             GraphTerminal::Cancel(_) => "cancel",
             GraphTerminal::Terminate(_) => "terminate",
         };
-        if let Some(link) = self
-            .links
-            .iter()
-            .find(|link| link.source == token.node && link.label == Some(outcome))
-        {
+        let selected = match &terminal {
+            GraphTerminal::Error(reason)
+                if !matches!(reason.as_str(), "timeout" | "task-iteration-limit") =>
+            {
+                self.error_link(&token.node, outcome, reason, None)?
+            }
+            _ => self
+                .links
+                .iter()
+                .find(|link| link.source == token.node && link.label == Some(outcome)),
+        };
+        if let Some(link) = selected {
             self.enter(input, &mut next, link, token.path, token.values, &mut 64)?;
         } else {
             next.inner.finish(Err(terminal));
@@ -1481,7 +1579,16 @@ impl<D: GraphData> GraphDefinition<D> {
         id: u64,
         value: D::Output<R>,
     ) -> Result<(), String> {
-        let mut value = value.into();
+        self.complete_value(input, state, id, value.into())
+    }
+
+    fn complete_value(
+        &self,
+        input: &D::Value,
+        state: &mut LiveState<D>,
+        id: u64,
+        mut value: D::Value,
+    ) -> Result<(), String> {
         // Each transition copies the checkpoint. Consider atomic store updates if copies become costly.
         self.check_identity(state)?;
         let mut next = state.fork();
@@ -1534,6 +1641,8 @@ impl<D: GraphData> GraphDefinition<D> {
                 .into();
                 D::put(&mut next.inner.completed, &batch.node, output.clone())?;
                 let mut values = batch.values;
+                next.inner.close(batch_id);
+                self.publish(input, &mut next, &batch.node, &batch.path, &output)?;
                 D::put(&mut values, &batch.node, output)?;
                 self.advance(input, &mut next, &batch.node, batch.path, values)?;
             } else {
@@ -1563,7 +1672,19 @@ impl<D: GraphData> GraphDefinition<D> {
             return Ok(());
         }
         D::put(&mut token.values, &token.node, value.clone())?;
+        // The reply owns its own request. Other hosts must see their due
+        // timers before this reply can publish a new condition value.
+        if matches!(token.role, Role::Request) && next.boundaries.is_some() {
+            next.inner.close(id);
+            let now = next.now();
+            self.fire_due(input, &mut next, now)?;
+        }
+        self.publish(input, &mut next, &token.node, &token.path, &value)?;
         D::put(&mut next.inner.completed, &token.node, value)?;
+        if next.finish.is_some() {
+            *state = next;
+            return Ok(());
+        }
         if matches!(token.role, Role::Request) {
             D::mark_reply(&mut token.values, &token.node, id);
             D::mark_reply(&mut next.inner.completed, &token.node, id);
@@ -1586,18 +1707,24 @@ impl<D: GraphData> GraphDefinition<D> {
                 .ok_or("task iteration count overflow")?;
             let repeat = (policy.condition)(input, &token.values)?;
             if repeat {
-                if Self::loop_bound_reached(policy, &token, crate::store::now_ms()) {
+                if Self::loop_bound_reached(policy, &token, next.now()) {
                     next.inner
                         .finish(Err(GraphTerminal::Error("task-iteration-limit".into())));
                 } else {
-                    token.id = next.inner.next_activation_id;
+                    let new_id = next.next_activation_id;
+                    if let Some(events) = &mut next.inner.boundaries {
+                        events.repeat(token.id, new_id);
+                    }
+                    token.id = new_id;
                     next.inner.next_activation_id += 1;
                     next.inner.ready.push(token);
                 }
             } else {
+                next.inner.close(id);
                 self.advance(input, &mut next, &token.node, token.path, token.values)?;
             }
         } else {
+            next.inner.close(id);
             self.advance(input, &mut next, &token.node, token.path, token.values)?;
         }
         *state = next;
@@ -1624,6 +1751,9 @@ impl<D: GraphData> GraphDefinition<D> {
         values: D::Fields,
         budget: &mut usize,
     ) -> Result<(), String> {
+        if state.finish.is_some() {
+            return Ok(());
+        }
         *budget -= 1;
         let kind = &self
             .nodes
@@ -1635,8 +1765,9 @@ impl<D: GraphData> GraphDefinition<D> {
             .links
             .iter()
             .enumerate()
-            .filter(|(_, link)| {
-                link.source == source
+            .filter(|(index, link)| {
+                self.boundary(*index).is_none()
+                    && link.source == source
                     && (!matches!(
                         kind,
                         GraphNodeKind::Subprocess { .. }
@@ -1707,6 +1838,9 @@ impl<D: GraphData> GraphDefinition<D> {
         values: D::Fields,
         budget: &mut usize,
     ) -> Result<(), String> {
+        if state.finish.is_some() || self.arm(input, state, link.target, &path, &values, budget)? {
+            return Ok(());
+        }
         let origin = (link.source, link.target);
         // Automatic nodes can yield to the scheduler after a long chain.
         // Keep their incoming link so recovery can check the continuation.
@@ -1730,7 +1864,7 @@ impl<D: GraphData> GraphDefinition<D> {
                     state,
                     origin,
                     Role::NewChild {
-                        entered_at_ms: crate::store::now_ms(),
+                        entered_at_ms: state.now(),
                     },
                     path,
                     values,
@@ -1786,6 +1920,9 @@ impl<D: GraphData> GraphDefinition<D> {
                     let mut values = values;
                     let empty: D::Value = D::batch(node.name, Vec::new())?.into();
                     D::put(&mut values, node.name, empty.clone())?;
+                    let current = state.next_activation_id;
+                    state.inner.close(current);
+                    self.publish(input, state, node.name, &path, &empty)?;
                     D::put(&mut state.inner.completed, node.name, empty)?;
                     return advance(state, path, values, budget);
                 }
@@ -1836,6 +1973,9 @@ impl<D: GraphData> GraphDefinition<D> {
                     .into();
                     D::put(&mut values, node.name, initial.clone())?;
                     if !(policy.condition)(input, &values)? {
+                        let current = state.next_activation_id;
+                        state.inner.close(current);
+                        self.publish(input, state, node.name, &path, &initial)?;
                         D::put(&mut state.inner.completed, node.name, initial)?;
                         return advance(state, path, values, budget);
                     }
@@ -1845,7 +1985,7 @@ impl<D: GraphData> GraphDefinition<D> {
                     origin,
                     Role::Loop {
                         iterations: 0,
-                        started_at_ms: crate::store::now_ms(),
+                        started_at_ms: state.now(),
                     },
                     path,
                     values,
@@ -1855,7 +1995,8 @@ impl<D: GraphData> GraphDefinition<D> {
             }
             GraphNodeKind::PauseFor(duration) => {
                 let millis = i64::try_from(duration.as_millis()).map_err(|e| e.to_string())?;
-                let at_ms = crate::store::now_ms()
+                let at_ms = state
+                    .now()
                     .checked_add(millis)
                     .ok_or("wait duration overflow")?;
                 let token = Self::activation(state, origin, Role::Timer, path, values);
@@ -1922,9 +2063,16 @@ impl<D: GraphData> GraphDefinition<D> {
                 let result: D::Value = D::join(node.name, kind, branches)?.into();
                 state.inner.route_progress.remove(&progress_key);
                 state.inner.selected.remove(&selected_key);
+                if let Some(events) = &mut state.inner.boundaries {
+                    events.joined(generation);
+                }
+                self.publish(input, state, node.name, &path, &result)?;
                 D::put(&mut state.inner.completed, node.name, result.clone())?;
                 D::put(&mut common, node.name, result)?;
                 advance(state, path, common, budget)
+            }
+            GraphNodeKind::End if link.value.is_none() && state.boundaries.is_some() => {
+                self.end_side(state, &path)
             }
             GraphNodeKind::End => {
                 state

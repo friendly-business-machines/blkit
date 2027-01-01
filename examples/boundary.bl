@@ -1,0 +1,29 @@
+namespace reminders;
+version "1";
+
+start_event start { output skip: Bool; }
+input_request review { prompt "Approve?"; output approved: Bool; }
+end_event done { input approved: Bool; }
+end_event skipped { input approved: Bool; }
+boundary_end notified {}
+
+boundary_condition automatic {
+  attached_to review;
+  interrupting true;
+  when start.skip;
+}
+
+boundary_timer reminder {
+  attached_to review;
+  duration "1s";
+  interrupting false;
+}
+
+process approve {
+  flow start -> review;
+  flow review -> done;
+  flow review.automatic -> skipped;
+  flow review.reminder -> notified;
+  bind review.approved -> done.approved;
+  bind start.skip -> skipped.approved;
+}

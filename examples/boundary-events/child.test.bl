@@ -1,0 +1,20 @@
+namespace orders;
+version "1.0";
+
+test child_failed {
+  process parent;
+  input { input: 0 }
+  expect completed 100;
+}
+
+test child_cancelled {
+  process parent;
+  input { input: -1 }
+  expect completed 200;
+}
+
+test unmatched_child {
+  process propagate;
+  input { input: 0 }
+  expect business_error failed;
+}

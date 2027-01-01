@@ -7821,3 +7821,141 @@ async fn distributed_reply_wins_before_timer_release_without_retrying_sibling() 
     assert_eq!(waiting.instance.first_claim_at_ms, origin);
     assert_eq!(hits.load(Ordering::SeqCst), 1);
 }
+
+#[tokio::test]
+async fn postgres_boundary_reply_and_claim_fence() {
+    let node = blkit_test_containers::postgres().await;
+    let host = std::env::var("BLKIT_TESTCONTAINERS_HOST")
+        .unwrap_or(node.get_host().await.unwrap().to_string());
+    let url = format!(
+        "postgres://postgres:postgres@{host}:{}/postgres",
+        node.get_host_port_ipv4(5432).await.unwrap()
+    );
+    postgres_fixture::prepare_fresh_database_url(&url).await;
+    let store =
+        PostgresStore::connect_with_options(&url, 4, &postgres_fixture::plaintext_options())
+            .await
+            .unwrap();
+    let graph = fixture::boundary_graph();
+    let mut live = graph.checkpoint_at(&json!(null), 1000).unwrap();
+    let initial = live.snapshot().unwrap();
+    let request = &initial.requests()[0].id;
+    let mut expired = Instance::new("expired", "test", "1", "boundary_test", json!(null));
+    expired.status = "waiting".into();
+    expired.wake_at_ms = graph.waiting_until(&live);
+    expired.deadline_origin = Some("queued".into());
+    expired.deadline_at_ms = Some(1100);
+    expired.deadline_duration_ms = Some(100);
+    expired.checkpoint = Some(initial.clone());
+    store.create(&expired).await.unwrap();
+    assert_eq!(store.expire_due().await.unwrap(), vec!["expired"]);
+    assert!(store.requests("expired").await.unwrap().is_empty());
+    assert_eq!(store.resume_due_waits().await.unwrap(), 0);
+    let mut job = Instance::new("job", "test", "1", "boundary_test", json!(null));
+    job.checkpoint = Some(initial.clone());
+    store.create(&job).await.unwrap();
+    for owner in ["old", "new"] {
+        store
+            .register_worker(owner, &[("test", "1", "boundary_test")])
+            .await
+            .unwrap();
+    }
+    let old = store.claim("old", 1, 5000).await.unwrap().pop().unwrap();
+    let wake = graph.waiting_until(&live).unwrap();
+    assert!(
+        store
+            .release_wait_owned("job", "old", old.generation, &initial, wake)
+            .await
+            .unwrap()
+    );
+    assert_eq!(store.requests("job").await.unwrap()[0].id, *request);
+    assert_eq!(store.resume_due_waits().await.unwrap(), 1);
+    let new = store.claim("new", 1, 5000).await.unwrap().pop().unwrap();
+    assert_eq!(old.instance.attempt, new.instance.attempt);
+    graph.resume_due(&json!(null), &mut live, wake).unwrap();
+    let interrupted = live.snapshot().unwrap();
+    assert!(
+        !store
+            .commit_checkpoint("job", "old", old.generation, &interrupted)
+            .await
+            .unwrap()
+    );
+    store
+        .accept_response("job", request, &json!({"proceed":true}))
+        .await
+        .unwrap();
+    assert!(
+        store
+            .commit_checkpoint("job", "new", new.generation, &interrupted)
+            .await
+            .is_err()
+    );
+    assert_eq!(store.answers("job").await.unwrap().len(), 1);
+    let checkpoint = store
+        .get("job")
+        .await
+        .unwrap()
+        .unwrap()
+        .instance
+        .checkpoint
+        .unwrap();
+    assert_eq!(checkpoint.requests()[0].id, *request);
+}
+
+#[tokio::test]
+async fn postgres_boundary_nested_timer_handoff_after_drain() {
+    let node = blkit_test_containers::postgres().await;
+    let host = std::env::var("BLKIT_TESTCONTAINERS_HOST")
+        .unwrap_or(node.get_host().await.unwrap().to_string());
+    let url = format!(
+        "postgres://postgres:postgres@{host}:{}/postgres",
+        node.get_host_port_ipv4(5432).await.unwrap()
+    );
+    postgres_fixture::prepare_fresh_database_url(&url).await;
+    let store =
+        PostgresStore::connect_with_options(&url, 4, &postgres_fixture::plaintext_options())
+            .await
+            .unwrap();
+    let graphs = || {
+        let mut parent = subprocess_parent_graph();
+        parent.namespace = "test";
+        parent.version = "1";
+        parent.nodes[1].kind = GraphNodeKind::Subprocess {
+            process: "boundary_test",
+            input: Arc::new(|input, _| Ok(input.clone())),
+        };
+        vec![parent, fixture::boundary_graph()]
+    };
+    let mut instance = Instance::new("nested", "test", "1", "parent", json!(null));
+    instance.checkpoint = Some(
+        graphs()[0]
+            .checkpoint(&instance.input)
+            .unwrap()
+            .snapshot()
+            .unwrap(),
+    );
+    store.create(&instance).await.unwrap();
+    let first = DistributedWorker::new(store.clone(), "one", graphs(), 1, 5000).unwrap();
+    first.advertise().await.unwrap();
+    assert_eq!(first.run_once().await.unwrap(), 1);
+    let saved = store.get("nested").await.unwrap().unwrap().instance;
+    assert_eq!(saved.status, "waiting", "{:?}", saved.error);
+    let request = store.requests("nested").await.unwrap()[0].id.clone();
+    assert!(request.contains('/'));
+    assert!(store.drain("one").await.unwrap());
+    tokio::time::sleep(Duration::from_millis(190)).await;
+    let second = DistributedWorker::new(store.clone(), "two", graphs(), 1, 5000).unwrap();
+    second.advertise().await.unwrap();
+    assert_eq!(second.run_once().await.unwrap(), 1);
+    let result = store.get("nested").await.unwrap().unwrap().instance;
+    assert_eq!(result.status, "completed", "{:?}", result.error);
+    assert_eq!(result.attempt, saved.attempt);
+    assert_eq!(result.result, Some(json!("first")));
+    assert!(store.requests("nested").await.unwrap().is_empty());
+    assert!(
+        store
+            .accept_response("nested", &request, &json!({"proceed":true}))
+            .await
+            .is_err()
+    );
+}

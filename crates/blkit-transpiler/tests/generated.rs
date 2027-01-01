@@ -578,7 +578,7 @@ fn replace() {
     let errors = probe(&format!(
         r#"{generated}
 fn counterfeit(value: __BlPort<blkit_core::compiled_graph::Task>) -> blkit_core::compiled_graph::Completion<__BlData, __BlTask_one> {{
-    blkit_core::compiled_graph::Completion {{ value, ticket: panic!(), producer: std::marker::PhantomData }}
+    blkit_core::compiled_graph::Completion {{ value: value.into(), ticket: panic!(), producer: std::marker::PhantomData }}
 }}"#
     ));
     assert!(
@@ -6502,5 +6502,405 @@ fn ai_reply_files_use_the_accepted_activation() {
         let bound=call.prepare(&input,&fields).unwrap();
         assert!(matches!(bound.files[0].1,blkit_core::inference::Selection::Reply{peer:"details",activation:27,index:1}));
     "##,
+    );
+}
+
+#[test]
+fn generated_boundary_events() {
+    compile_and_test_graph(
+        include_str!("../../../examples/boundary.bl"),
+        r#"
+        let graph=named_graph_definitions().remove(0);
+        let input=serde_json::json!({"skip":true});
+        let mut state=graph.checkpoint(&input).unwrap();
+        assert!(state.requests().is_empty());
+        assert_eq!(graph.run(&input,&mut state).unwrap(),true);
+        let input=serde_json::json!({"skip":false});
+        let source=(graph.decode_input)(input.clone()).unwrap();
+        let state=graph.checkpoint_at(&input,1000).unwrap();
+        let id=state.requests()[0].id.clone();
+        assert_eq!(graph.waiting_until(&state), Some(2000));
+        let snapshot=state.snapshot().unwrap();
+        let mut state=graph.restore(&snapshot).unwrap();
+        graph.resume_due(&source,&mut state,1999).unwrap();
+        assert_eq!(graph.waiting_until(&state),Some(2000));
+        graph.resume_due(&source,&mut state,2000).unwrap();
+        let mut state=graph.restore(&state.snapshot().unwrap()).unwrap();
+        assert_eq!(graph.waiting_until(&state),None);
+        assert_eq!(state.requests()[0].id,id);
+        graph.complete_request(&source,&mut state,&id,serde_json::json!({"approved":false})).unwrap();
+        assert_eq!(graph.run(&input,&mut state).unwrap(),false);
+        for key in ["version","boundaries"] {
+            let mut bad=serde_json::to_value(&snapshot).unwrap();
+            bad.as_object_mut().unwrap().remove(key);
+            assert!(graph.restore(&serde_json::from_value(bad).unwrap()).is_err());
+        }
+    "#,
+    );
+}
+
+#[test]
+fn generated_boundary_concurrent() {
+    compile_and_test_graph(
+        include_str!("../../../examples/boundary-events/concurrent.bl"),
+        r#"
+        let graph=named_graph_definitions().remove(0);
+        let input=serde_json::json!({"amount":"9"});
+        let source=(graph.decode_input)(input.clone()).unwrap();
+        let mut state=graph.checkpoint(&input).unwrap();
+        let id=state.requests()[0].id.clone();
+        let work=graph.runnable(&state)[0].0;
+        graph.step(&source,&mut state,work).unwrap();
+        assert!(state.requests().is_empty());
+        assert!(graph.complete_request(&source,&mut state,&id,serde_json::json!({"amount":"42"})).is_err());
+        let mut state=graph.restore(&state.snapshot().unwrap()).unwrap();
+        assert_eq!(graph.run(&input,&mut state).unwrap(),serde_json::json!({"left":"10","right":"9"}));
+    "#,
+    );
+}
+
+#[test]
+fn generated_boundary_pending_result_and_corruption() {
+    let src = include_str!("../../../examples/boundary.bl")
+        .replace(
+            "boundary_end notified {}",
+            r#"input_request receipt { prompt "Seen?"; output seen: Bool; }
+            boundary_end notified {}"#,
+        )
+        .replace(
+            "review.reminder -> notified;",
+            "review.reminder -> receipt; flow receipt -> notified;",
+        );
+    compile_and_test_graph(
+        &src,
+        r#"
+        let graph=named_graph_definitions().remove(0);
+        let input=serde_json::json!({"skip":false});
+        let source=(graph.decode_input)(input.clone()).unwrap();
+        let mut state=graph.checkpoint_at(&input,500).unwrap();
+        let root=state.requests()[0].id.clone();
+        let saved=serde_json::to_value(state.snapshot().unwrap()).unwrap();
+        for (key,value) in [("due",serde_json::json!(501)),("firings",serde_json::json!(2)),("name",serde_json::json!("automatic"))] {
+            let mut bad=saved.clone();
+            bad["boundaries"]["visits"][&root]["subscriptions"][1][key]=value;
+            assert!(graph.restore(&serde_json::from_value(bad).unwrap()).is_err(),"{key}");
+        }
+        graph.resume_due(&source,&mut state,1500).unwrap();
+        assert_eq!(state.requests().len(),2);
+        for (field,bad_value) in [("visit",0),("firing",2)] {
+            let mut bad=serde_json::to_value(state.snapshot().unwrap()).unwrap();
+            bad["boundaries"]["sides"].as_object_mut().unwrap().values_mut().next().unwrap()[field]=serde_json::json!(bad_value);
+            assert!(graph.restore(&serde_json::from_value(bad).unwrap()).is_err());
+        }
+        let mut bad=serde_json::to_value(state.snapshot().unwrap()).unwrap();
+        bad["boundaries"]["visits"][&root]["subscriptions"][1]["firings"]=serde_json::json!(0);
+        assert!(graph.restore(&serde_json::from_value(bad).unwrap()).is_err());
+        let mut state=graph.restore(&state.snapshot().unwrap()).unwrap();
+        let mut active=serde_json::to_value(state.snapshot().unwrap()).unwrap();
+        graph.complete_request(&source,&mut state,&root,serde_json::json!({"approved":true})).unwrap();
+        assert!(state.outcome().is_none());
+        let mut state=graph.restore(&state.snapshot().unwrap()).unwrap();
+        let mut pending=serde_json::to_value(state.snapshot().unwrap()).unwrap();
+        active["boundaries"]["pending"]=pending["boundaries"]["pending"].take();
+        assert!(graph.restore(&serde_json::from_value(active).unwrap()).is_err());
+        assert!(graph.restore(&serde_json::from_value(pending).unwrap()).is_err());
+        let side=state.requests()[0].id.clone();
+        graph.complete_request(&source,&mut state,&side,serde_json::json!({"seen":true})).unwrap();
+        assert_eq!(graph.run(&input,&mut state).unwrap(),true);
+    "#,
+    );
+}
+
+#[test]
+fn generated_boundary_predicate_types_are_checked() {
+    let error = batch::rejected_consumer(
+        include_str!("../../../examples/boundary.bl"),
+        "let _: blkit_core::compiled_graph::Condition<__BlData> = |_,_,_| Ok(Some(42_u32));",
+    );
+    assert!(error.contains("expected `bool`"), "{error}");
+}
+
+#[test]
+fn generated_boundary_task_completion_after_interrupt_is_stale() {
+    let src = include_str!("../../../examples/minimal.bl")
+        .replace(
+            "process example",
+            r#"boundary_timer stop { attached_to calculate; duration "10ms"; interrupting true; }
+            cancel_event stopped {}
+            process example"#,
+        )
+        .replace(
+            "flow calculate -> done;",
+            "flow calculate -> done; flow calculate.stop -> stopped;",
+        );
+    compile_and_test_graph(
+        &src,
+        r#"
+        let graph=named_graph_definitions().remove(0);
+        let input=serde_json::json!({"amount":"4"});
+        let source=(graph.decode_input)(input.clone()).unwrap();
+        let mut state=graph.checkpoint_at(&input,1000).unwrap();
+        let task=graph.runnable(&state)[0].0;
+        let foreign=graph.work::<__BlTask_calculate>(&source,&state,task).unwrap().execute().unwrap();
+        let mut recipient=graph.checkpoint_at(&serde_json::json!({"amount":"99"}),1000).unwrap();
+        let before=serde_json::to_value(recipient.snapshot().unwrap()).unwrap();
+        assert!(graph.commit(&mut recipient,foreign).unwrap_err().contains("stale"));
+        assert_eq!(before,serde_json::to_value(recipient.snapshot().unwrap()).unwrap());
+        let result=graph.work::<__BlTask_calculate>(&source,&state,task).unwrap().execute().unwrap();
+        graph.resume_due(&source,&mut state,1010).unwrap();
+        assert!(graph.commit(&mut state,result).unwrap_err().contains("stale"));
+        let state=graph.restore(&state.snapshot().unwrap()).unwrap();
+        assert!(matches!(state.terminal(),Some(blkit::compiled_graph::GraphTerminal::Cancel(name)) if name=="stopped"));
+    "#,
+    );
+}
+
+#[test]
+fn generated_boundary_direct_reference() {
+    let example = REFERENCE
+        .split_once("## Step a boundary timer from Rust")
+        .unwrap()
+        .1
+        .split_once("```rust\n")
+        .unwrap()
+        .1
+        .split_once("```")
+        .unwrap()
+        .0;
+    compile_and_test_graph(
+        include_str!("../../../examples/boundary.bl"),
+        &format!("fn example() -> Result<(), String> {{ {example} Ok(()) }} example().unwrap();"),
+    );
+}
+
+#[test]
+fn generated_boundary_rearms_after_false_only() {
+    let src = r#"namespace rearm; version "1";
+        xor_join next { split again; input flag: Bool; output flag: Bool; }
+        start_event start {}
+        and_split fork {}
+        input_request hold { prompt "Continue?"; output ok: Bool; }
+        input_request change { prompt "Update"; output flag: Bool; output more: Bool; }
+        input_request notice { prompt "Read"; output seen: Bool; }
+        xor_split again {}
+        boundary_end sent {}
+        boundary_condition watch { attached_to hold; when change.flag; interrupting false; }
+        terminate_event finished {} terminate_event stopped {}
+        process follow {
+            deadline queued "1h";
+            flow start -> fork;
+            flow fork -> hold as left;
+            flow fork -> again as right;
+            flow hold -> finished;
+            flow hold.watch -> notice;
+            flow notice -> sent;
+            flow change -> next; bind change.flag -> next.flag; flow next -> again;
+            flow again -> change when true;
+            flow again -> stopped else;
+        }"#;
+    compile_and_test_graph(
+        src,
+        r#"
+        let graph=named_graph_definitions().remove(0);
+        let input=serde_json::json!({});
+        let source=(graph.decode_input)(input.clone()).unwrap();
+        let mut state=graph.checkpoint(&input).unwrap();
+        for (flag,count) in [(false,0),(true,1),(true,1),(false,1),(true,2)] {
+            let req=state.requests().into_iter().find(|r|r.prompt=="Update").unwrap();
+            graph.complete_request(&source,&mut state,&req.id,serde_json::json!({"flag":flag,"more":true})).unwrap();
+            state=graph.restore(&state.snapshot().unwrap()).unwrap();
+            assert_eq!(state.requests().iter().filter(|r|r.prompt=="Read").count(),count);
+        }
+    "#,
+    );
+}
+
+#[test]
+fn generated_boundary_groups_iterations_and_batch_items() {
+    let src = include_str!("../../../examples/iteration.bl")
+        .replace(
+            "process gather",
+            r#"boundary_timer cutoff { attached_to echo; duration "1s"; interrupting true; }
+        end_event single { input result: Number; }
+        process looping {
+            repeat_post echo while echo.result > 0 max_iterations 4;
+            flow number_start -> echo;
+            flow echo -> single;
+            flow echo.cutoff -> stopped;
+            bind number_start.input -> echo.input;
+            bind echo.result -> single.result;
+        }
+        process gather"#,
+        )
+        .replace(
+            "flow echo -> done;",
+            "flow echo -> done; flow echo.cutoff -> stopped;",
+        );
+    compile_and_test_graph(
+        &src,
+        r#"
+        for graph in named_graph_definitions() {
+            if graph.name=="repeat_until_timeout" {continue;}
+            let batch=graph.name=="gather";
+            if batch {
+                let empty=serde_json::json!({"values":[]});
+                let mut live=graph.checkpoint_at(&empty,500).unwrap();
+                assert_eq!(graph.waiting_until(&live),None);
+                assert_eq!(graph.run(&empty,&mut live).unwrap(),serde_json::json!([]));
+            }
+            let input=if batch {serde_json::json!({"values":["2","3"]})} else {serde_json::json!({"input":"2"})};
+            let source=(graph.decode_input)(input.clone()).unwrap();
+            let mut state=graph.checkpoint_at(&input,500).unwrap();
+            let first=graph.runnable(&state)[0].0;
+            graph.step_at(&source,&mut state,first,600).unwrap();
+            let mut state=graph.restore(&state.snapshot().unwrap()).unwrap();
+            assert_eq!(graph.waiting_until(&state),Some(1500));
+            let second=graph.runnable(&state)[0].0;
+            graph.step_at(&source,&mut state,second,1500).unwrap();
+            assert!(state.terminal().is_some());
+            assert!(graph.runnable(&state).is_empty());
+            let state=graph.restore(&state.snapshot().unwrap()).unwrap();
+            assert_eq!(graph.waiting_until(&state),None);
+        }
+    "#,
+    );
+}
+
+#[test]
+fn generated_boundary_or_distinguishes_skipped_and_null() {
+    let src = r#"namespace optional; version "1";
+    start_event start { output selected: Bool; }
+    or_split choose {}
+    input_request hold { prompt "Hold"; output value: Bool; }
+    input_request offer { prompt "Offer"; output value: Bool?; }
+    input_request notice { prompt "Seen"; output ok: Bool; }
+    boundary_condition watch { attached_to hold; when coalesce(offer.value, true); interrupting false; }
+    boundary_end sent {}
+    terminate_event ended {}
+    input_request park { prompt "Park"; output ok: Bool; }
+    terminate_event stopped {}
+    terminate_event skipped {}
+    process observe {
+        flow start -> choose;
+        flow choose -> hold when true;
+        flow choose -> offer when start.selected;
+        flow choose -> skipped else;
+        flow offer -> park;
+        flow park -> stopped;
+        flow hold -> ended;
+        flow hold.watch -> notice;
+        flow notice -> sent;
+    }"#;
+    compile_and_test_graph(
+        src,
+        r#"
+        let graph=named_graph_definitions().remove(0);
+        for selected in [false,true] {
+            let input=serde_json::json!({"selected":selected});
+            let source=(graph.decode_input)(input.clone()).unwrap();
+            let mut state=graph.checkpoint(&input).unwrap();
+            assert_eq!(state.requests().len(),1+usize::from(selected));
+            assert!(!state.requests().iter().any(|r|r.prompt=="Seen"));
+            if selected {
+                let id=state.requests().into_iter().find(|r|r.prompt=="Offer").unwrap().id;
+                graph.complete_request(&source,&mut state,&id,serde_json::json!({"value":null})).unwrap();
+                let state=graph.restore(&state.snapshot().unwrap()).unwrap();
+                assert_eq!(state.requests().iter().filter(|r|r.prompt=="Seen").count(),1);
+            }
+        }
+    "#,
+    );
+}
+
+#[test]
+fn generated_boundary_immediate_cycle_yields_to_deadline() {
+    let src=include_str!("../../../examples/minimal.bl")
+        .replace("process example {",r#"boundary_condition again { attached_to calculate; when start.amount > 0; interrupting true; }
+        process example {
+          deadline queued "1s";
+          flow calculate.again -> calculate;"#);
+    compile_and_test_graph(
+        &src,
+        r#"
+        let graph=named_graph_definitions().remove(0);
+        let input=serde_json::json!({"amount":"1"});
+        let source=(graph.decode_input)(input.clone()).unwrap();
+        let state=graph.checkpoint(&input).unwrap();
+        assert!(graph.has_pending(&state));
+        let mut state=graph.restore(&state.snapshot().unwrap()).unwrap();
+        graph.resume_pending(&source,&mut state).unwrap();
+        assert!(graph.has_pending(&state));
+        assert!(graph.runnable(&state).is_empty());
+    "#,
+    );
+}
+
+#[test]
+fn generated_boundary_new_request_visit_replaces_id_and_timer() {
+    let src = r#"namespace visits; version "1";
+        start_event start {}
+        input_request ask { prompt "More?"; output more: Bool; }
+        boundary_timer limit { attached_to ask; duration "1s"; interrupting true; }
+        error_event expired {}
+        process again {
+            deadline queued "1h";
+            flow start -> ask;
+            flow ask -> ask;
+            flow ask.limit -> expired;
+        }"#;
+    compile_and_test_graph(
+        src,
+        r#"
+        let graph=named_graph_definitions().remove(0);
+        let input=serde_json::json!({});
+        let source=(graph.decode_input)(input.clone()).unwrap();
+        let mut state=graph.checkpoint_at(&input,1000).unwrap();
+        let first=state.requests()[0].id.clone();
+        let original=graph.waiting_until(&state).unwrap();
+        let answer=serde_json::json!({"more":true});
+        graph.complete_request(&source,&mut state,&first,answer.clone()).unwrap();
+        let mut state=graph.restore(&state.snapshot().unwrap()).unwrap();
+        let second=state.requests()[0].id.clone();
+        let replacement=graph.waiting_until(&state).unwrap();
+        assert_ne!(second,first);
+        assert!(replacement>original);
+        assert!(graph.complete_request(&source,&mut state,&first,answer).is_err());
+        graph.resume_due(&source,&mut state,original).unwrap();
+        assert_eq!(state.requests()[0].id,second);
+        graph.resume_due(&source,&mut state,replacement).unwrap();
+        assert!(state.requests().is_empty());
+        assert!(state.terminal().is_some());
+    "#,
+    );
+}
+
+#[test]
+fn generated_boundary_due_timer_precedes_a_sibling_reply_condition() {
+    let src = include_str!("../../../examples/boundary-events/concurrent.bl");
+    let (head, rest) = src.split_once("decision_task price").unwrap();
+    let (_, tail) = rest.split_once("decision_task fallback").unwrap();
+    let src = format!(
+        r#"{head}
+        input_request price {{ prompt "Price"; output result: Number; }}
+        cancel_event expired {{}}
+        boundary_timer expire {{ attached_to approval; duration "1s"; interrupting true; }}
+        decision_task fallback{tail}"#
+    )
+    .replace(
+        "bind start.amount -> price.amount;",
+        "flow approval.expire -> expired;",
+    );
+    compile_and_test_graph(
+        &src,
+        r#"
+        let graph=named_graph_definitions().remove(0);
+        let input=serde_json::json!({"amount":"9"});
+        let source=(graph.decode_input)(input.clone()).unwrap();
+        let mut state=graph.checkpoint_at(&input,1000).unwrap();
+        let price=state.requests().into_iter().find(|r|r.prompt=="Price").unwrap().id;
+        graph.complete_request(&source,&mut state,&price,serde_json::json!({"result":"9"})).unwrap();
+        assert!(matches!(state.terminal(),Some(blkit::compiled_graph::GraphTerminal::Cancel(name)) if name=="expired"));
+        assert!(graph.runnable(&state).is_empty());
+    "#,
     );
 }

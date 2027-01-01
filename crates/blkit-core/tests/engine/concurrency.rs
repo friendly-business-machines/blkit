@@ -434,3 +434,234 @@ async fn worker_restart_replays_uncommitted_async_effect() {
     drop(store);
     std::fs::remove_file(path).unwrap();
 }
+
+#[tokio::test]
+async fn boundary_interrupts_busy_permit_and_releases_it_for_handler() {
+    let mut graph = crate::fixture::boundary_graph();
+    let started = Arc::new(AtomicUsize::new(0));
+    let calls = started.clone();
+    graph.nodes[1].kind = GraphNodeKind::AsyncTask(Arc::new(move |_, _| {
+        calls.fetch_add(1, Ordering::SeqCst);
+        Box::pin(std::future::pending())
+    }));
+    graph.nodes.push(GraphNode {
+        name: "replacement",
+        kind: GraphNodeKind::Task(Arc::new(|_, _| Ok(json!("replacement")))),
+    });
+    graph.links[2].target = "replacement";
+    graph.links[2].value = None;
+    graph.links.push(GraphLink {
+        source: "replacement",
+        target: "done",
+        value: Some(Arc::new(|_, v| Ok(v["replacement"].clone()))),
+        condition: None,
+        fallback: false,
+        label: None,
+    });
+    let path = std::env::temp_dir().join(format!("boundary-busy-{}.db", std::process::id()));
+    let store = LocalStore::open(&path).await.unwrap();
+    let engine = Engine::new(Registry::new(vec![graph]).unwrap(), store, 1).unwrap();
+    let id = engine
+        .start("test", "1", "boundary_test", Value::Null)
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let state = engine.status(&id).await.unwrap().unwrap();
+            if state.status == "completed" {
+                assert_eq!(state.result, Some(json!("replacement")));
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(started.load(Ordering::SeqCst), 1);
+    drop(engine);
+    std::fs::remove_file(path).unwrap();
+}
+
+#[tokio::test]
+async fn boundary_condition_interrupts_an_inflight_call_and_rejoins() {
+    struct Running(Arc<AtomicUsize>);
+    impl Drop for Running {
+        fn drop(&mut self) {
+            self.0.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+    let running = Arc::new(AtomicUsize::new(0));
+    let started = Arc::new(tokio::sync::Notify::new());
+    let call = {
+        let running = running.clone();
+        let started = started.clone();
+        GraphNodeKind::AsyncTask(Arc::new(move |_, _| {
+            let started = started.clone();
+            let running = running.clone();
+            Box::pin(async move {
+                running.fetch_add(1, Ordering::SeqCst);
+                let _running = Running(running);
+                started.notify_one();
+                std::future::pending().await
+            })
+        }))
+    };
+    let signal = GraphNodeKind::AsyncTask(Arc::new(move |_, _| {
+        let started = started.clone();
+        Box::pin(async move {
+            started.notified().await;
+            Ok(json!(true))
+        })
+    }));
+    let graph = watch_graph(call, signal);
+    let temp = tempfile::tempdir().unwrap();
+    let store = LocalStore::open(&temp.path().join("watch")).await.unwrap();
+    let engine = Engine::new(Registry::new(vec![graph]).unwrap(), store, 2).unwrap();
+    let id = engine
+        .start("test", "1", "watch_call", Value::Null)
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(4), async {
+        loop {
+            let saved = engine.status(&id).await.unwrap().unwrap();
+            if saved.status == "completed" && running.load(Ordering::SeqCst) == 0 {
+                assert_eq!(saved.result, Some(json!({"left":"replaced","right":true})));
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+}
+
+fn watch_graph(call: GraphNodeKind, signal: GraphNodeKind) -> GraphDefinition {
+    let link = |source, target, label, value| GraphLink {
+        source,
+        target,
+        label,
+        value,
+        condition: None,
+        fallback: false,
+    };
+    let mut graph = crate::fixture::boundary_graph();
+    graph.name = "watch_call";
+    graph.nodes = vec![
+        GraphNode {
+            name: "start",
+            kind: GraphNodeKind::Start,
+        },
+        GraphNode {
+            name: "fork",
+            kind: GraphNodeKind::Split("and"),
+        },
+        GraphNode {
+            name: "call",
+            kind: call,
+        },
+        GraphNode {
+            name: "signal",
+            kind: signal,
+        },
+        GraphNode {
+            name: "join",
+            kind: GraphNodeKind::Join {
+                split: "fork",
+                kind: "and",
+            },
+        },
+        GraphNode {
+            name: "done",
+            kind: GraphNodeKind::End,
+        },
+    ];
+    graph.links = vec![
+        link("start", "fork", None, None),
+        link("fork", "call", Some("left"), None),
+        link("fork", "signal", Some("right"), None),
+        link(
+            "call",
+            "join",
+            None,
+            Some(Arc::new(|_, _| Ok(json!("ordinary")))),
+        ),
+        link(
+            "call",
+            "join",
+            None,
+            Some(Arc::new(|_, _| Ok(json!("replaced")))),
+        ),
+        link(
+            "signal",
+            "join",
+            None,
+            Some(Arc::new(|_, v| Ok(v["signal"].clone()))),
+        ),
+        link(
+            "join",
+            "done",
+            None,
+            Some(Arc::new(|_, v| Ok(v["join"].clone()))),
+        ),
+    ];
+    graph
+}
+
+#[tokio::test]
+async fn boundary_sibling_change_cannot_replace_a_second_accepted_answer() {
+    use blkit::runtime::Instance;
+    let request = || {
+        let mut node = crate::fixture::boundary_graph().nodes.remove(1);
+        if let GraphNodeKind::InputRequest {
+            decode_response, ..
+        } = &mut node.kind
+        {
+            *decode_response = Box::new(|value| Ok(value["proceed"].clone()));
+        }
+        node.kind
+    };
+    let mut graph = watch_graph(request(), request());
+    // Consume the answer that changes the predicate first.
+    graph.links.swap(1, 2);
+    let live = graph.checkpoint(&Value::Null).unwrap();
+    let mut job = Instance::new("both", "test", "1", "watch_call", Value::Null);
+    job.checkpoint = Some(live.snapshot().unwrap());
+    let temp = tempfile::tempdir().unwrap();
+    let store = LocalStore::open(&temp.path().join("answers"))
+        .await
+        .unwrap();
+    store.create(&job).await.unwrap();
+    let api = Engine::new(
+        Registry::new(Vec::<blkit::compiled_graph::Executable>::new()).unwrap(),
+        store.clone(),
+        1,
+    )
+    .unwrap();
+    let requests = live.requests();
+    assert_eq!(requests.len(), 2);
+    for r in requests {
+        api.respond("both", &r.id, json!({"proceed":true}))
+            .await
+            .unwrap();
+    }
+    drop(api);
+    let worker = Engine::new(Registry::new(vec![graph]).unwrap(), store.clone(), 1).unwrap();
+    worker.recover().await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let item = store.get("both").await.unwrap().unwrap();
+            if matches!(item.status.as_str(), "completed" | "failed") {
+                assert_eq!(
+                    item.result,
+                    Some(json!({"left":"ordinary","right":true})),
+                    "{:?}",
+                    item.error
+                );
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+}

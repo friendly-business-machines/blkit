@@ -1,0 +1,42 @@
+namespace shipping;
+version "1";
+
+test rejected_postcode {
+  process send;
+  use_mock "carrier.mock.bl";
+  input { postcode: "0800" }
+  expect business_error unsupported;
+  expect calls quote 1;
+}
+
+test interrupt_call {
+  process send;
+  use_mock "carrier.mock.bl";
+  input { postcode: "slow" }
+  expect business_error expired;
+  expect calls quote 1;
+}
+
+test retry_before_filter {
+  process send;
+  use_mock "carrier.mock.bl";
+  input { postcode: "retry" }
+  expect business_error reconcile;
+  expect calls quote 2;
+}
+
+test other_status {
+  process send;
+  use_mock "carrier.mock.bl";
+  input { postcode: "denied" }
+  expect business_error unavailable;
+  expect calls quote 1;
+}
+
+test unmatched_status {
+  process strict_send;
+  use_mock "carrier.mock.bl";
+  input { postcode: "denied" }
+  expect failed;
+  expect calls quote 1;
+}

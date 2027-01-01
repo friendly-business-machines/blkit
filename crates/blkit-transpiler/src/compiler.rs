@@ -408,6 +408,7 @@ pub struct Program {
     pub http_services: BTreeMap<String, bool>,
     pub ai_services: std::collections::BTreeSet<String>,
     pub peer_nodes: Vec<graph::Peer>,
+    pub boundaries: Vec<graph::Boundary>,
     pub external_tasks: BTreeMap<String, ExternalTask>,
 }
 
@@ -917,7 +918,13 @@ fn program_parser<'a>(
             })
         });
     let kind = choice((
-        word(source, "start_event").to("start_event"),
+        choice((
+            word(source, "boundary_condition").to("boundary_condition"),
+            word(source, "boundary_timer").to("boundary_timer"),
+            word(source, "boundary_error").to("boundary_error"),
+            word(source, "boundary_end").to("boundary_end"),
+            word(source, "start_event").to("start_event"),
+        )),
         word(source, "end_event").to("end_event"),
         word(source, "decision_task").to("decision_task"),
         word(source, "input_request").to("input_request"),
@@ -975,6 +982,7 @@ fn program_parser<'a>(
                 http_services: BTreeMap::new(),
                 ai_services: Default::default(),
                 peer_nodes: Vec::new(),
+                boundaries: Vec::new(),
                 external_tasks: BTreeMap::new(),
             };
             let mut errors: Option<CompilerError> = None;
@@ -1036,6 +1044,20 @@ fn program_parser<'a>(
                                 }
                             }
                         },
+                        "boundary_condition" | "boundary_timer" | "boundary_error" => {
+                            match graph::parse_boundary(source, &kind, &name, &body) {
+                                Ok(Some(item)) => program.boundaries.push(item),
+                                Ok(None) => {}
+                                Err(error) => {
+                                    let error = error.context(&format!("{kind} {name}"));
+                                    if let Some(errors) = &mut errors {
+                                        errors.append(error);
+                                    } else {
+                                        errors = Some(error);
+                                    }
+                                }
+                            }
+                        }
                         _ => match graph::parse_peer_tokens(source, &kind, &name, &body) {
                             Ok(Some(item)) => program.peer_nodes.push(item),
                             Ok(None) => {}

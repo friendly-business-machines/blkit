@@ -228,7 +228,18 @@ mod executor {
         operation: String,
         ordinal: u32,
         execution: Arc<()>,
-        result: Result<D::Output<Task>, Failure>,
+        result: Result<D::Value, Failure>,
+    }
+
+    impl<D: GraphData> ResultTicket<D> {
+        pub(crate) fn retry_copy(&self) -> Self {
+            Self {
+                operation: self.operation.clone(),
+                ordinal: self.ordinal,
+                execution: self.execution.clone(),
+                result: self.result.clone(),
+            }
+        }
     }
 
     impl<D: GraphData> Dispatch<D> {
@@ -307,7 +318,7 @@ mod executor {
                 operation,
                 ordinal,
                 execution: self.execution,
-                result,
+                result: result.map(Into::into),
             })
         }
     }
@@ -331,7 +342,12 @@ mod executor {
             transport: &Transport,
             definitions: &Definitions<D>,
         ) -> Result<(), String> {
-            for token in &state.ready {
+            for token in state
+                .ready
+                .iter()
+                .chain(&state.pending)
+                .chain(state.closed_activations())
+            {
                 if let Role::Http(Phase::Active(intent)) = &token.role {
                     let call = self.http_node(&token.node)?;
                     let request = call
@@ -528,7 +544,7 @@ mod executor {
                 return Err("stale HTTP result".into());
             }
             match ticket.result {
-                Ok(value) => self.complete_decoded_activation::<Task>(input, state, id, value),
+                Ok(value) => self.complete_value(input, state, id, value),
                 Err(failure) => {
                     self.retry_or_finish(input, state, index, instance, transport, failure)
                 }
@@ -584,10 +600,8 @@ mod executor {
         ) -> Result<(), String> {
             let index = state.ready.iter().position(|t| t.id == id).ok_or(INVALID)?;
             let name = &state.ready[index].node;
-            let Some(link) = self
-                .links
-                .iter()
-                .find(|link| link.source == name && link.label == Some(failure.route()))
+            let Some(link) =
+                self.error_link(name, failure.route(), failure.reason.code(), failure.status)?
             else {
                 // Keep the final failure in the checkpoint. A process retry will
                 // surface the same error without issuing another business call.
@@ -603,6 +617,7 @@ mod executor {
                 .insert(id, (token.node.clone(), value.clone()));
             D::put(&mut token.values, &token.node, value.clone())?;
             D::put(&mut state.inner.completed, &token.node, value)?;
+            state.inner.close(token.id);
             self.enter(input, state, link, token.path, token.values, &mut 64)
         }
     }

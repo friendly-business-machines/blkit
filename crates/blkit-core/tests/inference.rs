@@ -410,6 +410,70 @@ mod local {
             })
         }
     }
+    #[tokio::test]
+    async fn boundary_preserves_closed_inference_reservation_on_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = LocalStore::open(&dir.path().join("first")).await.unwrap();
+        let sent = Arc::new(AtomicUsize::default());
+        let make = async |db: &LocalStore| {
+            let mut registry = Registry::default();
+            registry
+                .insert(
+                    ("demo", "1", "analysis"),
+                    Arc::new(Backend {
+                        sent: sent.clone(),
+                        hold: true,
+                        identity: (Binding::new("fake", "offline", "standard"), None),
+                    }),
+                )
+                .unwrap();
+            let mut g = fixture::interrupt_call(graph());
+            g.retry = Some(blkit_core::RetryPolicy {
+                max_retries: 2,
+                retry_delay: Duration::from_millis(20),
+                retry_for: Duration::from_secs(30),
+                backoff: "exponential",
+            });
+            let definitions = registry.install(vec![g]).await.unwrap();
+            Engine::new(
+                blkit_core::runtime::Registry::new(definitions).unwrap(),
+                db.clone(),
+                1,
+            )
+            .unwrap()
+        };
+        let first = make(&db).await;
+        let id = first
+            .start("demo", "1", "interrupt_call", json!({"message":"hello"}))
+            .await
+            .unwrap();
+        let mut saved = wait(&db, &id, |i| {
+            matches!(i.status.as_str(), "failed" | "completed")
+        })
+        .await;
+        assert_eq!(
+            saved.result.take(),
+            Some(json!("expired")),
+            "{:?}",
+            saved.error
+        );
+        let checkpoint = serde_json::to_value(&saved.checkpoint).unwrap();
+        assert!(
+            checkpoint["boundaries"]["closed"][0]["role"]["Ai"]["Reserved"]["operation"]
+                .is_string()
+        );
+        assert!(checkpoint.get("generated").is_none());
+        assert_eq!(sent.load(Ordering::SeqCst), 1);
+        saved.status = "running".into();
+        let restored = LocalStore::open(&dir.path().join("second")).await.unwrap();
+        restored.create(&saved).await.unwrap();
+        let second = make(&restored).await;
+        second.recover().await.unwrap();
+        let item = wait(&restored, &id, |i| i.status == "completed").await;
+        assert_eq!(item.result, Some(json!("expired")));
+        assert_eq!(sent.load(Ordering::SeqCst), 1);
+    }
+
     async fn engine(db: &LocalStore, sent: &Arc<AtomicUsize>, hold: bool) -> Engine {
         let identity = Binding::new(
             "fake",

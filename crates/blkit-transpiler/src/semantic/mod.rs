@@ -17,6 +17,7 @@ mod graph;
 pub(crate) mod types;
 
 use decision::check_decision;
+pub(crate) use graph::boundary::{filter_types, observation_split};
 pub(crate) use graph::named_scopes;
 use graph::{check_named_graph, check_source_graph};
 pub(crate) use types::*;
@@ -163,7 +164,9 @@ pub fn validate(program: &Program) -> Result<(), String> {
             {
                 return Err(format!("invalid gateway kind: {kind}"));
             }
-            PeerKind::Terminal { kind } if !matches!(*kind, "Error" | "Cancel" | "Terminate") => {
+            PeerKind::Terminal { kind }
+                if !matches!(*kind, "Error" | "Cancel" | "Terminate" | "BoundaryEnd") =>
+            {
                 return Err(format!("invalid terminal kind: {kind}"));
             }
             _ => {}
@@ -206,6 +209,7 @@ pub fn validate(program: &Program) -> Result<(), String> {
     for model in &program.decisions {
         check_decision(model, program, &types)?;
     }
+    graph::boundary::declarations(program)?;
     for process in program.tasks.iter().chain(&program.processes) {
         if let Some(retry) = &process.retry {
             if retry.retry_for.is_zero() {

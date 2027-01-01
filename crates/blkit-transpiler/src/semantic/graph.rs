@@ -1,4 +1,5 @@
 use super::*;
+pub(crate) mod boundary;
 
 fn reaches(graph: &SourceGraph, first: &str, target: &str) -> bool {
     reaches_before(graph, first, target, None)
@@ -31,6 +32,7 @@ enum Missing {
 struct Incoming<'a> {
     source: &'a str,
     exceptional: bool,
+    interrupted: bool,
 }
 
 // An ordinary edge carries its producer's result. An exceptional edge
@@ -47,13 +49,23 @@ impl<'a> Availability<'a> {
     fn new(graph: &'a SourceGraph, start: &'a str, program: &'a Program) -> Self {
         let mut incoming: HashMap<&str, Vec<Incoming<'_>>> = HashMap::new();
         for (index, (source, target)) in graph.flows.iter().enumerate() {
-            let exceptional = graph
-                .routes
-                .iter()
-                .any(|route| route.flow_index == index && route.outcome.is_some());
+            let event = graph.events.get(&index).and_then(|name| {
+                program
+                    .boundaries
+                    .iter()
+                    .find(|event| event.host == *source && event.name == *name)
+            });
+            let error =
+                event.is_some_and(|event| matches!(event.trigger, crate::graph::Trigger::Error(_)));
+            let exceptional = error
+                || graph
+                    .routes
+                    .iter()
+                    .any(|route| route.flow_index == index && route.outcome.is_some());
             incoming.entry(target).or_default().push(Incoming {
                 source,
                 exceptional,
+                interrupted: event.is_some() && !error,
             });
         }
         let mut parallel_joins = HashMap::new();
@@ -128,7 +140,9 @@ impl<'a> Availability<'a> {
                 for edge in &self.incoming[node] {
                     if !sources.iter().any(|(name, _)| *name == edge.source) {
                         pending.push((edge.source, reason));
-                    } else if !sources.contains(&(edge.source, edge.exceptional)) {
+                    } else if edge.interrupted
+                        || !sources.contains(&(edge.source, edge.exceptional))
+                    {
                         pending.push((edge.source, Missing::Exceptional));
                     }
                 }
@@ -185,7 +199,8 @@ impl<'a> Availability<'a> {
             for edge in &self.incoming[node] {
                 let reads_left = need_left && edge.source == left.0;
                 let reads_right = need_right && right.is_some_and(|r| r.0 == edge.source);
-                if (reads_left && edge.exceptional != left.1)
+                if (edge.interrupted && (reads_left || reads_right))
+                    || (reads_left && edge.exceptional != left.1)
                     || (reads_right && right.is_some_and(|r| r.1 != edge.exceptional))
                 {
                     continue;
@@ -251,6 +266,15 @@ pub(super) fn check_source_graph(
     program: &Program,
     has_deadline: bool,
 ) -> Result<(), String> {
+    let events = boundary::selected(graph, program)?;
+    let ordinary = || {
+        graph
+            .flows
+            .iter()
+            .enumerate()
+            .filter(|(index, _)| !events.contains_key(index))
+            .map(|(_, flow)| flow)
+    };
     let mut nodes = HashSet::new();
     for (source, target) in &graph.flows {
         nodes.insert(source.as_str());
@@ -316,11 +340,7 @@ pub(super) fn check_source_graph(
         return Err("process cycle requires deadline".into());
     }
     for &node in &nodes {
-        let outgoing = graph
-            .flows
-            .iter()
-            .filter(|(source, _)| source == node)
-            .count();
+        let outgoing = ordinary().filter(|(source, _)| source == node).count();
         let peer = program.peer_nodes.iter().find(|peer| peer.name == node);
         if outgoing == 0
             && !peer.is_some_and(|peer| {
@@ -378,6 +398,7 @@ pub(super) fn check_source_graph(
         }
     }
     let availability = Availability::new(graph, &starts.name, program);
+    boundary::validate_paths(graph, program, &starts.name, &events, &availability)?;
     for repeat in &graph.repetitions {
         let task = program
             .decisions
@@ -508,13 +529,7 @@ pub(super) fn check_source_graph(
                         ));
                     }
                 }
-                if graph
-                    .flows
-                    .iter()
-                    .filter(|(from, _)| *from == peer.name)
-                    .count()
-                    != seen.len() + 1
-                {
+                if ordinary().filter(|(from, _)| *from == peer.name).count() != seen.len() + 1 {
                     return Err(format!("ai_task {}: expected one success flow", peer.name));
                 }
             }
@@ -532,13 +547,7 @@ pub(super) fn check_source_graph(
                         ));
                     }
                 }
-                if graph
-                    .flows
-                    .iter()
-                    .filter(|(from, _)| *from == peer.name)
-                    .count()
-                    != seen.len() + 1
-                {
+                if ordinary().filter(|(from, _)| *from == peer.name).count() != seen.len() + 1 {
                     return Err(format!(
                         "http_request {}: expected one success flow",
                         peer.name
@@ -552,11 +561,7 @@ pub(super) fn check_source_graph(
             } => {
                 let mut outcomes = HashSet::new();
                 let mut success = 0;
-                for (_, target) in graph
-                    .flows
-                    .iter()
-                    .filter(|(source, _)| source == &peer.name)
-                {
+                for (_, target) in ordinary().filter(|(source, _)| source == &peer.name) {
                     let outcome = graph
                         .routes
                         .iter()
@@ -896,7 +901,8 @@ pub(super) fn check_source_graph(
                     .iter()
                     .filter(|edge| edge.source == source)
                     .peekable();
-                incoming.peek().is_none() || incoming.any(|edge| edge.exceptional != exceptional)
+                incoming.peek().is_none()
+                    || incoming.any(|edge| edge.interrupted || edge.exceptional != exceptional)
             }
         {
             return Err(format!(

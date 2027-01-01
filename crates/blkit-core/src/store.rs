@@ -1,3 +1,9 @@
+#[cfg(any(
+    feature = "worker",
+    feature = "local-persistence",
+    feature = "remote-persistence"
+))]
+pub(crate) const REPLY_WON: &str = "accepted reply supersedes boundary transition";
 use std::time::{SystemTime, UNIX_EPOCH};
 #[cfg(feature = "local-persistence")]
 use std::{
@@ -42,7 +48,71 @@ pub(crate) const UNCERTAIN_START_COMMIT: &str = "uncertain start commit: ";
 #[cfg(any(feature = "local-persistence", feature = "remote-persistence"))]
 pub(crate) const UNCERTAIN_REPLY_COMMIT: &str = "uncertain reply commit: ";
 
+// Database eligibility and worker timers must use the same time base.
+// Scope the sample to one claim so concurrent local and remote executions
+// remain independent. The monotonic clock accounts for time spent working.
+#[cfg(all(feature = "worker", feature = "remote-persistence"))]
+tokio::task_local! {
+    static CLAIM_CLOCK: (i64, std::time::Instant);
+}
+
+#[cfg(all(feature = "worker", feature = "remote-persistence"))]
+pub(crate) fn claim_clock<F: Future>(at: Option<i64>, work: F) -> impl Future<Output = F::Output> {
+    let start = std::time::Instant::now();
+    async move {
+        match at {
+            Some(at) => CLAIM_CLOCK.scope((at, start), work).await,
+            None => work.await,
+        }
+    }
+}
+
+#[cfg(all(feature = "worker", feature = "remote-persistence"))]
+pub(crate) fn inherit_clock<F: Future>(work: F) -> impl Future<Output = F::Output> {
+    let clock = CLAIM_CLOCK.try_with(|clock| *clock).ok();
+    async move {
+        if let Some(clock) = clock {
+            return CLAIM_CLOCK.scope(clock, work).await;
+        }
+        work.await
+    }
+}
+
+#[cfg(all(test, feature = "worker", feature = "remote-persistence"))]
+#[tokio::test]
+async fn claim_clock_follows_provider_dispatch_and_stays_local_to_the_claim() {
+    let future = now_ms() + 60_000;
+    let graph = crate::fixture::boundary_graph();
+    let state = claim_clock(Some(future), async {
+        let state = graph.checkpoint(&Value::Null).unwrap();
+        let at = now_ms();
+        let provider = tokio::spawn(inherit_clock(async { now_ms() }));
+        let unrelated = tokio::spawn(async { now_ms() });
+        assert!(provider.await.unwrap() >= at);
+        assert!(unrelated.await.unwrap() < future);
+        state
+    })
+    .await;
+    let due = graph.waiting_until(&state).unwrap();
+    assert!(due >= future);
+    assert!(now_ms() < future);
+    claim_clock(Some(due), async {
+        let mut restored = graph.restore(&state.snapshot().unwrap()).unwrap();
+        graph
+            .resume_due(&Value::Null, &mut restored, now_ms())
+            .unwrap();
+        assert!(restored.outcome().is_some());
+    })
+    .await;
+}
+
 pub(crate) fn now_ms() -> i64 {
+    #[cfg(all(feature = "worker", feature = "remote-persistence"))]
+    if let Ok(now) =
+        CLAIM_CLOCK.try_with(|(at, start)| at.saturating_add(start.elapsed().as_millis() as i64))
+    {
+        return now;
+    }
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap()
@@ -423,6 +493,13 @@ impl Store {
         id: &str,
         checkpoint: &GraphCheckpoint,
     ) -> Result<bool, String> {
+        // Check inside the same transaction that retires the request.
+        for request in checkpoint.interrupted_requests() {
+            let mut rows=tx.query("SELECT 1 FROM input_requests WHERE instance_id=?1 AND request_id=?2 AND status='answered'",turso::params![id,request]).await.map_err(|e|e.to_string())?;
+            if rows.next().await.map_err(|e| e.to_string())?.is_some() {
+                return Err(REPLY_WON.into());
+            }
+        }
         let mut changed = false;
         let requests = checkpoint.requests();
         for request in &requests {

@@ -387,6 +387,11 @@ impl PostgresStore {
         id: &str,
         checkpoint: &GraphCheckpoint,
     ) -> Result<(), String> {
+        // The instance row lock serializes this check with response acceptance.
+        let replaced = checkpoint.interrupted_requests();
+        if !replaced.is_empty() && tx.query_opt("SELECT 1 FROM input_requests WHERE instance_id=$1 AND request_id=ANY($2) AND status='answered' LIMIT 1",&[&id,&replaced]).await.map_err(|e|e.to_string())?.is_some(){
+            return Err(crate::store::REPLY_WON.into());
+        }
         let requests = checkpoint.requests();
         let ids: Vec<&str> = requests.iter().map(|request| request.id.as_str()).collect();
         for request in &requests {
@@ -827,7 +832,7 @@ impl PostgresStore {
         checkpoint: &GraphCheckpoint,
     ) -> Result<bool, String> {
         let value = serde_json::to_string(checkpoint).map_err(|e| e.to_string())?;
-        if checkpoint.requests().is_empty() {
+        if checkpoint.requests().is_empty() && checkpoint.interrupted_requests().is_empty() {
             let client = self.0.get().await.map_err(checkout_error)?;
             let row = client.query_one(
                 "WITH saved AS (

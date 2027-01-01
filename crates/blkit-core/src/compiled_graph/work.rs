@@ -23,8 +23,25 @@ struct Ticket<D: GraphData> {
 /// The only way to obtain a completion is to execute the bound operation.
 pub struct Completion<D: GraphData, P> {
     ticket: Ticket<D>,
-    value: D::Output<Task>,
+    value: D::Value,
     producer: PhantomData<fn(P) -> P>,
+}
+
+#[cfg(feature = "worker")]
+impl<D: GraphData> Completion<D, ()> {
+    pub(crate) fn retry_copy(&self) -> Self {
+        Self {
+            ticket: Ticket {
+                execution: self.ticket.execution.clone(),
+                id: self.ticket.id,
+                node: self.ticket.node,
+                input: self.ticket.input.clone(),
+                path: self.ticket.path.clone(),
+            },
+            value: self.value.clone(),
+            producer: PhantomData,
+        }
+    }
 }
 
 pub(crate) enum Call<D: GraphData> {
@@ -47,7 +64,7 @@ impl<D: GraphData, P> Work<D, P> {
             return Err("async task requires async executor".into());
         };
         Ok(Completion {
-            value: call(&self.source, &self.fields)?,
+            value: call(&self.source, &self.fields)?.into(),
             ticket: self.ticket,
             producer: PhantomData,
         })
@@ -57,7 +74,7 @@ impl<D: GraphData, P> Work<D, P> {
         match self.call {
             Call::Sync(_) => self.execute(),
             Call::Async(call) => Ok(Completion {
-                value: call(self.source, self.fields).await?,
+                value: call(self.source, self.fields).await?.into(),
                 ticket: self.ticket,
                 producer: PhantomData,
             }),
@@ -77,17 +94,27 @@ impl<D: GraphData> GraphDefinition<D> {
         state: &LiveState<D>,
         task: Runnable,
     ) -> Result<Work<D, P>, String> {
-        if self.elapsed_loop(state, crate::store::now_ms()) {
+        if self.elapsed_loop(state, state.now()) {
             return Err("task-iteration-limit".into());
         }
         self.bind_work(input, state, task.id(), Vec::new(), Some(P::NODE))
     }
 
+    /// Commit the result of work issued by this execution.
+    ///
+    /// # Errors
+    /// A stale or foreign ticket is rejected before advancing the clock.
+    /// A valid ticket can become stale if an eligible timer interrupts its work.
     pub fn commit<P: Producer<D>>(
         &self,
         state: &mut LiveState<D>,
         completion: Completion<D, P>,
     ) -> Result<(), String> {
+        let now = crate::store::now_ms();
+        if state.boundaries.is_some() && self.waiting_until(state).is_some_and(|at| at <= now) {
+            self.validate_ticket(state, &[], &completion.ticket)?;
+            self.resume_due(&completion.ticket.input, state, now)?;
+        }
         self.accept(state, &[], completion)
     }
 
@@ -98,9 +125,58 @@ impl<D: GraphData> GraphDefinition<D> {
         state: &mut LiveState<D>,
         task: Runnable,
     ) -> Result<(), String> {
-        self.check_loop_bounds(state, crate::store::now_ms())?;
+        self.step_with_clock(input, state, task, None)
+    }
+
+    /// Execute at a controlled instant, processing eligible timers first.
+    ///
+    /// # Errors
+    /// Returns an error for a non-positive Unix millisecond timestamp, an
+    /// invalid activation or a failed graph transition.
+    pub fn step_at(
+        &self,
+        input: &D::Value,
+        state: &mut LiveState<D>,
+        task: Runnable,
+        at_ms: i64,
+    ) -> Result<(), String> {
+        Self::validate_time(at_ms)?;
+        self.step_with_clock(input, state, task, Some(at_ms))
+    }
+
+    fn step_with_clock(
+        &self,
+        input: &D::Value,
+        state: &mut LiveState<D>,
+        task: Runnable,
+        clock: Option<i64>,
+    ) -> Result<(), String> {
+        let now = clock.unwrap_or_else(crate::store::now_ms);
+        self.check_loop_bounds(state, now)?;
+        let due = |state: &LiveState<D>, now| {
+            state.boundaries.is_some() && self.waiting_until(state).is_some_and(|at| at <= now)
+        };
+        let active = |state: &LiveState<D>| state.ready.iter().any(|token| token.id == task.id());
+        if due(state, now) && active(state) {
+            self.resume_due(input, state, now)?;
+            if !active(state) {
+                return Ok(());
+            }
+        }
         let work = self.bind_work::<()>(input, state, task.id(), Vec::new(), None)?;
-        self.accept(state, &[], work.execute()?)
+        let result = work.execute();
+        let now = clock.unwrap_or_else(crate::store::now_ms);
+        if due(state, now) {
+            self.resume_due(input, state, now)?;
+            if !active(state) {
+                return Ok(());
+            }
+        }
+        let result = result?;
+        state.inner.clock = clock;
+        let accepted = self.accept(state, &[], result);
+        state.inner.clock = None;
+        accepted
     }
 
     pub(crate) fn bind_work<P>(
@@ -155,35 +231,39 @@ impl<D: GraphData> GraphDefinition<D> {
         })
     }
 
+    fn validate_ticket(
+        &self,
+        state: &LiveState<D>,
+        path: &[u64],
+        ticket: &Ticket<D>,
+    ) -> Result<(), String> {
+        self.check_identity(state)?;
+        if !Arc::ptr_eq(&ticket.execution, &state.execution)
+            || ticket.path != path
+            || !state
+                .ready
+                .iter()
+                .any(|token| token.id == ticket.id && token.node == ticket.node)
+        {
+            return Err("stale task completion".into());
+        }
+        Ok(())
+    }
+
     pub(crate) fn accept<P>(
         &self,
         state: &mut LiveState<D>,
         path: &[u64],
         completion: Completion<D, P>,
     ) -> Result<(), String> {
-        let Ticket {
-            execution,
-            id,
-            node,
-            input,
-            path: origin,
-        } = completion.ticket;
-        self.check_identity(state)?;
-        if !Arc::ptr_eq(&execution, &state.execution)
-            || origin != path
-            || !state
-                .ready
-                .iter()
-                .any(|token| token.id == id && token.node == node)
-        {
-            return Err("stale task completion".into());
-        }
-        if self.elapsed_loop(state, crate::store::now_ms()) {
+        self.validate_ticket(state, path, &completion.ticket)?;
+        let Ticket { id, input, .. } = completion.ticket;
+        if self.elapsed_loop(state, state.now()) {
             state
                 .inner
                 .finish(Err(GraphTerminal::Error("task-iteration-limit".into())));
             return Err("task-iteration-limit".into());
         }
-        self.complete_decoded_activation::<Task>(&input, state, id, completion.value)
+        self.complete_value(&input, state, id, completion.value)
     }
 }

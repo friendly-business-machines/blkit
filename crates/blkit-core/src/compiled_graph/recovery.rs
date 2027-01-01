@@ -48,16 +48,29 @@ impl<D: GraphData> GraphDefinition<D> {
             pending.extend(
                 self.links
                     .iter()
-                    .filter(|edge| edge.source == name)
-                    .map(|edge| edge.target),
+                    .enumerate()
+                    .filter(|(i, edge)| {
+                        edge.source == name
+                            && self.boundary(*i).is_none_or(|event| event.interrupting)
+                    })
+                    .map(|(_, edge)| edge.target),
             );
         }
         Ok(false)
     }
 
-    fn saved_role(&self, node: &str, role: &Role<D::Value>) -> Result<(), String> {
+    pub(super) fn saved_role(&self, node: &str, role: &Role<D::Value>) -> Result<(), String> {
         use GraphNodeKind as Kind;
         match (role, self.node_kind(node)?) {
+            (Role::BoundaryEntry { link }, _)
+                if self.boundary(*link).is_some()
+                    && self
+                        .links
+                        .get(*link)
+                        .is_some_and(|edge| edge.target == node) =>
+            {
+                Ok(())
+            }
             (Role::Ai(_), Kind::Ai(_))
             | (Role::Http(_), Kind::Http(_))
             | (Role::Task, Kind::Task(_) | Kind::TaskWithCancel(..) | Kind::AsyncTask(_))
@@ -126,7 +139,10 @@ impl<D: GraphData> GraphDefinition<D> {
         let mut observed = HashMap::new();
         let check_path =
             |path: &[Route], target: &str, id: u64, observed: &mut HashMap<(u64, usize), u64>| {
-                if !self.on_route(None, path.first().map_or(target, |r| &r.split))? {
+                let side = path
+                    .first()
+                    .is_some_and(|r| self.boundary(r.index).is_some_and(|e| !e.interrupting));
+                if !side && !self.on_route(None, path.first().map_or(target, |r| &r.split))? {
                     return Err("missing split ancestry".to_string());
                 }
                 for (position, route) in path.iter().enumerate() {
@@ -134,10 +150,16 @@ impl<D: GraphData> GraphDefinition<D> {
                         .get(position + 1)
                         .map_or((target, id), |next| (next.split.as_str(), next.generation));
                     if route.generation >= upper
-                        || !state
-                            .selected
-                            .get(&format!("{}#{}", route.split, route.generation))
-                            .is_some_and(|selected| selected.contains(&route.index))
+                        || !(side
+                            && position == 0
+                            && state
+                                .boundaries
+                                .as_ref()
+                                .is_some_and(|events| events.sides.contains_key(&route.generation)))
+                            && !state
+                                .selected
+                                .get(&format!("{}#{}", route.split, route.generation))
+                                .is_some_and(|selected| selected.contains(&route.index))
                         || !self.on_route(Some(route), next)?
                     {
                         return Err("invalid branch path".to_string());
@@ -211,7 +233,11 @@ impl<D: GraphData> GraphDefinition<D> {
             }
             // A completed join discards branch-local fields. A handled
             // exceptional child likewise does not supply a normal output.
-            if !matches!(self.node_kind(&token.node)?, GraphNodeKind::Join { .. })
+            if !self.events().iter().any(|e| {
+                self.links
+                    .get(e.link)
+                    .is_some_and(|l| l.source == token.incoming && l.target == token.node)
+            }) && !matches!(self.node_kind(&token.node)?, GraphNodeKind::Join { .. })
                 && !(matches!(
                     self.node_kind(&token.incoming)?,
                     GraphNodeKind::Subprocess { .. }
@@ -224,10 +250,15 @@ impl<D: GraphData> GraphDefinition<D> {
                 require(&token.incoming)?;
             }
             match (&mut token.role, location) {
+                (Role::BoundaryEntry { link }, Location::Pending)
+                    if self.links[*link].source == token.incoming =>
+                {
+                    continue;
+                }
                 (Role::Timer, Location::Waiting) | (Role::Continuation, Location::Pending) => {
                     continue;
                 }
-                (Role::Timer | Role::Continuation, _)
+                (Role::Timer | Role::Continuation | Role::BoundaryEntry { .. }, _)
                 | (_, Location::Waiting | Location::Pending) => {
                     return Err(context("activation in wrong queue".into()));
                 }
@@ -307,6 +338,7 @@ impl<D: GraphData> GraphDefinition<D> {
                 return Err(format!("unaccounted branch for {key}"));
             }
         }
+        self.restore_events(state, &mut ids, &observed)?;
         self.restore_children(state, definitions, &running_children)?;
         self.restore_finish(state, definitions)
     }
@@ -347,7 +379,7 @@ impl<D: GraphData> GraphDefinition<D> {
         Ok(())
     }
 
-    fn valid_field(&self, name: &str, batch: bool) -> bool {
+    pub(super) fn valid_field(&self, name: &str, batch: bool) -> bool {
         self.node_kind(name).is_ok_and(|kind| match kind {
             GraphNodeKind::MultiInstance { .. } | GraphNodeKind::AsyncMultiInstance { .. } => batch,
             GraphNodeKind::Ai(_)

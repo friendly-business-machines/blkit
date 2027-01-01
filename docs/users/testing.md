@@ -199,3 +199,83 @@ Use [the offline AI examples](ai.md) to match task inputs, attach a file to a
 case and compare a generated report byte for byte. Select each script with
 `use_mock`. A missing fixture or an exhausted sequence fails the case.
 No model installation or service account is required.
+
+## Act while an activity is running
+
+Use a gateway to choose a path when execution reaches the gateway.
+Use an attached event when the decision can change while an activity
+is running or waiting. The examples in `examples/boundary-events/`
+form a single project. From the checkout root, run the following commands.
+All provider responses come from local scripts.
+
+```sh
+cargo run -p blkit-cli -- test examples/boundary-events
+cargo run -p blkit-cli -- test examples/boundary-events --case concurrent_price
+cargo run -p blkit-cli -- test examples/boundary-events --case reminder_keeps_request
+cargo run -p blkit-cli -- test examples/boundary-events --case rejected_postcode
+```
+
+### Change a decision before the join
+
+In `concurrent.bl`, approval
+and pricing start in parallel. The condition attached to approval reads
+`price.result > 0`. The process enables it with
+`flow approval.priced -> fallback;`. The condition waits for the sibling
+to publish a value. A published null is available for nullable expressions.
+A branch that an OR split skipped supplies no value. Each split visit
+starts fresh. The predicate can see sibling values before the join, while
+ordinary bindings still need a value on their own path.
+
+With an amount of 9, pricing interrupts the open request. The fallback adds
+one and supplies the original left join input. The test checks both 10 and
+9 in the result without submitting an answer. With an amount of zero,
+`keep_request` submits an answer and checks that the ordinary path uses it.
+An interrupting condition that is already true on entry skips dispatch.
+A continuing condition can fire again after it observes false and then true.
+
+### Send a reminder and keep the request open
+
+In `approval.bl`, a one-second
+timer creates a second request. The test answers the reminder first and
+then answers the original approval. Each request keeps its own ID. The
+reminder ends at `boundary_end notified {}`. If approval finishes first,
+publication of the result waits for the reminder branch.
+
+A scheduled wake and pending input can coexist in `waiting`. A response
+can wake the worker early. After a continuing timer fires once, the host
+can return to `waiting-for-input`. A restart preserves the due instant.
+A committed reply protects that request from a later interrupt. If the
+interrupt wins first, the request disappears and a late submission fails.
+Refresh the instance after an SSE change notification.
+
+### Handle a final failure
+
+In `carrier.bl`, a simulated
+422 selects the first matching error filter. Its fallback follows the
+filtered route. Both the rejection case and the delayed-call case check
+that the carrier was contacted once. A timer can interrupt a call, but
+the carrier might already have processed it. Preserve provider idempotency
+and reconcile uncertain submissions before taking further action.
+
+The `retry_before_filter` case receives 503 and then 422. The first
+POST might have succeeded, so the process still takes the uncertain
+route and requests reconciliation. The test checks both calls.
+
+Error filters run after the existing retry policy. Use the modeled
+`outcome` and `reason`, plus nullable `status` for HTTP and AI.
+A child error exposes its terminal name as the reason. Cancellation,
+ownership loss and the enclosing deadline stay outside error handling.
+Keep existing `on` handlers or switch the error family for that host to
+qualified flows. Child `on cancel` and `on terminate` remain independent.
+
+In `triage.bl`, an entry condition sends a nonempty message straight to
+classification. A refusal selects the first error route. An uncertain
+response reaches the fallback. The delayed case interrupts inference
+after one submission. In `child.bl`, a named child error selects the
+filtered handler, while a child cancellation uses `on cancel`.
+
+Deploy supporting workers before starting a new process version with
+boundaries. Existing graphs keep their checkpoint format. To roll back,
+direct new starts to the previous version and keep matching workers for
+in-progress instances until they drain. Preserve their checkpoints and
+pending requests.

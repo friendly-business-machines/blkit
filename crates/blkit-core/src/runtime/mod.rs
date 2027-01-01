@@ -159,7 +159,9 @@ fn complete_request_with_ended<D: GraphData>(
         response,
     )?;
     let mut ended = Vec::new();
-    resolve_children(graph, input, &mut next, definitions, &[], &mut ended)?;
+    if !next.has_boundaries() {
+        resolve_children(graph, input, &mut next, definitions, &[], &mut ended)?;
+    }
     *state = next;
     Ok(ended)
 }

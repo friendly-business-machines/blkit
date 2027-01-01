@@ -49,7 +49,24 @@ pub enum PeerKind {
 }
 
 #[derive(Debug)]
+pub struct Boundary {
+    pub name: String,
+    pub host: String,
+    pub interrupting: bool,
+    pub trigger: Trigger,
+}
+
+#[derive(Debug)]
+pub enum Trigger {
+    Condition(Expr),
+    Timer(std::time::Duration),
+    Error(Option<Expr>),
+}
+
+#[derive(Debug)]
 pub struct SourceGraph {
+    /// Qualified edges retain their position among all control flows.
+    pub events: std::collections::BTreeMap<usize, String>,
     pub flows: Vec<(String, String)>,
     pub routes: Vec<Route>,
     pub bindings: Vec<Binding>,
@@ -288,6 +305,7 @@ pub fn parse_source(
     let mut retry = None;
     let mut deadline = None;
     let mut graph = SourceGraph {
+        events: Default::default(),
         flows: Vec::new(),
         routes: Vec::new(),
         bindings: Vec::new(),
@@ -452,14 +470,27 @@ pub fn parse_source(
                 } else {
                     (target, None, false, None, None)
                 };
+            if let Some((host, event)) = source.split_once('.') {
+                if !crate::identifier(host)
+                    || !crate::identifier(event)
+                    || !crate::identifier(target)
+                    || condition.is_some()
+                    || fallback
+                    || label.is_some()
+                    || outcome.is_some()
+                {
+                    return Err(format!("invalid qualified flow: {statement}"));
+                }
+                graph.events.insert(graph.flows.len(), event.into());
+                graph.flows.push((host.into(), target.into()));
+                continue;
+            }
             if !crate::identifier(source) || !crate::identifier(target) {
                 return Err(format!("invalid flow: {statement}"));
             }
-            if graph
-                .flows
-                .iter()
-                .any(|(from, to)| from == source && to == target)
-            {
+            if graph.flows.iter().enumerate().any(|(i, (from, to))| {
+                !graph.events.contains_key(&i) && from == source && to == target
+            }) {
                 return Err(format!("duplicate flow: {source} -> {target}"));
             }
             if condition.is_some() || fallback || label.is_some() || outcome.is_some() {
@@ -751,7 +782,15 @@ enum GraphStatement {
         Vec<(String, (String, chumsky::span::SimpleSpan))>,
     ),
     Multi(String, Expr, String),
-    Flow(String, String, Option<Expr>, Option<FlowModifier>),
+    Flow(
+        String,
+        Option<String>,
+        String,
+        Option<Expr>,
+        Option<FlowModifier>,
+    ),
+    Predicate(Expr),
+    Interrupting(bool),
     Bind(String, String, String, String),
 }
 
@@ -806,6 +845,7 @@ fn graph_statement<'a>(
     let reference = choice((
         word(source, "process").to("process"),
         word(source, "split").to("split"),
+        word(source, "attached_to").to("attached_to"),
     ))
     .then(name.clone())
     .map(|(kind, name)| GraphStatement::Reference(kind.into(), name));
@@ -862,6 +902,15 @@ fn graph_statement<'a>(
         .then(expr.clone())
         .then(name.clone())
         .map(|((node, items), mode)| GraphStatement::Multi(node, items, mode));
+    let predicate = word(source, "when")
+        .ignore_then(expr.clone())
+        .map(GraphStatement::Predicate);
+    let interrupting = word(source, "interrupting")
+        .ignore_then(choice((
+            word(source, "true").to(true),
+            word(source, "false").to(false),
+        )))
+        .map(GraphStatement::Interrupting);
     let modifier = choice((
         word(source, "when")
             .ignore_then(expr)
@@ -874,13 +923,6 @@ fn graph_statement<'a>(
             .ignore_then(name.clone())
             .map(|name| (None, Some(FlowModifier::Outcome(name)))),
     ));
-    let flow = word(source, "flow")
-        .ignore_then(edge(source, name.clone(), name.clone()))
-        .then(modifier.or_not())
-        .map(|((source, target), modifier)| {
-            let (condition, tail) = modifier.unwrap_or_default();
-            GraphStatement::Flow(source, target, condition, tail)
-        });
     let dotted = name
         .clone()
         .map_with(|value, extra| (value, extra.span()))
@@ -892,6 +934,17 @@ fn graph_statement<'a>(
             } else {
                 Err(Rich::custom(extra.span(), "invalid binding port"))
             }
+        });
+    let endpoint = dotted
+        .clone()
+        .map(|(host, event)| (host, Some(event)))
+        .or(name.clone().map(|host| (host, None)));
+    let flow = word(source, "flow")
+        .ignore_then(edge(source, endpoint, name.clone()))
+        .then(modifier.or_not())
+        .map(|(((source, event), target), modifier)| {
+            let (condition, tail) = modifier.unwrap_or_default();
+            GraphStatement::Flow(source, event, target, condition, tail)
         });
     let bind = word(source, "bind")
         .ignore_then(edge(
@@ -918,6 +971,8 @@ fn graph_statement<'a>(
     choice((
         port.boxed(),
         prompt.boxed(),
+        predicate.boxed(),
+        interrupting.boxed(),
         reference.boxed(),
         duration.boxed(),
         retry.boxed(),
@@ -1000,6 +1055,66 @@ fn statements(
     errors.map_or(Ok((parsed, damaged)), Err)
 }
 
+pub(crate) fn parse_boundary(
+    source: &str,
+    kind: &str,
+    name: &str,
+    body: &[crate::compiler::BodyItem],
+) -> Result<Option<Boundary>, crate::compiler::CompilerError> {
+    let (items, damaged) = statements(source, body)?;
+    if damaged {
+        return Ok(None);
+    }
+    let (mut host, mut mode, mut predicate, mut delay) = (None, None, None, None);
+    for item in items {
+        match item {
+            GraphStatement::Reference(key, value) if key == "attached_to" && host.is_none() => {
+                host = Some(value)
+            }
+            GraphStatement::Interrupting(value) if mode.is_none() => mode = Some(value),
+            GraphStatement::Predicate(value) if predicate.is_none() && kind != "boundary_timer" => {
+                predicate = Some(value)
+            }
+            GraphStatement::Duration(value, span)
+                if kind == "boundary_timer" && delay.is_none() =>
+            {
+                delay = Some(
+                    duration(&value)
+                        .ok()
+                        .filter(|duration| {
+                            !duration.is_zero() && i64::try_from(duration.as_millis()).is_ok()
+                        })
+                        .ok_or_else(|| {
+                            crate::compiler::CompilerError::located(
+                                "boundary_timer duration must be positive and fit milliseconds",
+                                span.into_range(),
+                            )
+                        })?,
+                );
+            }
+            _ => return Err("invalid or duplicate boundary property".into()),
+        }
+    }
+    let host = host.ok_or("missing attached_to")?;
+    let trigger = match kind {
+        "boundary_condition" => Trigger::Condition(predicate.ok_or("missing when")?),
+        "boundary_timer" => Trigger::Timer(delay.ok_or("missing duration")?),
+        _ => {
+            if mode == Some(false) {
+                return Err("boundary_error must interrupt".into());
+            }
+            mode = Some(true);
+            Trigger::Error(predicate)
+        }
+    };
+    Ok(Some(Boundary {
+        name: name.into(),
+        host,
+        trigger,
+        interrupting: mode.ok_or("missing interrupting mode")?,
+    }))
+}
+
 pub(crate) fn parse_peer_tokens(
     source: &str,
     kind: &str,
@@ -1078,6 +1193,9 @@ pub(crate) fn parse_peer_tokens(
         return Ok(None);
     }
     let kind = match kind {
+        "boundary_end" => PeerKind::Terminal {
+            kind: "BoundaryEnd",
+        },
         "start_event" => PeerKind::Start { outputs },
         "end_event" => PeerKind::End { inputs },
         "input_request" if !outputs.is_empty() => PeerKind::InputRequest {
@@ -1161,6 +1279,7 @@ pub(crate) fn parse_source_tokens(
     let mut retry = None;
     let mut deadline = None;
     let mut graph = SourceGraph {
+        events: Default::default(),
         flows: vec![],
         routes: vec![],
         bindings: vec![],
@@ -1277,10 +1396,20 @@ pub(crate) fn parse_source_tokens(
                     parallel: mode == "parallel",
                 });
             }
-            GraphStatement::Flow(from, to, condition, tail) => {
+            GraphStatement::Flow(from, event, to, condition, tail) => {
+                if let Some(event) = event {
+                    if condition.is_some() || tail.is_some() {
+                        return Err(
+                            format!("qualified flow {from}.{event} cannot have modifiers").into(),
+                        );
+                    }
+                    graph.events.insert(graph.flows.len(), event);
+                    graph.flows.push((from, to));
+                    continue;
+                }
                 // Distinct AI outcomes may converge on a single review step.
                 for (index, (a, b)) in graph.flows.iter().enumerate() {
-                    if a != &from || b != &to {
+                    if a != &from || b != &to || graph.events.contains_key(&index) {
                         continue;
                     }
                     let previous = graph

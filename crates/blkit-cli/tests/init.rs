@@ -354,6 +354,18 @@ fn init_guidance_non_utf8_or_control_ancestors_use_escaped_identity_and_manual_e
             .env("PATH", "")
             .output()
             .unwrap();
+        // APFS rejects invalid UTF-8 in a path component (Darwin EILSEQ).
+        // Keep testing manual guidance on filesystems that can represent it.
+        #[cfg(target_os = "macos")]
+        if std::str::from_utf8(ancestor).is_err()
+            && !output.status.success()
+            && let Err(error) = fs::create_dir(directory.parent().unwrap())
+            && error.raw_os_error() == Some(92)
+        {
+            assert_init_failure(&output, "os error 92");
+            assert_no_new_output(&directory, "");
+            continue;
+        }
         assert_guidance(&output, "my-app");
         let stdout = std::str::from_utf8(&output.stdout).unwrap();
         assert_eq!(
@@ -1623,7 +1635,14 @@ fn init_rejects_non_utf8_directory_names_without_writing() {
         fs::create_dir(&base).unwrap();
         let directory = base.join(OsStr::from_bytes(b"invalid-\xff"));
         if existing {
-            fs::create_dir(&directory).unwrap();
+            let created = fs::create_dir(&directory);
+            // An existing invalid byte name cannot be made on APFS.
+            #[cfg(target_os = "macos")]
+            if matches!(&created, Err(error) if error.raw_os_error() == Some(92)) {
+                assert_eq!(fs::read_dir(&base).unwrap().count(), 0);
+                continue;
+            }
+            created.unwrap();
             fs::write(directory.join("keep"), b"user data").unwrap();
         }
         let result = Command::new(env!("CARGO_BIN_EXE_blkit"))

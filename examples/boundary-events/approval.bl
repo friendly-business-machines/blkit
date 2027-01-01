@@ -1,0 +1,22 @@
+namespace reminders;
+version "1";
+
+start_event start {}
+input_request review { prompt "Approve?"; output approved: Bool; }
+input_request receipt { prompt "Reminder seen?"; output seen: Bool; }
+end_event done { input approved: Bool; }
+boundary_end notified {}
+
+boundary_timer reminder {
+  attached_to review;
+  duration "1s";
+  interrupting false;
+}
+
+process approve {
+  flow start -> review;
+  flow review -> done;
+  flow review.reminder -> receipt;
+  flow receipt -> notified;
+  bind review.approved -> done.approved;
+}

@@ -72,6 +72,18 @@ pub(super) fn resolve_children<D: GraphData>(
             .ok_or("missing child activation")?;
         let now = crate::store::now_ms();
         nested.checkpoint.ensure_supported()?;
+        let mut child_path = path.to_vec();
+        child_path.push(id);
+        if nested.checkpoint.has_boundaries()
+            && (nested.checkpoint.outcome().is_some() || nested.checkpoint.terminal().is_some())
+        {
+            if nested.checkpoint.terminal().is_some() {
+                ended.push(child_path);
+            }
+            graph.finish_child(input, state, id)?;
+            changed = true;
+            continue;
+        }
         if nested.deadline_at_ms.is_some_and(|at| at <= now) {
             nested
                 .checkpoint
@@ -92,8 +104,6 @@ pub(super) fn resolve_children<D: GraphData>(
             child.resume_due(&nested.input, &mut nested.checkpoint, now)?;
             changed = true;
         }
-        let mut child_path = path.to_vec();
-        child_path.push(id);
         changed |= resolve_children(
             child,
             &nested.input,
@@ -102,12 +112,16 @@ pub(super) fn resolve_children<D: GraphData>(
             &child_path,
             ended,
         )?;
-        if nested.checkpoint.terminal().is_some() {
-            ended.push(child_path);
-        }
         if nested.checkpoint.outcome().is_some() || nested.checkpoint.terminal().is_some() {
-            graph.finish_child(input, state, id)?;
             changed = true;
+            // Commit the child's closed request IDs before returning its
+            // result. Removing the scope here would bypass the reply fence.
+            if !nested.checkpoint.has_boundaries() {
+                if nested.checkpoint.terminal().is_some() {
+                    ended.push(child_path);
+                }
+                graph.finish_child(input, state, id)?;
+            }
         }
     }
     Ok(changed)
@@ -362,4 +376,74 @@ fn http_backoff_respects_child_suspension_and_capacity() {
         nested_wake(&graph, &parent, &definitions).unwrap(),
         Some(at + 100)
     );
+}
+
+#[cfg(all(test, feature = "local-persistence"))]
+#[tokio::test]
+async fn boundary_child_timer_cannot_hide_an_accepted_reply_on_return() {
+    use crate::fixture::boundary_graph;
+    use serde_json::json;
+    let mut parent = boundary_graph();
+    parent.name = "parent";
+    parent.links.truncate(2);
+    parent.nodes[1].kind = GraphNodeKind::Subprocess {
+        process: "boundary_test",
+        input: Arc::new(|_, _| Ok(Value::Null)),
+    };
+    let child = boundary_graph();
+    let mut state = parent.checkpoint(&Value::Null).unwrap();
+    let id = parent.ready_activations(&state)[0].0;
+    let entered = parent.activation_started_at(&state, id).unwrap();
+    parent
+        .initialize_child(
+            &mut state,
+            id,
+            ChildActivation {
+                process: "boundary_test".into(),
+                input: Value::Null,
+                checkpoint: Box::new(child.checkpoint_at(&Value::Null, 1000).unwrap()),
+                entered_at_ms: entered,
+                first_claimed_at_ms: Some(entered),
+                attempt: 1,
+                first_failure_at_ms: None,
+                next_eligible_at_ms: None,
+                deadline_at_ms: None,
+            },
+        )
+        .unwrap();
+    let definitions = Definitions::from([(
+        ("test".into(), "1".into(), "boundary_test".into()),
+        Arc::new(child),
+    )]);
+    let dir = tempfile::tempdir().unwrap();
+    let store = LocalStore::open(&dir.path().join("reply")).await.unwrap();
+    let mut job = Instance::new("both", "test", "1", "parent", Value::Null);
+    job.checkpoint = Some(state.snapshot().unwrap());
+    store.create(&job).await.unwrap();
+    let request = state.requests()[0].id.clone();
+    let mut next = state.fork();
+    assert!(
+        resolve_children(
+            &parent,
+            &Value::Null,
+            &mut next,
+            &definitions,
+            &[],
+            &mut vec![]
+        )
+        .unwrap()
+    );
+    store
+        .accept_response_with_attachments("both", &request, &json!({"proceed":true}), &[])
+        .await
+        .unwrap();
+    let proposed = next.snapshot().unwrap();
+    assert_eq!(
+        store
+            .commit_checkpoint("both", &proposed)
+            .await
+            .unwrap_err(),
+        crate::store::REPLY_WON
+    );
+    assert_eq!(store.answers("both").await.unwrap()[0].0, request);
 }

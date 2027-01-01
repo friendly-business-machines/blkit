@@ -262,6 +262,14 @@ fn child_deadline<V, F>(
     deadline
 }
 
+// Reload replies without spending a retry if another writer won the race.
+async fn publish_transition(context: &Context, snapshot: &GraphCheckpoint) -> Result<bool, String> {
+    match context.checkpoint(snapshot).await {
+        Err(error) if error == crate::store::REPLY_WON => Ok(false),
+        result => result.map(|()| true),
+    }
+}
+
 pub(super) async fn execute_named<D: GraphData>(
     graph: &GraphDefinition<D>,
     input: &D::Value,
@@ -277,35 +285,31 @@ pub(super) async fn execute_named<D: GraphData>(
     checkpoint.ensure_supported()?;
     let mut tasks = JoinSet::new();
     let mut in_flight = HashSet::new();
-    let mut scopes = HashMap::new();
+    let mut scopes: HashMap<usize, (Vec<u64>, u64)> = HashMap::new();
     let mut task_ids = HashMap::new();
+    let mut deferred = None;
     'drive: loop {
         graph.check_loop_bounds(&mut checkpoint, crate::store::now_ms())?;
-        let mut next = checkpoint.fork();
-        let mut ended = Vec::new();
-        if resolve_children(graph, input, &mut next, definitions, &[], &mut ended)? {
-            signal_child_scopes(context, &ended, &mut scopes, &mut in_flight).await;
-            context.checkpoint(&next.snapshot()?).await?;
-            checkpoint = next;
-            continue;
-        }
-        if let Some(terminal) = checkpoint.terminal() {
-            return Ok(NamedOutcome::Terminal(terminal.clone()));
-        }
-        if let Some(result) = checkpoint.outcome() {
-            return Ok(NamedOutcome::Completed(D::result(
-                crate::compiled_graph::End(result),
-            )?));
-        }
-        if graph
-            .waiting_until(&checkpoint)
-            .is_some_and(|at| at <= crate::store::now_ms())
-        {
-            let mut next = checkpoint.fork();
-            graph.resume_due(input, &mut next, crate::store::now_ms())?;
-            context.checkpoint(&next.snapshot()?).await?;
-            checkpoint = next;
-            continue;
+        // Only cancel work once the checkpoint replacing it is durable.
+        let revoked: Vec<_> = scopes
+            .iter()
+            .filter_map(|(&key, (path, id))| (!checkpoint.active_work(path, *id)).then_some(key))
+            .collect();
+        if !revoked.is_empty() {
+            let mut running = context.state.lock().await;
+            let mut hooks = vec![];
+            for key in revoked {
+                if let Some(item) = scopes.remove(&key) {
+                    in_flight.remove(&item);
+                }
+                if let Some(hook) = running.in_flight.remove(&key) {
+                    hooks.push(hook);
+                }
+            }
+            drop(running);
+            for hook in hooks {
+                hook();
+            }
         }
         let outstanding = checkpoint.requests();
         if !outstanding.is_empty() {
@@ -325,12 +329,17 @@ pub(super) async fn execute_named<D: GraphData>(
             };
             #[cfg(not(feature = "remote-persistence"))]
             let remote_answers: Vec<(String, Value)> = Vec::new();
-            if let Some((id, response)) = local_answers
-                .into_iter()
-                .chain(remote_answers)
-                .find(|(id, _)| outstanding.iter().any(|request| request.id == *id))
+            let mut answers = local_answers;
+            answers.extend(remote_answers);
+            if let Some(index) = answers
+                .iter()
+                .position(|(id, _)| outstanding.iter().any(|request| request.id == *id))
             {
+                let (id, response) = answers.remove(index);
                 let mut next = checkpoint.fork();
+                for (other, _) in answers {
+                    next.inner.mark_answered(&other);
+                }
                 let ended = complete_request_with_ended(
                     graph,
                     definitions,
@@ -342,11 +351,14 @@ pub(super) async fn execute_named<D: GraphData>(
                 let snapshot = next.snapshot()?;
                 #[cfg(feature = "local-persistence")]
                 if let Some(store) = &context.store {
-                    store.consume_response(&context.id, &id, &snapshot).await?;
+                    match store.consume_response(&context.id, &id, &snapshot).await {
+                        Err(error) if error == crate::store::REPLY_WON => continue 'drive,
+                        result => result?,
+                    }
                 }
                 #[cfg(feature = "remote-persistence")]
-                if let Some(claim) = &context.claim
-                    && !claim
+                if let Some(claim) = &context.claim {
+                    match claim
                         .store
                         .consume_response(
                             &context.id,
@@ -355,18 +367,55 @@ pub(super) async fn execute_named<D: GraphData>(
                             &id,
                             &snapshot,
                         )
-                        .await?
-                {
-                    return Err("lost claim before consuming response".into());
+                        .await
+                    {
+                        Err(error) if error == crate::store::REPLY_WON => continue 'drive,
+                        Ok(true) => {}
+                        Ok(false) => return Err("lost claim before consuming response".into()),
+                        Err(error) => return Err(error),
+                    }
                 }
                 signal_child_scopes(context, &ended, &mut scopes, &mut in_flight).await;
                 checkpoint = next;
                 continue;
             }
         }
+        if graph
+            .waiting_until(&checkpoint)
+            .is_some_and(|at| at <= crate::store::now_ms())
+        {
+            let mut next = checkpoint.fork();
+            graph.resume_due(input, &mut next, crate::store::now_ms())?;
+            if !publish_transition(context, &next.snapshot()?).await? {
+                continue 'drive;
+            }
+            checkpoint = next;
+            continue;
+        }
+        let mut next = checkpoint.fork();
+        let mut ended = Vec::new();
+        if resolve_children(graph, input, &mut next, definitions, &[], &mut ended)? {
+            if !publish_transition(context, &next.snapshot()?).await? {
+                continue 'drive;
+            }
+            signal_child_scopes(context, &ended, &mut scopes, &mut in_flight).await;
+            checkpoint = next;
+            continue;
+        }
+        if let Some(terminal) = checkpoint.terminal() {
+            return Ok(NamedOutcome::Terminal(terminal.clone()));
+        }
+        if let Some(result) = checkpoint.outcome() {
+            return Ok(NamedOutcome::Completed(D::result(
+                crate::compiled_graph::End(result),
+            )?));
+        }
         let mut work = Vec::new();
         collect_ready(graph, input, &checkpoint, &[], definitions, &mut work)?;
-        if tasks.is_empty() && work.is_empty() && !nested_pending(graph, &checkpoint, definitions)?
+        if deferred.is_none()
+            && tasks.is_empty()
+            && work.is_empty()
+            && !nested_pending(graph, &checkpoint, definitions)?
         {
             if let Some(wake) = nested_wake(graph, &checkpoint, definitions)? {
                 if !context.wait_until(&checkpoint.snapshot()?, wake).await? {
@@ -427,6 +476,9 @@ pub(super) async fn execute_named<D: GraphData>(
             ai,
         } in work
         {
+            if deferred.is_some() {
+                break;
+            }
             if in_flight.contains(&(path.clone(), activation)) {
                 continue;
             }
@@ -452,7 +504,11 @@ pub(super) async fn execute_named<D: GraphData>(
                 Err(error) => return Err(error.to_string()),
             };
             // A loop can expire while the worker waits for capacity.
-            if owner.elapsed_loop(live, crate::store::now_ms()) {
+            if owner.elapsed_loop(live, crate::store::now_ms())
+                || (checkpoint.has_boundaries()
+                    && future_wake(graph, &checkpoint, definitions)?
+                        .is_some_and(|wake| wake <= crate::store::now_ms()))
+            {
                 continue 'drive;
             }
 
@@ -497,7 +553,9 @@ pub(super) async fn execute_named<D: GraphData>(
                     ));
                 }
                 if dispatch.is_ok() {
-                    context.checkpoint(&next.snapshot()?).await?;
+                    if !publish_transition(context, &next.snapshot()?).await? {
+                        continue 'drive;
+                    }
                     checkpoint = next;
                 }
                 // Route a committed unhandled failure through the ordinary
@@ -520,7 +578,7 @@ pub(super) async fn execute_named<D: GraphData>(
                     state.next += 1;
                     in_flight.insert((path.clone(), activation));
                     scopes.insert(key, (path, activation));
-                    let handle = tasks.spawn(async move {
+                    let send = async move {
                         let _permit = permit;
                         let result = match dispatch {
                             Ok(Dispatch::Http(call)) => {
@@ -530,7 +588,12 @@ pub(super) async fn execute_named<D: GraphData>(
                             Err(error) => Err(error),
                         };
                         (key, result)
-                    });
+                    };
+                    // A spawned provider checks the same absolute deadline
+                    // and retry window as the worker that reserved it.
+                    #[cfg(feature = "remote-persistence")]
+                    let send = crate::store::inherit_clock(send);
+                    let handle = tasks.spawn(send);
                     task_ids.insert(handle.id(), key);
                     state
                         .in_flight
@@ -567,7 +630,9 @@ pub(super) async fn execute_named<D: GraphData>(
                 task_ids.insert(handle.id(), key);
             }
         }
-        let completed = if nested_pending(graph, &checkpoint, definitions)? {
+        let completed = if let Some(done) = deferred.take() {
+            done
+        } else if nested_pending(graph, &checkpoint, definitions)? {
             if let Some(done) = tasks.try_join_next_with_id() {
                 done
             } else {
@@ -582,7 +647,9 @@ pub(super) async fn execute_named<D: GraphData>(
                 }
                 let mut next = checkpoint.fork();
                 resume_nested_pending(graph, input, &mut next, definitions)?;
-                context.checkpoint(&next.snapshot()?).await?;
+                if !publish_transition(context, &next.snapshot()?).await? {
+                    continue 'drive;
+                }
                 checkpoint = next;
                 drop(state);
                 tokio::task::yield_now().await;
@@ -600,6 +667,15 @@ pub(super) async fn execute_named<D: GraphData>(
                 _ = context.response_notified() => continue 'drive,
             }
         };
+        // A task and its wake can become ready together. Keep the ticket until
+        // eligible timers have been committed and revoked scopes reconciled.
+        if checkpoint.has_boundaries()
+            && future_wake(graph, &checkpoint, definitions)?
+                .is_some_and(|at| at <= crate::store::now_ms())
+        {
+            deferred = Some(completed);
+            continue 'drive;
+        }
         let (task_id, (key, result)) = match completed {
             Ok(completed) => completed,
             Err(error) => {
@@ -666,7 +742,9 @@ pub(super) async fn execute_named<D: GraphData>(
                             &mut in_flight,
                         )
                         .await;
-                        context.checkpoint(&next.snapshot()?).await?;
+                        if !publish_transition(context, &next.snapshot()?).await? {
+                            continue 'drive;
+                        }
                         checkpoint = next;
                         continue 'drive;
                     }
@@ -676,6 +754,22 @@ pub(super) async fn execute_named<D: GraphData>(
         };
         let mut next = checkpoint.fork();
         let target = nested_state::<D>(&mut next, &path)?;
+        // If a reply commits first, retry publication against the winning
+        // state without executing the task or contacting the provider again.
+        let retry = if checkpoint.has_boundaries() && !outstanding.is_empty() {
+            match &result {
+                Finished::Task(ticket) => Some(Finished::Task(ticket.retry_copy())),
+                Finished::Http(Ok(ticket)) => Some(Finished::Http(Ok(ticket.retry_copy()))),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        let mut defer = |result| {
+            scopes.insert(key, (path.clone(), activation));
+            in_flight.insert((path.clone(), activation));
+            deferred = Some(Ok((task_id, (key, Ok(result)))));
+        };
         match result {
             Finished::Task(result) => current_graph.accept(target, &path, result)?,
             Finished::Ai(result) => {
@@ -684,7 +778,7 @@ pub(super) async fn execute_named<D: GraphData>(
                         current_input,
                         target,
                         activation,
-                        result,
+                        &result,
                         &context.id,
                         inference,
                     )
@@ -707,9 +801,13 @@ pub(super) async fn execute_named<D: GraphData>(
                         return Err(error);
                     }
                 };
-                inference
-                    .settle(&written, context.try_checkpoint(&snapshot).await)
-                    .await?;
+                let committed = context.try_checkpoint(&snapshot).await;
+                if matches!(&committed, Err(error) if error==crate::store::REPLY_WON) {
+                    inference.discard(&written).await;
+                    defer(Finished::Ai(result));
+                    continue 'drive;
+                }
+                inference.settle(&written, committed).await?;
                 #[cfg(feature = "logging")]
                 _observation.committed(&context.id, _node, &activation_key);
                 checkpoint = next;
@@ -726,15 +824,21 @@ pub(super) async fn execute_named<D: GraphData>(
             )?,
         }
         let mut ended = Vec::new();
-        let advanced = resolve_children(graph, input, &mut next, definitions, &[], &mut ended)?;
-        signal_child_scopes(context, &ended, &mut scopes, &mut in_flight).await;
-        if tasks.is_empty() && !advanced && !nested_pending(graph, &next, definitions)? {
+        let advanced = !next.has_boundaries()
+            && resolve_children(graph, input, &mut next, definitions, &[], &mut ended)?;
+        if tasks.is_empty()
+            && !advanced
+            && !next.has_boundaries()
+            && !nested_pending(graph, &next, definitions)?
+        {
             let mut work = Vec::new();
             collect_ready(graph, input, &next, &[], definitions, &mut work)?;
             if work.is_empty() {
                 if let Some(wake) = nested_wake(graph, &next, definitions)? {
                     if !context.wait_until(&next.snapshot()?, wake).await? {
-                        context.checkpoint(&next.snapshot()?).await?;
+                        if !publish_transition(context, &next.snapshot()?).await? {
+                            continue 'drive;
+                        }
                         checkpoint = next;
                         continue;
                     }
@@ -742,7 +846,9 @@ pub(super) async fn execute_named<D: GraphData>(
                 }
                 if !next.requests().is_empty() {
                     if !context.release_input(&next.snapshot()?).await? {
-                        context.checkpoint(&next.snapshot()?).await?;
+                        if !publish_transition(context, &next.snapshot()?).await? {
+                            continue 'drive;
+                        }
                         checkpoint = next;
                         continue;
                     }
@@ -750,7 +856,13 @@ pub(super) async fn execute_named<D: GraphData>(
                 }
             }
         }
-        context.checkpoint(&next.snapshot()?).await?;
+        if !publish_transition(context, &next.snapshot()?).await? {
+            if let Some(result) = retry {
+                defer(result);
+            }
+            continue 'drive;
+        }
+        signal_child_scopes(context, &ended, &mut scopes, &mut in_flight).await;
         checkpoint = next;
     }
 }

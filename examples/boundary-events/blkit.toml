@@ -1,0 +1,4 @@
+[project]
+name = "boundary_events"
+blkit = "0.1.0"
+build_target = "server"

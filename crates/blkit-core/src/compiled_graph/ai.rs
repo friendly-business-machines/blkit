@@ -147,7 +147,12 @@ mod executor {
             definitions: &Definitions<D>,
             observations: &BTreeMap<String, Observation>,
         ) -> Result<(), String> {
-            for token in state.ready.iter().chain(&state.pending) {
+            for token in state
+                .ready
+                .iter()
+                .chain(&state.pending)
+                .chain(state.closed_activations())
+            {
                 let Role::Ai(phase) = &token.role else {
                     continue;
                 };
@@ -375,7 +380,7 @@ mod executor {
             input: &D::Value,
             state: &mut LiveState<D>,
             id: u64,
-            ticket: Ticket,
+            ticket: &Ticket,
             instance: &str,
             registry: &Registry,
         ) -> Result<(&'static str, Observation, Vec<FileRef>), String> {
@@ -439,11 +444,7 @@ mod executor {
             status: Option<u16>,
         ) -> Result<(), String> {
             let name = &state.ready[index].node;
-            let Some(link) = self
-                .links
-                .iter()
-                .find(|link| link.source == name && link.label == Some(reason.route()))
-            else {
+            let Some(link) = self.error_link(name, reason.route(), reason.code(), status)? else {
                 state.inner.ready[index].role = Role::Ai(Phase::Failed(reason));
                 return Ok(());
             };
@@ -456,6 +457,7 @@ mod executor {
                 .insert(token.id, (token.node.clone(), value.clone()));
             D::put(&mut token.values, &token.node, value.clone())?;
             D::put(&mut state.inner.completed, &token.node, value)?;
+            state.inner.close(token.id);
             self.enter(input, state, link, token.path, token.values, &mut 64)
         }
     }

@@ -1,0 +1,42 @@
+namespace offers;
+version "1";
+
+Pair = {left: Number, right: Number};
+start_event start { output amount: Number; }
+and_split fork {}
+input_request approval { prompt "Offer"; output amount: Number; }
+decision_task price {
+  input amount: Number;
+  output result: Number = compute;
+  literal_expression compute { output result: Number; expression amount; }
+}
+decision_task fallback {
+  input amount: Number;
+  output result: Number = compute;
+  literal_expression compute { output result: Number; expression amount + 1; }
+}
+and_join both { split fork; input left: Number; input right: Number; output result: Pair; }
+end_event done { input result: Pair; }
+
+boundary_condition priced {
+  attached_to approval;
+  interrupting true;
+  when price.result > 0;
+}
+
+process quote {
+  flow start -> fork;
+  flow fork -> approval as left;
+  flow fork -> price as right;
+  flow approval -> both;
+  flow approval.priced -> fallback;
+  flow fallback -> both;
+  flow price -> both;
+  flow both -> done;
+  bind start.amount -> price.amount;
+  bind start.amount -> fallback.amount;
+  bind approval.amount -> both.left;
+  bind fallback.result -> both.left;
+  bind price.result -> both.right;
+  bind both.result -> done.result;
+}

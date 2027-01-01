@@ -1,0 +1,6 @@
+namespace support;
+version "1";
+
+mock classify { when { message: "refuse" } refusal; }
+mock classify { when { message: "unknown" } uncertain; }
+mock classify { when { message: "slow" } delay "3s"; respond { result: "shipping" } }
