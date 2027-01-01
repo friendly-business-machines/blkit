@@ -114,6 +114,23 @@ Explicit arguments go straight to Codex without the login check.
 Use `./launch-codex.sh resume` to resume a session or
 `./launch-codex.sh --no-daemon` to run without the background server.
 
+To open new phone chats in Rex, keep a Rex session named `blkit` running
+on the Mac. In the BLKit Codex CLI, use `/hooks` to review and trust
+[`scripts/rex-codex.py`](../../scripts/rex-codex.py) under `SessionStart`
+in [`.codex/hooks.json`](../../.codex/hooks.json). Disable that hook in
+`/hooks` to opt out.
+
+After the first message in a new Remote Control chat, look for a background
+tab named `Codex · <last eight characters of the thread ID>`. It runs
+`./launch-codex.sh resume <thread ID>` from the chat's worktree. Starting
+a local chat or resuming an existing chat leaves the tabs alone.
+
+Codex 0.180 gives local and phone sessions the same source. The hook checks
+the creating client in the project daemon's SQLite logs, opened read-only.
+If the log format changes or Rex is unavailable, the chat continues without
+a tab. Use `./launch-codex.sh resume` in Rex to open it manually. Run
+`python3 scripts/test-rex-codex.py` to test the hook with a simulated Rex.
+
 The launcher enables daemon startup and disables automatic daemon updates
 when creating the settings files. After a Nix environment change, finish
 active work and run `./launch-codex.sh app-server daemon restart` to pick
