@@ -64,7 +64,7 @@ chmod +x "$tmp/bin/uname" "$tmp/bin/nix" "$tmp/bin/curl"
 PATH="$tmp/bin" PRECONFIGURED=1 ./setup-dev-env.sh > "$tmp/output"
 test ! -e "$XDG_CONFIG_HOME/nix/nix.conf"
 grep -Fq 'nix develop' "$tmp/output"
-grep -Fq 'codex --no-daemon' "$tmp/output"
+grep -Fq '.codex/home/' "$tmp/output"
 grep -Fq './launch-codex.sh' "$tmp/output"
 printf 'fetch\ninstall\n' | cmp - "$tmp/calls"
 if PATH="$tmp/bin" PRECONFIGURED=1 INSTALL_STATUS=1 ./setup-dev-env.sh > "$tmp/output"; then exit 1; fi
@@ -87,7 +87,7 @@ ln -s "$tmp" "$tmp/home-link"
     export NIX_USER_CONF_FILES="$tmp/linux.conf"
     unset XDG_DATA_HOME
     PATH="$tmp/bin" ./setup-dev-env.sh > "$tmp/output"
-    grep -Fq 'codex --no-daemon' "$tmp/output"
+    grep -Fq '.codex/home/' "$tmp/output"
     grep -Fq './launch-codex.sh' "$tmp/output"
     PATH="$tmp/bin" ./setup-dev-env.sh
     printf 'store = %s/.local/share/nix/root\n' "$tmp" | cmp - "$NIX_USER_CONF_FILES"
@@ -105,7 +105,7 @@ ln -s "$tmp" "$tmp/home-link"
     test ! -e "$NIX_USER_CONF_FILES"
     mkdir -p nix/store
     PATH="$tmp/bin" ./setup-dev-env.sh > "$tmp/output"
-    grep -Fq 'codex --no-daemon' "$tmp/output"
+    grep -Fq '.codex/home/' "$tmp/output"
     grep -Fq './launch-codex.sh' "$tmp/output"
     test ! -e "$NIX_USER_CONF_FILES"
     rmdir nix/store

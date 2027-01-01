@@ -116,7 +116,7 @@ fi
 nix develop --no-update-lock-file -c cargo fetch --locked --target host-tuple
 nix develop --no-update-lock-file -c pre-commit install --install-hooks
 echo 'Setup complete. Run nix develop to enter the development shell.'
-echo 'For Codex, run ./launch-codex.sh from the host terminal. It starts codex --no-daemon inside Nix.'
+echo 'For Codex, run ./launch-codex.sh from the host terminal. It uses .codex/home/ for the BLKit daemon inside Nix.'
 if [ "$os" = Linux ] && [ ! -d /nix/store ] && ! command -v bwrap >/dev/null; then
     echo 'Install bubblewrap before using ./launch-codex.sh with rootless Nix.'
 fi

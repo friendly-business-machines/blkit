@@ -98,17 +98,35 @@ An explicit `CARGO_TARGET_DIR` takes precedence.
 ### Running Codex
 
 Run [`./launch-codex.sh`](../../launch-codex.sh) from the checkout root
-in a host terminal, outside any Nix shell. Use `./launch-codex.sh resume`
-to resume a session. The launcher starts the pinned CLI with
-`codex --no-daemon` inside `nix develop --no-update-lock-file` on all
-platforms. This avoids reusing a server started in another environment,
-such as Toolbx. Disabling daemon auto-start alone still allows that reuse.
+in a host terminal, outside any Nix shell. The launcher runs the pinned CLI
+inside `nix develop --no-update-lock-file` and creates a Git-ignored
+`.codex/home/` in the primary checkout. All linked worktrees share that
+Codex home and its daemon. Credentials, settings
+and session history are separate from your usual Codex home and can be
+lost if you delete the checkout or clean ignored files.
+
+With no arguments, the launcher checks `codex login status`. If you are
+signed out, it runs `codex login` before opening the interactive session
+so the daemon can start on first use. Use `/rc` to enable remote control
+and pair a device.
+
+Explicit arguments go straight to Codex without the login check.
+Use `./launch-codex.sh resume` to resume a session or
+`./launch-codex.sh --no-daemon` to run without the background server.
+
+The launcher enables daemon startup and disables automatic daemon updates
+when creating the settings files. After a Nix environment change, finish
+active work and run `./launch-codex.sh app-server daemon restart` to pick
+up the new environment. If the pinned CLI version changes, use
+`./launch-codex.sh app-server daemon update --from-cli` to refresh the
+daemon package.
 
 On rootless Linux without a host `/nix/store`, install Bubblewrap
 (`bwrap`). Nix would otherwise use `chroot`, where Linux prevents Codex
 from creating its sandbox. The launcher mounts the existing store
 read-only at `/nix/store` in a private namespace before Nix starts.
-The mount lasts only for the session. Codex still applies its own sandbox.
+The mount lasts while processes in that namespace are running. Codex
+still applies its own sandbox.
 
 ### Container tests
 

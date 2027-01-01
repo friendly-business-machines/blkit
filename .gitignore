@@ -6,6 +6,9 @@ target
 # OpenSpec feature worktrees
 /.worktree/
 
+# Local Codex credentials, sessions and daemon shared by worktrees
+/.codex/home/
+
 # Serena's per-worktree cache and local settings
 /.serena/*
 !/.serena/project.yml
