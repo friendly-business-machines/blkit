@@ -10,16 +10,29 @@
             "statusMessage": "Loading Rex terminal context"
           }
         ]
-      },
+      }
+    ],
+    "SessionEnd": [
       {
-        "matcher": "^startup$",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 \"$(git rev-parse --path-format=absolute --git-common-dir)/../scripts/rex-codex.py\"",
+            "timeout": 3,
+            "statusMessage": "Check for an archived Rex chat"
+          }
+        ]
+      }
+    ],
+    "UserPromptSubmit": [
+      {
         "hooks": [
           {
             "type": "command",
             "command": "python3 \"$(git rev-parse --path-format=absolute --git-common-dir)/../scripts/rex-codex.py\"",
             "async": true,
-            "timeout": 10,
-            "statusMessage": "Open phone chats in Rex"
+            "timeout": 20,
+            "statusMessage": "Sync BLKit chats with Rex"
           }
         ]
       }

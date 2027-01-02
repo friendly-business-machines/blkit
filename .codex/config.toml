@@ -1,3 +1,7 @@
+[tui]
+# Rex uses the displayed thread ID. A CLI -c override would bypass the daemon.
+terminal_title = ["activity", "thread-name", "project-name", "thread-id"]
+
 [mcp_servers.serena]
 command = "just"
 args = ["serena"]

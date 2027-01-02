@@ -8,7 +8,7 @@ trap 'rm -rf "$tmp"' EXIT
 export HOME="$tmp" XDG_DATA_HOME="$tmp/data"
 export CODEX_HOME="$tmp/host-codex"
 export NIX_PATH_FOR_TEST="$PATH"
-unset IN_NIX_SHELL NIX_REMOTE
+unset IN_NIX_SHELL NIX_REMOTE REX_BLOCK
 mkdir "$tmp/bin"
 cp .gitignore "$tmp/"
 sed 's| /nix/store| ./nix/store|g' launch-codex.sh > "$tmp/launch-codex.sh"
@@ -69,6 +69,10 @@ cmp /dev/null args
 : > calls
 LOGIN_STATE=in OS=Darwin PATH="$tmp/bin" ./launch-codex.sh
 printf '%s\n' 'codex login status' codex | cmp - calls
+
+# CLI config overrides disable discovery of the shared Codex daemon.
+REX_BLOCK=block:manual LOGIN_STATE=in OS=Darwin PATH="$tmp/bin" ./launch-codex.sh
+cmp /dev/null args
 
 # A failed login or an unrelated status error must stop startup.
 : > calls

@@ -114,22 +114,57 @@ Explicit arguments go straight to Codex without the login check.
 Use `./launch-codex.sh resume` to resume a session or
 `./launch-codex.sh --no-daemon` to run without the background server.
 
-To open new phone chats in Rex, keep a Rex session named `blkit` running
-on the Mac. In the BLKit Codex CLI, use `/hooks` to review and trust
-[`scripts/rex-codex.py`](../../scripts/rex-codex.py) under `SessionStart`
-in [`.codex/hooks.json`](../../.codex/hooks.json). Disable that hook in
-`/hooks` to opt out.
+### Sync BLKit chats with Rex
 
-After the first message in a new Remote Control chat, look for a background
-tab named `Codex · <last eight characters of the thread ID>`. It runs
-`./launch-codex.sh resume <thread ID>` from the chat's worktree. Starting
-a local chat or resuming an existing chat leaves the tabs alone.
+Keep Rex running on the Mac mini and connect Android to the same BLKit
+Codex server. In the BLKit Codex CLI, use `/hooks` to review and trust
+both commands that run [scripts/rex-codex.py](../../scripts/rex-codex.py)
+in [.codex/hooks.json](../../.codex/hooks.json).
 
-Codex 0.180 gives local and phone sessions the same source. The hook checks
-the creating client in the project daemon's SQLite logs, opened read-only.
-If the log format changes or Rex is unavailable, the chat continues without
-a tab. Use `./launch-codex.sh resume` in Rex to open it manually. Run
-`python3 scripts/test-rex-codex.py` to test the hook with a simulated Rex.
+- **Sync BLKit chats with Rex** runs on `UserPromptSubmit`.
+- **Check for an archived Rex chat** runs on `SessionEnd`.
+
+Review them again after a command or timeout changes. Disable both
+in `/hooks` to opt out.
+
+Each message on either device triggers a one-time comparison of saved
+BLKit user chats with Codex panes across local Rex sessions. The script
+uses chat IDs and archive status. It ignores the message text. It opens
+missing chats in the `blkit` session, creating that session if needed,
+and closes panes for archived chats. It never starts the Rex server.
+New tabs are named `Codex · <last eight characters of the thread ID>`.
+They run `./launch-codex.sh resume <thread ID>` from the original worktree
+when available.
+
+You can also start a chat yourself in a Rex shell with `./launch-codex.sh`.
+BLKit's project settings append the thread ID to the Codex terminal title.
+Rex checks that the foreground Codex process owns the title and that its
+shortened ID matches exactly one saved thread. Keep `thread-id` last if
+you customise the title. Command-line `-c tui.terminal_title=...` overrides
+prevent Codex 0.180 from connecting to the shared daemon automatically.
+
+Codex runs `SessionEnd` before it records an archive. The hook starts a
+short-lived check and returns so Codex can finish. The check looks for
+the archive over the next three seconds and exits within seven seconds
+including Rex calls. Both the database and the archived transcript must
+confirm the archive. The check verifies the displayed chat again just
+before closing its pane. This closes the shell underneath Codex too.
+The tab disappears when its last pane closes. Other panes in a split
+tab stay open, as does a shell you've already returned to. No watcher
+or login item is installed.
+
+Closing a Rex tab leaves the chat active. To remove a chat from both
+lists, archive it in Codex. Restored chats, closed tabs, archives of
+unloaded chats and changes made while Rex was offline catch up on
+the next message. To sync sooner, run `python3 scripts/rex-codex.py --sync`
+from the primary checkout. The script never archives or deletes chats.
+
+If the first message arrives before the chat has been saved, the script
+retries for up to thirteen seconds. On failure, check
+`.codex/home/rex-codex.log` for the thread ID and failed step. Run
+`python3 scripts/test-rex-codex.py` to test with a simulated Rex.
+
+### Codex daemon settings
 
 The launcher enables daemon startup and disables automatic daemon updates
 when creating the settings files. After a Nix environment change, finish
